@@ -115,7 +115,8 @@ def programs(pr, kc, wc, ac):
                 break
             messages.append({"role": "user", "content": P["not_run"].format(trace=text)})
         q = dict(pr.attempt(ac, code) if runs(r) else dict(proof="", passed=False, lean="the program did not run",
-                                                             rounds=0, signature=[]), program=code, trace=text)
+                                                             rounds=0, signature=[]), program=code, trace=text,
+                 at=len(messages) - 1)                # the program's reply in messages
         sig = tuple(q["signature"])
         same = seen.get(sig) if q["passed"] else None
         if q["passed"] and same is None:

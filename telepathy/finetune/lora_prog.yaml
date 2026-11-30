@@ -1,0 +1,18 @@
+# The program-writing fine-tune (finetune/train.py). Data: finetune/program_data.py.
+model: mlx-community/Qwen3-8B-4bit
+data: runs/ft_prog/data
+adapter_path: runs/ft_prog/adapters
+fine_tune_type: lora
+num_layers: 16
+lora_parameters: {rank: 8, dropout: 0.0, scale: 20.0}
+batch_size: 2
+iters: 100
+learning_rate: 1.0e-5
+max_seq_length: 1024
+grad_checkpoint: true
+steps_per_report: 20
+steps_per_eval: 100
+val_batches: 25
+save_every: 250
+seed: 0
+resume_adapter_file: runs/ft_lean/adapters/adapters.safetensors
