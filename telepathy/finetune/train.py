@@ -1,0 +1,56 @@
+"""LoRA fine-tuning on records {"prompt": text, "completion": text}. Only the completion is learned.
+
+The prompt is the text exactly as the model reads it (chat template applied, generation prompt and
+any thinking block included), so what is masked is decided when the record is made, not here.
+
+    telepathy/run.sh finetune telepathy/finetune/lora_lean.yaml [--set iters=10]
+
+The YAML holds mlx_lm's LoRA settings (mlx_lm.lora.CONFIG_DEFAULTS); data: a folder with
+train.jsonl and valid.jsonl. The adapter goes to adapter_path.
+"""
+import argparse, json, types
+
+import yaml
+
+
+class Records:
+    """Tokenized records: item i is (prompt and completion tokens, number of prompt tokens)."""
+
+    def __init__(self, path, tok):
+        self.items = []
+        for line in open(path):
+            d = json.loads(line)
+            p = tok.encode(d["prompt"], add_special_tokens=False)
+            c = tok.encode(d["completion"], add_special_tokens=False)
+            self.items.append((p + c, len(p)))
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    def __len__(self):
+        return len(self.items)
+
+
+def main(argv=None):
+    from mlx_lm import load
+    from mlx_lm.lora import CONFIG_DEFAULTS, train_model
+    ap = argparse.ArgumentParser()
+    ap.add_argument("config")
+    ap.add_argument("--set", action="append", default=[])
+    a = ap.parse_args(argv)
+    args = dict(CONFIG_DEFAULTS, **yaml.safe_load(open(a.config)))
+    for kv in a.set:
+        k, v = kv.split("=", 1)
+        args[k] = yaml.safe_load(v)
+    args["train"] = True
+    args = types.SimpleNamespace(**args)
+    model, wrap = load(args.model)
+    tok = wrap._tokenizer
+    train, valid = Records(f"{args.data}/train.jsonl", tok), Records(f"{args.data}/valid.jsonl", tok)
+    print(f"{len(train)} train and {len(valid)} valid records; "
+          f"longest {max(len(t) for t, _ in train.items)} tokens", flush=True)
+    train_model(args, model, train, valid)
+
+
+if __name__ == "__main__":
+    main()

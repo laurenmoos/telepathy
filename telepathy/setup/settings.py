@@ -33,6 +33,7 @@ def settings(argv=None, extra=None):
 
 def load_live(cfg):
     from ..model.live import Live
-    live = Live(cfg["model_path"])
-    log(f"model {cfg['model_path']}: {len(live.layers)} layers")
+    live = Live(cfg["model_path"], cfg.get("adapter"))
+    log(f"model {cfg['model_path']}" + (f" with the adapter {cfg['adapter']}" if cfg.get("adapter") else "")
+        + f": {len(live.layers)} layers")
     return live

@@ -27,9 +27,13 @@ class View:
 
 
 class Live:
-    def __init__(self, path):
+    def __init__(self, path, adapter=None):
+        """adapter: a folder with a LoRA adapter (adapters.safetensors), or None for the base model."""
+        import os
         from mlx_lm import load
-        self.model, self.wrap = load(path)
+        if adapter is not None and not os.path.exists(os.path.join(adapter, "adapters.safetensors")):
+            raise FileNotFoundError(f"no adapter at {adapter} (adapters.safetensors)")
+        self.model, self.wrap = load(path, adapter_path=adapter)
         self.tok = self.wrap._tokenizer
         self.layers = self.model.model.layers
         self.stop = {self.tok.eos_token_id, *[self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]}
