@@ -29,9 +29,13 @@ class Stream:
     zeros (typical) for higher layers; only the writes at layer L are applied. So reads and writes may come in
     any order in the code."""
 
-    def __init__(self, code, table, n_layers, start, length, first, reply_from):
-        """start, length: the absolute positions of this pass; reply_from: the first reply position."""
-        self.code, self.table, self.n_layers = code, table, n_layers
+    def __init__(self, code, table, n_layers, start, length, first, reply_from, lenient=False, cap=None):
+        """start, length: the absolute positions of this pass; reply_from: the first reply position.
+        lenient: a name that is not an instruction is not an error: its read gives zeros and its
+        write does nothing (the names go to self.unknown). cap: the summed amount written to one
+        name at one token is clipped to [-cap, cap]."""
+        self.code, self.table, self.n_layers, self.lenient, self.cap = code, table, n_layers, lenient, cap
+        self.unknown = set()
         lo = max(first - start, 0)
         self.idx = list(range(lo, length))                      # current tokens, in this pass
         self.in_reply = [start + i >= reply_from for i in self.idx]
@@ -58,6 +62,8 @@ class Stream:
 
         def read(name):
             name = self._name(name)
+            if name is None:
+                return [0.0] * len(self.idx)
             self.events.append(("read", name))
             if self.table[name][0] > L:
                 return [0.0] * len(self.idx)
@@ -66,6 +72,8 @@ class Stream:
         def write(name, amount):
             name = self._name(name)
             n = len(self.idx)
+            if name is None:
+                return
             if isinstance(amount, (int, float)) and not isinstance(amount, bool):
                 amounts = [float(amount)] * n
             elif isinstance(amount, (list, tuple)) and len(amount) == n:
@@ -89,13 +97,21 @@ class Stream:
             return h
         if writes:
             delta = np.zeros(h.shape[1:], dtype=np.float32)
-            for name, amounts in writes:
+            total = {}
+            for name, amounts in writes:             # writes to one name add up
+                total[name] = total.get(name, 0) + np.asarray(amounts, dtype=np.float32)
+            for name, amounts in total.items():
+                if self.cap is not None:
+                    amounts = np.clip(amounts, -self.cap, self.cap)
                 _, d, _, spread = self.table[name]
-                delta[self.idx] += np.asarray(amounts, dtype=np.float32)[:, None] * spread * d[None]
+                delta[self.idx] += amounts[:, None] * spread * d[None]
             h = h + mx.array(delta)[None].astype(h.dtype)
         return h
 
     def _name(self, name):
+        if name not in self.table and self.lenient:
+            self.unknown.add(str(name))
+            return None
         if name not in self.table:
             import difflib
             near = difflib.get_close_matches(str(name), list(self.table), 1)
@@ -103,25 +119,30 @@ class Stream:
         return name
 
 
-def score(live, ids, target, code, table, first, per_token=False):
-    """(change source: the log-probability of target after ids, with the program over the whole
-    sequence; the program's errors). per_token: the mean over target tokens, not the sum."""
+def score(live, ids, target, code, table, first, per_token=False, positions=None, lenient=False, cap=None):
+    """(the log-probability of target after ids, with the program over the whole sequence; the
+    program's errors). per_token: the mean over target tokens, not the sum. positions: the mean over
+    only these target token indices."""
     import mlx.core as mx
     from ..finetune.steer import forward
     seq = ids + target[:-1]
-    hook = Stream(code, table, len(live.layers), 0, len(seq), first, len(ids)) if code else None
+    hook = Stream(code, table, len(live.layers), 0, len(seq), first, len(ids), lenient, cap) if code else None
     logits = forward(live.model, seq, hook)[0, len(ids) - 1:].astype(mx.float32)
     lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-    total = float(sum(lp[i, t].item() for i, t in enumerate(target)))
-    return (total / len(target) if per_token else total), (hook.errors if hook else [])
+    each = np.array(lp[mx.arange(len(target)), mx.array(target)])
+    errors = hook.errors if hook else []
+    if positions is not None:
+        return (float(each[positions].mean()) if len(positions) else 0.0), errors
+    total = float(each.sum())
+    return (total / len(target) if per_token else total), errors
 
 
-def generate(live, ids, code, table, first, max_tokens=300, stop="\n```"):
+def generate(live, ids, code, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None):
     """The greedy reply after ids, with the program on every pass. Returns (text, errors)."""
     import mlx.core as mx
     from mlx_lm.models.cache import make_prompt_cache
     cache = make_prompt_cache(live.model)
-    mk = lambda s, n: Stream(code, table, len(live.layers), s, n, first, len(ids)) if code else None
+    mk = lambda s, n: Stream(code, table, len(live.layers), s, n, first, len(ids), lenient, cap) if code else None
     hook = mk(0, len(ids))
     logits = live.prefill(ids, hook, cache)
     errors, out, pos = list(hook.errors) if hook else [], [], len(ids)

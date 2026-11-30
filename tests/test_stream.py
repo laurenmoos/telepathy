@@ -8,9 +8,9 @@ def table():
     return {"a@1": (1, e[0], 0.0, 1.0), "b@2": (2, e[1], 0.0, 1.0)}
 
 
-def run(code, h0):
+def run(code, h0, lenient=False, cap=None):
     import mlx.core as mx
-    s = Stream(code, table(), 3, 0, h0.shape[0], 1, 2)
+    s = Stream(code, table(), 3, 0, h0.shape[0], 1, 2, lenient, cap)
     h = mx.array(h0[None])
     for L in range(3):
         h = s(L, h)
@@ -47,3 +47,13 @@ def test_in_reply():
 def test_imports_are_dropped():
     out, s = run('import numpy as np\nfrom itertools import chain\nwrite("a@1", 1.0)', np.zeros((2, 4), dtype=np.float32))
     assert not s.errors and out[1, 0] == 1
+
+
+def test_lenient_unknown_name_does_nothing():
+    out, s = run('x = read("zz@1")\nwrite("zz@1", 5.0)\nwrite("a@1", 1.0 + x[0])', np.zeros((2, 4), dtype=np.float32), lenient=True)
+    assert not s.errors and s.unknown == {"zz@1"} and out[1, 0] == 1 and out[1].sum() == 1
+
+
+def test_cap_clips_the_summed_writes():
+    out, s = run('write("a@1", 3.0)\nwrite("a@1", 3.0)\nwrite("b@2", -1.0)', np.zeros((2, 4), dtype=np.float32), cap=4.0)
+    assert not s.errors and out[1, 0] == 4 and out[1, 1] == -1
