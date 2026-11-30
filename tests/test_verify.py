@@ -1,0 +1,22 @@
+from telepathy.finetune.verify import check_many
+
+
+def test_batch_verdicts_are_per_theorem():
+    s = "theorem t1 : 71 % 3 = 2 := by"
+    got = check_many([("good", s, "norm_num"), ("typo", s, "norm_nm"), ("sorry", s, "sorry")])
+    assert got["good"][0] is True
+    assert got["typo"][0] is False and "unknown tactic" in got["typo"][1]
+    assert got["sorry"][0] is False
+
+
+def test_same_theorem_name_twice_is_fine():
+    s = "theorem t1 : 1 + 1 = 2 := by"
+    got = check_many([("a", s, "rfl"), ("b", s, "norm_num")])
+    assert got["a"][0] and got["b"][0]
+
+
+def test_unknown_lemma_fails_and_others_pass():
+    s = "theorem t1 (x : ℝ) (h : x = 2) : x + 1 = 3 := by"
+    got = check_many([("ok", s, "subst h\nnorm_num"), ("bad", s, "linarith [foo_bar_baz]")])
+    assert got["ok"][0] is True
+    assert got["bad"][0] is False
