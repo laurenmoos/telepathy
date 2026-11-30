@@ -58,6 +58,9 @@ def tactics(reply):
     if re.search(r"^\s*(theorem|lemma|example)\b", text, re.M) and ":= by" in text:
         text = text.split(":= by", 1)[1]          # the reply repeated the statement
     lines = [l for l in text.strip("\n").splitlines() if l.strip()]
+    if lines and re.match(r"\s*by\b", lines[0]):  # the reply opened with the "by" the statement ends with
+        rest = re.sub(r"^\s*by\b\s*", "", lines[0])
+        lines = ([" " * (len(lines[0]) - len(lines[0].lstrip())) + rest] if rest else []) + lines[1:]
     if not lines:
         return ""
     indent = min(len(l) - len(l.lstrip()) for l in lines)
@@ -68,7 +71,7 @@ def attempt(live, statement, cfg, program=None):
     chat = [{"role": "user", "content": prompt(statement)[0]}]
     out = []
     for _ in range(cfg["rounds"]):
-        reply = live.generate(chat, cfg["max_tokens"], cfg["temperature"], True, cfg["think_tokens"],
+        reply = live.generate(chat, cfg["max_tokens"], cfg["temperature"], cfg.get("think", True), cfg["think_tokens"],
                               cfg["repetition_penalty"], hook=program() if program else None)
         answer = reply.split("</think>")[-1]
         proof = tactics(answer)

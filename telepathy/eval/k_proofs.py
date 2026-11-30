@@ -89,10 +89,23 @@ def show(q):
         "passed." if q["passed"] else "failed:\n" + "\n".join(q["lean"].splitlines()[:6]))
 
 
+def moved(pr, code, plain_tactic):
+    """The greedy first tactic with the program running, and whether it differs from plain_tactic."""
+    from .first_tactic import SUFFIX, first_line, tactic
+    live = pr.live
+    ids = pr.view.ids + live.tok.encode(SUFFIX, add_special_tokens=False)
+    t = tactic(first_line(live, ids, Program(code, pr.view, pr.first, pr.last, pr.table, len(live.layers)))[0])
+    return t, t != plain_tactic
+
+
 def programs(pr, kc, wc, ac):
     P, k, live = kc["prompts"], kc["k"], pr.live
     plain = pr.attempt(ac)
     log(f"  plain: {'passed' if plain['passed'] else 'failed'} {plain['signature']}")
+    if kc.get("filter"):
+        from .first_tactic import SUFFIX, first_line, tactic
+        plain_tactic = tactic(first_line(live, pr.view.ids + live.tok.encode(SUFFIX, add_special_tokens=False), None)[0])
+        log(f"  plain first tactic: {plain_tactic}")
     toks, rows = describe(pr.view, pr.first, pr.last, pr.cache, pr.names, pr.plain)
     messages = [{"role": "user", "content": P["write"].format(
         k=k, tokens=toks, first=pr.first, last=pr.last, layers=len(live.layers), instructions=rows,
@@ -114,24 +127,86 @@ def programs(pr, kc, wc, ac):
             if runs(r) or tries == kc["rewrites"]:
                 break
             messages.append({"role": "user", "content": P["not_run"].format(trace=text)})
-        q = dict(pr.attempt(ac, code) if runs(r) else dict(proof="", passed=False, lean="the program did not run",
-                                                             rounds=0, signature=[]), program=code, trace=text,
-                 at=len(messages) - 1)                # the program's reply in messages
+        first, move = moved(pr, code, plain_tactic) if kc.get("filter") and runs(r) else (None, True)
+        skip = dict(proof="", passed=False, rounds=0, signature=[],
+                    lean="the program did not run" if not runs(r) else
+                         f"not tried: the first tactic stayed {first}, as without a program")
+        q = dict(pr.attempt(ac, code) if runs(r) and move else skip, program=code, trace=text, first=first,
+                 moved=bool(runs(r) and move), at=len(messages) - 1)     # at: the program's reply in messages
         sig = tuple(q["signature"])
         same = seen.get(sig) if q["passed"] else None
         if q["passed"] and same is None:
             seen[sig] = f"program {j}"
         q["new"] = bool(q["passed"] and same is None)
         proofs.append(q)
-        log(f"  program {j}: " + ("did not run" if not runs(r) else "passed" if q["passed"] else "failed")
+        log(f"  program {j}: " + ("did not run" if not runs(r) else f"first tactic stayed {first}" if not q["moved"]
+                                  else "passed" if q["passed"] else "failed")
             + f" {q['signature']}" + (f" (same approach as {same})" if same else " (new)" if q["new"] else "")
             + f"\n{code}")
         if j < k:
             verdict = (f"That is the same approach as {same}." if same else
                        "That is a new approach." if q["new"] else "")
-            messages.append({"role": "user", "content": P["result"].format(
-                trace=text, proof=show(q), verdict=verdict, j=j + 1, k=k)})
-    return dict(plain=plain, proofs=proofs, messages=messages, new=sum(q["new"] for q in proofs))
+            if runs(r) and not q["moved"]:
+                messages.append({"role": "user", "content": P["still"].format(trace=text, tactic=first, j=j + 1, k=k)})
+            else:
+                messages.append({"role": "user", "content": P["result"].format(
+                    trace=text, proof=show(q), verdict=verdict, j=j + 1, k=k)})
+    return dict(plain=plain, proofs=proofs, messages=messages, new=sum(q["new"] for q in proofs),
+                moved=sum(q["moved"] for q in proofs))
+
+
+JUNK = {"", "by", "theorem", "lemma", "example", "lean"}
+
+
+def steer(pr, kc, wc):
+    """Stage 1: no proofs and no Lean. The model writes k programs; each one is scored by the greedy
+    first tactic of the proof with it running. A program is new if its first tactic is a real tactic
+    that neither the plain prompt nor an earlier program on this statement gave."""
+    from .first_tactic import SUFFIX, first_line, tactic
+    P, k, live = kc["prompts"], kc["k"], pr.live
+    ids = pr.view.ids + live.tok.encode(SUFFIX, add_special_tokens=False)
+    plain_line = first_line(live, ids, None)[0]
+    plain_tactic = tactic(plain_line)
+    log(f"  plain first line: {plain_line}")
+    toks, rows = describe(pr.view, pr.first, pr.last, pr.cache, pr.names, pr.plain)
+    messages = [{"role": "user", "content": P["write"].format(
+        k=k, tokens=toks, first=pr.first, last=pr.last, layers=len(live.layers), instructions=rows,
+        a=pr.names[0], b=pr.names[-1], plain=f"```lean\n{plain_line}\n...\n```\n(only its first line is shown)")}]
+    seen = {plain_tactic: "the proof without a program"}
+    proofs = []
+    for j in range(1, k + 1):
+        for tries in range(kc["rewrites"] + 1):
+            reply = live.generate(messages, wc["max_tokens"], wc["temperature"], wc["think"]).split("</think>")[-1]
+            messages.append({"role": "assistant", "content": reply.strip()})
+            code = code_of(reply)
+            try:
+                compile(code, "<program>", "exec")
+                text, events = trace(live, code, pr.view, pr.first, pr.last, pr.cache, pr.names, pr.plain)
+            except SyntaxError as e:
+                text, events = f"It does not run: line {e.lineno}: {e.msg}", [(e.lineno, "error", None, None, e.msg)]
+            r = dict(writes=sum(e[1] == "write" for e in events), errors=[e[4] for e in events if e[1] == "error"])
+            if runs(r) or tries == kc["rewrites"]:
+                break
+            messages.append({"role": "user", "content": P["not_run"].format(trace=text)})
+        line = first_line(live, ids, Program(code, pr.view, pr.first, pr.last, pr.table, len(live.layers)))[0] \
+            if runs(r) else ""
+        t = tactic(line)
+        same = seen.get(t)
+        new = bool(runs(r) and same is None and t not in JUNK)
+        if new:
+            seen[t] = f"program {j}"
+        proofs.append(dict(program=code, trace=text, line=line, first=t, ran=runs(r), new=new, passed=False,
+                           signature=[], at=len(messages) - 1))
+        log(f"  program {j}: " + ("did not run" if not runs(r) else f"{t!r} " + (
+            "(new)" if new else f"(same as {same})" if same else "(not a tactic)")) + f"\n{code}")
+        if j < k and runs(r):
+            verdict = (f"That is a new first tactic: {t} instead of {plain_tactic}." if new else
+                       f"That first tactic came already from {same}." if same else
+                       "That is not a tactic: the proof fell apart.")
+            messages.append({"role": "user", "content": P["moved"].format(trace=text, line=line, verdict=verdict,
+                                                                         j=j + 1, k=k)})
+    return dict(plain=dict(line=plain_line, first=plain_tactic), proofs=proofs, messages=messages,
+                new=sum(q["new"] for q in proofs))
 
 
 def samples(pr, kc, ac):
@@ -164,10 +239,14 @@ def main(argv=None):
             if mode in done:
                 continue
             log(f" {mode}")
-            got = samples(pr, kc, ac) if mode == "samples" else programs(pr, kc, cfg["write"], ac)
+            got = (samples(pr, kc, ac) if mode == "samples" else steer(pr, kc, cfg["write"]) if mode == "steer"
+                   else programs(pr, kc, cfg["write"], ac))
             done[mode] = dict(got, **score(got["proofs"]))
+            if mode == "steer":
+                done[mode]["distinct"] = got["new"]
             json.dump(results, open(path, "w"), indent=1, ensure_ascii=False)
             log(f" {mode}: {done[mode]['passed']} of {kc['k']} passed, {done[mode]['distinct']} distinct "
+                if mode != "steer" else f" steer: {got['new']} of {kc['k']} programs gave a new first tactic "
                 f"({(time.time() - t0) / 60:.0f} min)")
         if not kc["freeze"]:
             cache.prune(i)

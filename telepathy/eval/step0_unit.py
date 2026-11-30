@@ -57,11 +57,9 @@ def main(argv=None):
     rng = np.random.default_rng(0)
     for L in layers:
         x = np.array(lt.x[L].astype(__import__("mlx.core").core.float32)).reshape(-1)
-        words = [int(t) for t in np.argsort(-jlens.lens(live, lt.jvp(L, x)))[:c["tokens"]]]
-        found = [lt.vjp(L, u) for u in jlens.unembed(live, words)]
-        found = [v / np.linalg.norm(v) for v in found]
+        found = jlens.directions(live, lt, L, p, c["directions"], c["tokens"])
         rand = [v / np.linalg.norm(v) for v in rng.standard_normal((len(found), x.size))]
-        log(f"layer {L}: lens words " + ", ".join(repr(live.tok.decode([int(t)])) for t in words))
+        log(f"layer {L}: {c['directions']} directions")
         for s in SIZES:
             amount = s * np.linalg.norm(x)
             kf = [kl(probs_after(L, amount * v)) for v in found]

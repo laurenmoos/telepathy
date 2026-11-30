@@ -1,6 +1,7 @@
 """Training data for the program-writing fine-tune, from k_proofs runs in the programs mode.
 
-A good program ran, its proof passed, and its approach was new (k_proofs.programs sets "new"). Each
+A good program ran, its proof passed, and its approach was new (k_proofs.programs sets "new"). With
+ftprog.mode=steer, a good program gave a new first tactic (k_proofs.steer sets "new"); no proof. Each
 good program is one record: the writer's chat up to it, as the model reads it, and the program as
 the reply. Lean records (from finetune/lean_data.py) are mixed in, ftprog.lean_per Lean records per
 program record, so the Lean skill is kept.
@@ -13,8 +14,8 @@ from ..setup.log import log
 from ..setup.settings import settings
 
 
-def good_records(tok, result):
-    p = result.get("programs")
+def good_records(tok, result, mode="programs"):
+    p = result.get(mode)
     if not p:
         return []
     out = []
@@ -33,7 +34,7 @@ def main(argv=None):
     from transformers import AutoTokenizer
     tok = AutoTokenizer.from_pretrained(cfg["model_path"])
     recs = [r for run in fc["runs"] for res in json.load(open(f"{run}/results.json")).values()
-            for r in good_records(tok, res)]
+            for r in good_records(tok, res, fc.get("mode", "programs"))]
     lean = [json.loads(l) for l in open(f"{fc['lean_data']}/train.jsonl")]
     rng = random.Random(0)
     mix = recs + rng.sample(lean, min(len(lean), fc["lean_per"] * len(recs)))
