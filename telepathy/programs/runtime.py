@@ -28,6 +28,7 @@ class Program:
         self.table, self.n_layers, self.timeout = table, layers, timeout
         self.T = last + 1
         self.writes, self.trace, self.events = [], [], []    # events: (line, kind, name, pos, value)
+        self.deltas = []                     # what the writes added: (layer, pos, vector)
         self.waiting = None                  # (layer, pos, name) while waiting for a read
         self.reply = None
         self.go, self.yielded = threading.Event(), threading.Event()
@@ -57,6 +58,7 @@ class Program:
                 for pos, name, amount in adds:
                     _, d, _, spread = self.table[name]
                     delta[pos] += amount * spread * d
+                    self.deltas.append((L, pos, (amount * spread * d).astype(np.float32)))
                 h = h + mx.array(delta)[None].astype(h.dtype)
                 changed = True
             if self.waiting is not None and self.waiting[0] <= L:

@@ -155,6 +155,7 @@ def main(argv=None):
     t0 = time.time()
     for i, (name, statement) in enumerate(probs.items()):
         done = results.setdefault(name, {})
+        done["statement"] = statement
         if all(m in done for m in kc["modes"]):
             continue
         pr = Problem(live, statement, cache, cfg, i, kc["freeze"])
