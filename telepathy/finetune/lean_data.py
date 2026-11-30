@@ -59,6 +59,25 @@ def candidates(workbook, banned, per):
     return out
 
 
+def eligible(fc):
+    """(the workbook statements with proofs, at most ftlean.max_chars long; the training sample of them)."""
+    wb = [x for x in json.load(open(WORKBOOK)) if x.get("proof")]
+    wb = sorted((x for x in wb if len(x["formal_statement"]) <= fc["max_chars"]), key=lambda x: x["formal_statement"])
+    return wb, random.Random(fc["seed"]).sample(wb, min(fc["statements"], len(wb)))
+
+
+def held_out(fc, n, offset=0):
+    """{name: statement}: n workbook statements that are not in the training sample nor in miniF2F,
+    in a fixed random order, from `offset`. Each statement has the miniF2F header."""
+    wb, sample = eligible(fc)
+    used = {x["formal_statement"] for x in sample}
+    banned = {norm(s) for split in ("Valid", "Test") for s in problems(split).values()}
+    rest = [x for x in wb if x["formal_statement"] not in used and norm(x["formal_statement"]) not in banned]
+    rest = random.Random(fc["seed"] + 1).sample(rest, len(rest))[offset:offset + n]
+    return {re.search(r"theorem\s+(\S+)", x["formal_statement"]).group(1):
+            HEADER + "\n" + statement_of(x["formal_statement"]) for x in rest}
+
+
 def record(tok, statement, proof):
     full = statement if "import" in statement else HEADER + "\n" + statement
     prompt = tok.apply_chat_template([{"role": "user", "content": lean.prompt(full)[0]}], tokenize=False,
@@ -71,9 +90,7 @@ def main(argv=None):
     fc = cfg["ftlean"]
     os.makedirs(f"{a.out}/data", exist_ok=True)
     banned = {norm(s) for split in ("Valid", "Test") for s in problems(split).values()}
-    wb = [x for x in json.load(open(WORKBOOK)) if x.get("proof")]
-    wb = sorted((x for x in wb if len(x["formal_statement"]) <= fc["max_chars"]), key=lambda x: x["formal_statement"])
-    wb = random.Random(fc["seed"]).sample(wb, min(fc["statements"], len(wb)))
+    _, wb = eligible(fc)
     todo = candidates(wb, banned, fc["candidates"])
     path = f"{a.out}/verified.jsonl"
     done = {}
