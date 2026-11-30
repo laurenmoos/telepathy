@@ -27,6 +27,9 @@ class Records:
     def __getitem__(self, i):
         return self.items[i]
 
+    def process(self, item):          # mlx_lm wraps the dataset in CacheDataset, which calls this
+        return item
+
     def __len__(self):
         return len(self.items)
 

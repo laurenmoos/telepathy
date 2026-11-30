@@ -15,6 +15,7 @@ Training (finetune/train.py) learns only the completion.
     telepathy/run.sh lean-data [--set ftlean.statements=3000] [--out runs/ft_lean]
 
 Lean's verdicts are saved to <out>/verified.jsonl as they come in, and a rerun goes on from there.
+With ftlean.check=false, nothing more is checked: the records use only the proofs checked so far.
 The records go to <out>/data/train.jsonl and valid.jsonl.
 """
 import hashlib, json, os, random, re
@@ -80,7 +81,7 @@ def main(argv=None):
         for line in open(path):
             r = json.loads(line)
             done[r["key"]] = r
-    left = [c for c in todo if c[0] not in done]
+    left = [c for c in todo if c[0] not in done] if fc["check"] else []
     log(f"{len(wb)} statements, {len(todo)} candidate proofs, {len(left)} left to check")
     batches = [left[i:i + fc["batch"]] for i in range(0, len(left), fc["batch"])]
     with ProcessPoolExecutor(fc["workers"]) as pool, open(path, "a") as f:
