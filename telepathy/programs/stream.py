@@ -14,9 +14,9 @@ on that token gives the same result both ways.
     n                     the number of current tokens
     in_reply              a list: True where the current token is part of the reply
 
-Reads and writes must go in layer order, as in programs/runtime.py.
+The program runs once per instruction layer (see Stream), so its lines may come in any order.
 """
-import math, sys, threading
+import math, re
 
 import numpy as np
 
@@ -24,111 +24,83 @@ from .runtime import SAFE
 
 
 class Stream:
-    def __init__(self, code, table, n_layers, start, length, first, reply_from, timeout=10.0):
+    """The program runs once at each instruction layer, in order. At layer L, read(name) gives the
+    real values for instructions at layers up to L (taken before the writes at their layer), and
+    zeros (typical) for higher layers; only the writes at layer L are applied. So reads and writes may come in
+    any order in the code."""
+
+    def __init__(self, code, table, n_layers, start, length, first, reply_from):
         """start, length: the absolute positions of this pass; reply_from: the first reply position."""
-        self.code, self.table, self.n_layers, self.timeout = code, table, n_layers, timeout
+        self.code, self.table, self.n_layers = code, table, n_layers
         lo = max(first - start, 0)
         self.idx = list(range(lo, length))                      # current tokens, in this pass
         self.in_reply = [start + i >= reply_from for i in self.idx]
-        self.writes, self.events, self.errors = [], [], []
-        self.waiting = self.reply = None
-        self.go, self.yielded = threading.Event(), threading.Event()
-        self.thread = threading.Thread(target=self._main, daemon=True)
-        self.started = False
+        self.layers = sorted({v[0] for v in table.values()})
+        self.values, self.errors, self.events = {}, [], []
+        code = re.sub(r"^\s*(import\s+\S.*|from\s+\S+\s+import\s+.*)$", "", code, flags=re.M)   # imports: dropped
+        try:
+            self.compiled = compile(code, "<program>", "exec")
+        except SyntaxError as e:
+            self.compiled = None
+            self.errors.append(f"line {e.lineno}: {e.msg}")
 
     def __call__(self, L, h):
         import mlx.core as mx
-        if not self.idx:
+        if not self.idx or self.compiled is None or L not in self.layers or self.errors:
             return h
-        if not self.started:
-            self.started = True
-            self.thread.start()
-            self._wait()
-        while True:
-            changed = False
-            due = [w for w in self.writes if w[0] <= L]
-            self.writes = [w for w in self.writes if w[0] > L]
-            if due:
-                delta = np.zeros(h.shape[1:], dtype=np.float32)
-                for wl, name, amounts in due:
-                    if wl < L:
-                        self.errors.append(f"write {name} at layer {wl} came after the pass reached layer {L}")
-                        continue
-                    _, d, _, spread = self.table[name]
-                    delta[self.idx] += np.asarray(amounts, dtype=np.float32)[:, None] * spread * d[None]
-                h = h + mx.array(delta)[None].astype(h.dtype)
-                changed = True
-            if self.waiting is not None and self.waiting[0] <= L:
-                wl, name = self.waiting
-                if wl < L:
-                    self._answer(error=f"read {name} at layer {wl} came after the pass reached layer {L}; "
-                                       f"reads and writes must go in layer order")
-                else:
-                    _, d, mean, spread = self.table[name]
-                    x = np.array(h[0, mx.array(self.idx)].astype(mx.float32))
-                    self._answer(value=[float(v) for v in (x @ d - mean) / spread])
-                self._wait()
-                changed = True
-            if not changed:
-                break
-        if L == self.n_layers - 1 and self.waiting is not None:
-            self._answer(error="the program asked for a layer after the last one")
-            self._wait()
+        writes = []
+        here = [n for n, v in self.table.items() if v[0] == L]          # every instruction at L
+        x = np.array(h[0, mx.array(self.idx)].astype(mx.float32))
+        D = np.stack([self.table[n][1] for n in here], 1)
+        mean = np.array([self.table[n][2] for n in here]); spread = np.array([self.table[n][3] for n in here])
+        for n, col in zip(here, ((x @ D - mean) / spread).T):
+            self.values[n] = [float(v) for v in col]
+
+        def read(name):
+            name = self._name(name)
+            self.events.append(("read", name))
+            if self.table[name][0] > L:
+                return [0.0] * len(self.idx)
+            return list(self.values[name])
+
+        def write(name, amount):
+            name = self._name(name)
+            n = len(self.idx)
+            if isinstance(amount, (int, float)) and not isinstance(amount, bool):
+                amounts = [float(amount)] * n
+            elif isinstance(amount, (list, tuple)) and len(amount) == n:
+                amounts = [float(a) for a in amount]
+            else:
+                got = f"a list of {len(amount)}" if isinstance(amount, (list, tuple)) else type(amount).__name__
+                raise ValueError(f"amount must be a number or a list of n={n} numbers (one per current "
+                                 f"token); it was {got}")
+            if not all(math.isfinite(a) for a in amounts):
+                raise ValueError("amount is not a finite number")
+            self.events.append(("write", name))
+            if self.table[name][0] == L:
+                writes.append((name, amounts))
+
+        env = dict(__builtins__=SAFE, read=read, write=write, n=len(self.idx),
+                   in_reply=list(self.in_reply), instructions=sorted(self.table))
+        try:
+            exec(self.compiled, env)
+        except Exception as e:
+            self.errors.append(f"{type(e).__name__}: {e}")
+            return h
+        if writes:
+            delta = np.zeros(h.shape[1:], dtype=np.float32)
+            for name, amounts in writes:
+                _, d, _, spread = self.table[name]
+                delta[self.idx] += np.asarray(amounts, dtype=np.float32)[:, None] * spread * d[None]
+            h = h + mx.array(delta)[None].astype(h.dtype)
         return h
-
-    def _wait(self):
-        if not self.yielded.wait(self.timeout):
-            self.errors.append(f"stopped: the program ran for more than {self.timeout:.0f} seconds")
-            self.waiting = None
-            return
-        self.yielded.clear()
-
-    def _answer(self, value=None, error=None):
-        self.reply, self.waiting = (value, error), None
-        self.go.set()
-
-    # ------------------------------------------------------------ inside the program's thread
 
     def _name(self, name):
         if name not in self.table:
-            raise ValueError(f"{name!r} is not an instruction")
+            import difflib
+            near = difflib.get_close_matches(str(name), list(self.table), 1)
+            raise ValueError(f"{name!r} is not an instruction" + (f"; did you mean {near[0]!r}?" if near else ""))
         return name
-
-    def read(self, name):
-        name = self._name(name)
-        self.waiting = (self.table[name][0], name)
-        self.yielded.set()
-        self.go.wait()
-        self.go.clear()
-        value, error = self.reply
-        if error:
-            raise ValueError(error)
-        self.events.append(("read", name))
-        return value
-
-    def write(self, name, amount):
-        name = self._name(name)
-        n = len(self.idx)
-        if isinstance(amount, (int, float)) and not isinstance(amount, bool):
-            amounts = [float(amount)] * n
-        elif isinstance(amount, (list, tuple)) and len(amount) == n:
-            amounts = [float(a) for a in amount]
-        else:
-            raise ValueError(f"amount must be a number or a list of {n} numbers")
-        if not all(math.isfinite(a) for a in amounts):
-            raise ValueError("amount is not a finite number")
-        self.writes.append((self.table[name][0], name, amounts))
-        self.events.append(("write", name))
-
-    def _main(self):
-        env = dict(__builtins__=SAFE, read=self.read, write=self.write, n=len(self.idx),
-                   in_reply=list(self.in_reply), instructions=sorted(self.table))
-        try:
-            exec(compile(self.code, "<program>", "exec"), env)
-        except Exception as e:
-            self.errors.append(f"{type(e).__name__}: {e}")
-        self.waiting = None
-        self.yielded.set()
 
 
 def score(live, ids, target, code, table, first, per_token=False):

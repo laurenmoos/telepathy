@@ -1,0 +1,18 @@
+# Proof-to-proof programs fine-tune (finetune/train.py). Data: finetune/atob_data.py.
+model: mlx-community/Qwen3-8B-4bit
+data: runs/atob_train/data
+adapter_path: runs/atob_train/adapters
+fine_tune_type: lora
+num_layers: 16
+lora_parameters: {rank: 8, dropout: 0.0, scale: 20.0}
+batch_size: 2
+iters: 40
+learning_rate: 1.0e-5
+max_seq_length: 1536
+grad_checkpoint: true
+steps_per_report: 20
+steps_per_eval: 20
+val_batches: 5
+save_every: 250
+seed: 0
+resume_adapter_file: runs/ft_lean/adapters/adapters.safetensors
