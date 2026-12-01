@@ -1,15 +1,23 @@
-"""The three-part grade of a program that should turn proof A into proof B.
+"""The grade of a program that should turn proof A into proof B.
 
-    part 1 (dense)   how much more ready the model becomes to write B's logic tokens, minus how much
-                     more ready for A's, if that rises. Logic tokens: the tokens of tactic and lemma
-                     names (`nlinarith`, `sq_nonneg`), not brackets, variables or hypothesis names.
-    part 2           the proof the model writes with the program passes Lean
-    part 3 (sparse)  it passes Lean and follows B's approach: B's names, in B's order
+The goal: with the program running, the model writes a proof that passes Lean and follows B's
+steps rather than A's. The grade:
 
-    names(proof, statement)    [(name, start, end)]: the tactic and lemma names in a proof
-    similarity(x, y)           0..1: how much two name sequences agree, in order
-    token_positions(offsets, spans)   the token indices that overlap the spans
-    reward(part1, passed, sim_b, w)    the weighted grade
+    validity * direction  +  first_weight * first
+
+    validity    1 if the proof passes Lean; otherwise the share of its lines before Lean's first
+                error (n/(n+1) if every line ran but goals are left open). Dense, and always
+                aimed at a valid proof.
+    direction   (1 + similarity to B - similarity to A) / 2, in [0, 1]: the proof's tactic and
+                lemma names compared with B's and A's, in order.
+    first       the rise in the log-probability of B's first tactic minus the rise for A's, divided
+                by first_scale and clipped to [-1, 1]. A cheap signal for the start of training;
+                first_weight goes to 0 as training goes on.
+
+    names(proof, statement)            [(name, start, end)]: the tactic and lemma names in a proof
+    similarity(x, y)                   0..1: how much two name sequences agree, in order
+    validity(passed, error_lines, proof)
+    grade(first, validity, sim_b, sim_a, first_weight, first_scale)
 """
 import re
 
@@ -45,19 +53,19 @@ def similarity(x, y):
     return 2 * prev[-1] / (len(x) + len(y))
 
 
-def token_positions(offsets, spans):
-    """The indices of the tokens whose character range overlaps any (start, end) span."""
-    return [i for i, (s, e) in enumerate(offsets) if any(s < b and a < e for a, b in spans)]
+def validity(passed, error_lines, proof):
+    """1 if passed; else the share of the proof's lines before the first error. error_lines are
+    proof lines from finetune.verify.check_many(lines=True); a negative one (goals left open)
+    means every line ran."""
+    n = max(len(proof.strip().splitlines()), 1)
+    if passed:
+        return 1.0
+    inside = [l for l in error_lines if l >= 0]
+    if inside:
+        return min(min(inside), n) / n
+    return n / (n + 1) if error_lines else 0.0
 
 
-def weights(t, w0, w1):
-    """The part weights at training progress t in [0, 1]: from w0 at the start to w1 at the end."""
-    t = min(max(t, 0.0), 1.0)
-    return [a + (b - a) * t for a, b in zip(w0, w1)]
-
-
-def reward(part1, passed, sim_b, w, scale=2.0):
-    """w: the weights of the three parts. Part 1 is scaled and clipped to [-1, 1]."""
-    p1 = max(-1.0, min(1.0, scale * part1))
-    p2 = 1.0 if passed else 0.0
-    return w[0] * p1 + w[1] * p2 + w[2] * p2 * sim_b
+def grade(first, valid, sim_b, sim_a, first_weight, first_scale=4.0):
+    direction = (1.0 + sim_b - sim_a) / 2
+    return valid * direction + first_weight * max(-1.0, min(1.0, first / first_scale))

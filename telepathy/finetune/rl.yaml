@@ -2,7 +2,7 @@
 # by comparing its own programs for the same problem against each other.
 start: runs/atob_train/adapters      # the trained weights to start from
 out: runs/rl
-steps: 60                  # updates; the part weights move from w_start to w_end over them
+steps: 60                  # updates
 problems: 2                # problems per update
 group: 6                   # programs per problem; each is compared with the others for its problem
 temperature: 0.9
@@ -13,8 +13,9 @@ clip: 1.0                  # the largest gradient norm
 relabeled: 2               # relabeled examples learned per update (when there are some)
 lean_replay: 1             # Lean proof examples learned per update, so the model keeps writing proofs
 replay_weight: 0.5
-w_start: [1.0, 0.5, 0.2]   # weights of part 1 (B's logic tokens), part 2 (passes Lean), part 3 (B's approach)
-w_end: [0.2, 0.5, 1.0]
+first_weight: 0.5          # weight of the first-tactic signal at the start; it falls to 0 over first_steps
+first_steps: 30
+first_scale: 4.0           # a first-tactic rise of this much (log-probability) counts as 1
 retries: 3                 # extra programs per problem, to replace ones that fail to run (they get no grade)
 relabel_below: 0.8         # a passing proof with similarity to B and to A both below this is relabeled
 table_every: 20            # rebuild the instruction directions from the current model every this many updates

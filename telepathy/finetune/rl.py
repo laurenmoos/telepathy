@@ -1,32 +1,29 @@
 """The model learns to write programs that turn proof A into proof B, by comparing its own programs.
 
-Each update takes `problems` problems. For each, the model writes `group` programs for the same
-prompt (statement, proof A, proof B). Each program gets the three-part grade (programs/grade.py):
+The goal: with the program running, the model writes a proof that passes Lean and follows B's steps
+rather than A's. Each update takes `problems` problems; for each, the model writes `group` programs
+for the same prompt (statement, proof A, proof B), and each program gets a grade (programs/grade.py):
 
-    part 1   one pass with the program running: how much more ready the model is to write B's
-             tactic and lemma names, minus A's if those rise
-    part 2   the proof the model writes with the program running passes Lean
-    part 3   it passes and follows B's approach (B's names, in B's order)
+    validity * direction + first_weight * first
 
-One Lean run per update checks every proof. A program's advantage is its grade minus its group's
-mean, divided by the group's spread; the update raises the probability of the programs above the
-mean and lowers the others.
+validity is how far the proof gets in Lean (1 if it passes), direction is how much more it follows B
+than A, and first is a cheap early signal (the rise in the probability of B's first tactic minus
+A's) whose weight falls to 0 over training. One Lean run per update checks every proof. A program's
+advantage is its grade minus its group's mean, over the group's spread; the update makes the programs
+above the mean more likely and the others less likely.
 
-Syntax costs nothing, so the training is spent on the logic:
-    - a name that is not an instruction is ignored (its read gives zeros, its write does nothing);
-    - a program that still fails to run is replaced (up to `retries`) and gets no grade;
-    - a proof that fails Lean only on syntax (unknown name, parse error, timeout) gets, for parts 2
-      and 3, the mean of the proofs in its group that Lean understood.
-A proof that runs out of tokens is a real failure: the program broke the model. The amounts a
-program writes to one instruction at one token add up, and the sum is clipped to [-CAP, CAP].
+Syntax costs nothing, so training is spent on the logic: a name that is not an instruction is
+ignored; a program that still fails to run is replaced and gets no grade; a proof that fails Lean only
+on syntax (unknown name, parse error, timeout) gets the mean validity * direction of its group's
+proofs that Lean understood. A proof that runs out of tokens is a real failure. A program's writes to
+one instruction at one token add up, and the sum is clipped to [-CAP, CAP].
 
-Relabeling: a proof that passes Lean but follows neither B nor A (similarity below relabel_below to
-both) is a correct example of "turn A into this proof". It is saved with its program
-(<out>/relabeled.jsonl) and learned as a plain example, `relabeled` per update. `lean_replay` Lean
-proof examples per update keep the model writing proofs.
+A proof that passes Lean but follows neither B nor A is a correct example of "turn A into this
+proof": it is saved with its program (<out>/relabeled.jsonl) and learned as a plain example.
+`lean_replay` Lean proof examples per update keep the model writing proofs.
 
 Everything runs on this machine with no network. The trained weights are saved after every update
-(<out>/adapters), and a restart continues from them (telepathy/finetune/rl.sh restarts after a crash).
+(<out>/adapters); a restart continues from them (telepathy/finetune/rl.sh restarts after a crash).
 
     PYTHONPATH=. .venv/bin/python -m telepathy.finetune.rl [--config telepathy/finetune/rl.yaml] [--set steps=2]
 
@@ -40,7 +37,7 @@ import yaml
 
 from ..eval.a_to_b import NAME, build_table, instructions_text, load_table, save_table, view_of
 from ..eval.k_proofs import code_of
-from ..programs.grade import names, similarity, token_positions, weights, reward
+from ..programs.grade import names, similarity, validity, grade
 from ..programs.stream import generate, score
 from ..programs.tokens import first_tactic, pairs
 from ..setup.log import log
@@ -55,18 +52,14 @@ UNDERSTOOD = ("passed", "other", "ran out")    # Lean results that count; the ot
 # ---- problems
 
 class Problem:
-    """A statement with proofs A and B, the prompt for programs, and B's and A's logic tokens."""
+    """A statement with proofs A and B, the prompt for programs, and A's and B's first tactics and names."""
 
     def __init__(self, live, name, statement, A, B, prompt, words, layers):
         self.name, self.A, self.B = name, A, B
         self.thm = statement[statement.index("theorem"):].strip()
         self.v, self.first = view_of(live, statement)
-        self.targets, self.names = {}, {}
-        for k, p in (("A", A), ("B", B)):
-            enc = live.tok(p.strip() + "\n```", return_offsets_mapping=True, add_special_tokens=False)
-            ns = names(p.strip(), self.thm)
-            self.targets[k] = (enc["input_ids"], token_positions(enc["offset_mapping"], [(s, e) for _, s, e in ns]))
-            self.names[k] = [n for n, _, _ in ns]
+        self.first_ids = {k: live.tok.encode(first_tactic(p), add_special_tokens=False) for k, p in (("A", A), ("B", B))}
+        self.names = {k: [n for n, _, _ in names(p.strip(), self.thm)] for k, p in (("A", A), ("B", B))}
         self.messages = [{"role": "user", "content": prompt_text(prompt, self.thm, A, B, words, layers)}]
         self.prompt_ids = live.view(self.messages, think=False).ids
 
@@ -87,21 +80,22 @@ def a_and_b(pair, words):
 
 # ---- the grade
 
-def grade(live, pr, reply, table, proof_tokens):
-    """One program: part 1 and the proof written with it (Lean comes later, for many at once)."""
+def try_program(live, pr, reply, table, proof_tokens):
+    """One program: the first-tactic signal and the proof written with it (Lean comes later, for
+    many proofs at once)."""
     code = code_of(reply)
-    r = dict(problem=pr.name, reply=reply, code=code, part1=None, change={}, error=None, proof="")
+    r = dict(problem=pr.name, reply=reply, code=code, first=None, change={}, error=None, proof="")
     try:
         compile(code, "<program>", "exec")
         change = {}
-        for k, (ids, pos) in pr.targets.items():
-            base = score(live, pr.v.ids, ids, None, table, pr.first, positions=pos)[0]
-            s, errs = score(live, pr.v.ids, ids, code, table, pr.first, positions=pos, lenient=True, cap=CAP)
+        for k, ids in pr.first_ids.items():
+            base = score(live, pr.v.ids, ids, None, table, pr.first)[0]
+            s, errs = score(live, pr.v.ids, ids, code, table, pr.first, lenient=True, cap=CAP)
             change[k] = s - base
             r["error"] = r["error"] or (errs[0] if errs else None)
         if not any(n in table for n in NAME.findall(code)) or "write" not in code:
             r["error"] = r["error"] or "the program wrote nothing"
-        r["change"], r["part1"] = change, change["B"] - max(change["A"], 0.0)
+        r["change"], r["first"] = change, change["B"] - change["A"]
     except SyntaxError as e:
         r["error"] = f"line {e.lineno}: {e.msg}"
     except Exception as e:                       # noqa: BLE001  any failure of the program is its error
@@ -114,30 +108,32 @@ def grade(live, pr, reply, table, proof_tokens):
     return r
 
 
-def lean_and_reward(rows, probs, w):
-    """Check every proof with Lean in one run, then fill passed, similarities and reward (None for
-    a program that failed to run). A proof that failed on syntax gets, for parts 2 and 3, the mean of
-    the proofs in its group that Lean understood."""
+def lean_and_grade(rows, probs, first_weight, first_scale):
+    """Check every proof with Lean in one run, then fill passed, validity, similarities and reward
+    (None for a program that failed to run). A proof that failed on syntax gets the mean
+    validity * direction of the proofs in its group that Lean understood."""
     from ..eval.lean_errors import kind
     items = [(str(i), probs[r["problem"]].thm, r["proof"]) for i, r in enumerate(rows) if r["proof"]]
-    got = check_many(items) if items else {}
+    got = check_many(items, lines=True) if items else {}
     for i, r in enumerate(rows):
         pr = probs[r["problem"]]
-        r["passed"], msg = got.get(str(i), (False, ""))
+        r["passed"], msg, err_lines = got.get(str(i), (False, "", []))
+        r["valid"] = validity(r["passed"], err_lines, r["proof"])
         r["lean"] = msg[:1000]
         r["lean_kind"] = ("ran out" if r.get("ran_out") and not r["passed"]
                           else kind(r["passed"], msg) if r["proof"] else "no proof")
         got_names = [n for n, _, _ in names(r["proof"], pr.thm)]
         r["sim_b"], r["sim_a"] = similarity(got_names, pr.names["B"]), similarity(got_names, pr.names["A"])
-        r["reward"] = None if r["error"] is not None else reward(r["part1"], r["passed"], r["sim_b"], w)
+        r["reward"] = (None if r["error"] is not None
+                       else grade(r["first"], r["valid"], r["sim_b"], r["sim_a"], first_weight, first_scale))
     for name in probs:
         grp = [r for r in rows if r["problem"] == name and r["reward"] is not None]
-        part1_only = lambda r: reward(r["part1"], False, 0.0, w)
-        understood = [r["reward"] - part1_only(r) for r in grp if r["lean_kind"] in UNDERSTOOD]
+        first_only = lambda r: grade(r["first"], 0.0, 0.0, 0.0, first_weight, first_scale)
+        understood = [r["reward"] - first_only(r) for r in grp if r["lean_kind"] in UNDERSTOOD]
         fill = float(np.mean(understood)) if understood else 0.0
         for r in grp:
             if r["lean_kind"] not in UNDERSTOOD:
-                r["reward"] = part1_only(r) + fill
+                r["reward"] = first_only(r) + fill
     return rows
 
 
@@ -250,22 +246,25 @@ def test(live, test_probs, table, cfg, step, out):
     rows, plain = [], []
     for pr in test_probs:
         reply = live.generate(pr.messages, cfg["max_tokens"], 0.0, False)
-        rows.append(grade(live, pr, reply, table, cfg["proof_tokens"]))
+        rows.append(try_program(live, pr, reply, table, cfg["proof_tokens"]))
         text, _ = generate(live, pr.v.ids, None, table, pr.first, cfg["proof_tokens"])
-        plain.append(dict(problem=pr.name, reply="", code="", part1=0.0, change={}, error=None,
+        plain.append(dict(problem=pr.name, reply="", code="", first=0.0, change={}, error=None,
                           proof=lean.tactics("```lean\n" + text + "\n```").strip()))
-    lean_and_reward(rows + plain, {p.name: p for p in test_probs}, cfg["w_end"])
+    lean_and_grade(rows + plain, {p.name: p for p in test_probs}, 0.0, cfg["first_scale"])
     ran = [r for r in rows if r["error"] is None]
-    s = dict(step=step, problems=len(rows), ran=len(ran), part1=mean_or_none([r["part1"] for r in ran]),
+    s = dict(step=step, problems=len(rows), ran=len(ran), grade=mean_or_none([r["reward"] for r in ran]),
+             grade_without_program=mean_or_none([r["reward"] for r in plain]),
+             valid=mean_or_none([r["valid"] for r in ran]), valid_without_program=mean_or_none([r["valid"] for r in plain]),
              passed=sum(r["passed"] for r in rows), passed_without_program=sum(r["passed"] for r in plain),
              sim_b=mean_or_none([r["sim_b"] for r in rows if r["passed"]]),
              sim_b_without_program=mean_or_none([r["sim_b"] for r in plain if r["passed"]]),
              minutes=(time.time() - t0) / 60)
     with open(f"{out}/test.jsonl", "a") as f:
         f.write(json.dumps(dict(s, rows=rows, plain=plain), ensure_ascii=False) + "\n")
-    log(f"TEST after {step} updates: programs ran {s['ran']}/{s['problems']}; part 1 mean {s['part1']}; "
-        f"passed Lean {s['passed']} (without a program {s['passed_without_program']}); similarity to B of "
-        f"passing proofs {s['sim_b']} (without a program {s['sim_b_without_program']}); {s['minutes']:.1f} min")
+    log(f"TEST after {step} updates: mean grade {s['grade']} (without a program {s['grade_without_program']}); "
+        f"programs ran {s['ran']}/{s['problems']}; passed Lean {s['passed']} (without a program "
+        f"{s['passed_without_program']}); similarity to B of passing proofs {s['sim_b']} (without a program "
+        f"{s['sim_b_without_program']}); {s['minutes']:.1f} min")
 
 
 # ---- the loop
@@ -327,7 +326,7 @@ def main(argv=None):
         if state["step"] > 0 and state["step"] % cfg["table_every"] == 0 and state.get("table_at") != state["step"]:
             table = get_table(rebuild=True)
             state["table_at"] = state["step"]
-        w = weights(state["step"] / max(cfg["steps"] - 1, 1), cfg["w_start"], cfg["w_end"])
+        fw = cfg["first_weight"] * max(0.0, 1.0 - state["step"] / max(cfg["first_steps"], 1))
         chosen = []
         for _ in range(cfg["problems"]):
             i = train_ix[state["cursor"] % len(train_ix)]
@@ -340,12 +339,12 @@ def main(argv=None):
             ok = 0
             for _ in range(cfg["group"] + cfg["retries"]):       # a program that fails to run is replaced
                 reply = live.generate(pr.messages, cfg["max_tokens"], cfg["temperature"], False)
-                rows.append(grade(live, pr, reply, table, cfg["proof_tokens"]))
+                rows.append(try_program(live, pr, reply, table, cfg["proof_tokens"]))
                 ok += rows[-1]["error"] is None
                 if ok == cfg["group"]:
                     break
         t_write = time.time() - t0
-        lean_and_reward(rows, probs, w)
+        lean_and_grade(rows, probs, fw, cfg["first_scale"])
         t_lean = time.time() - t0 - t_write
         advantages(rows, probs)
         new = relabel(rows, probs, cfg["relabel_below"], step)
@@ -359,8 +358,9 @@ def main(argv=None):
         t_all = time.time() - t0
 
         ran = [r for r in rows if r["error"] is None]
-        s = dict(step=step, weights=[round(x, 3) for x in w], reward=mean_or_none([r["reward"] for r in ran]),
-                 ran=len(ran), programs=len(rows), part1=mean_or_none([r["part1"] for r in ran]),
+        s = dict(step=step, first_weight=round(fw, 3), reward=mean_or_none([r["reward"] for r in ran]),
+                 ran=len(ran), programs=len(rows), first=mean_or_none([r["first"] for r in ran]),
+                 valid=mean_or_none([r["valid"] for r in ran]),
                  passed=sum(r["passed"] for r in rows), sim_b=mean_or_none([r["sim_b"] for r in rows if r["passed"]]),
                  relabeled_new=len(new), relabeled_total=len(relabeled), learned=len(items), grad_norm=norm,
                  minutes=dict(write=t_write / 60, lean=t_lean / 60, all=t_all / 60))
@@ -369,8 +369,8 @@ def main(argv=None):
         with open(f"{out}/samples.jsonl", "a") as f:
             f.writelines(json.dumps(dict(r, step=step), ensure_ascii=False) + "\n" for r in rows)
         r3 = lambda x: None if x is None else round(x, 3)
-        log(f"update {step}: mean grade {r3(s['reward'])}; ran {s['ran']}/{s['programs']}; part 1 mean "
-            f"{r3(s['part1'])}; passed Lean {s['passed']}; similarity to B of passing proofs {r3(s['sim_b'])}; "
+        log(f"update {step}: mean grade {r3(s['reward'])}; ran {s['ran']}/{s['programs']}; first-tactic signal "
+            f"{r3(s['first'])}; validity {r3(s['valid'])}; passed Lean {s['passed']}; similarity to B of passing proofs {r3(s['sim_b'])}; "
             f"relabeled +{len(new)} ({len(relabeled)}); {t_all / 60:.1f} min "
             f"(writing {t_write / 60:.1f}, Lean {t_lean / 60:.1f})")
         state["step"] = step
