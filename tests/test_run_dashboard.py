@@ -36,6 +36,8 @@ def test_metrics_show_complete_passes_and_live_batch_loss(tmp_path):
         {"epoch": 2, "mean_reward": 2, "change": 1, "mean_loss": 0.05},
     ]
     assert data["episodes"][-1]["batch_losses"] == [100]
+    assert data["episodes"][-1]["mean_loss"] == 100
+    assert data["episodes"][5]["mean_loss"] == -0.25
     assert "policy_kl" not in data["episodes"][-2]
 
     (tmp_path / "state.json").write_text(json.dumps({"step": 6, "panel": list("abcd")}))
@@ -63,3 +65,8 @@ def test_episode_axis_includes_the_planned_run_before_the_first_checkpoint(tmp_p
     assert data["episodes_per_pass"] == 4
     assert data["current_pass"]["saved"] == 1
     assert data["passes"] == []
+
+
+def test_episode_without_backward_batches_has_no_mean_loss():
+    episode = summarize({"rounds": [], "batch_losses": []}, 1)
+    assert episode["mean_loss"] is None

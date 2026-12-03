@@ -29,6 +29,7 @@ def summarize(record: dict, step: int) -> dict:
     trials = [trial for round_ in record["rounds"] for trial in round_["trials"]]
     scored = [trial for trial in trials if isinstance(trial.get("net_reward"), (int, float))]
     archive = record.get("archive")
+    batch_losses = record.get("batch_losses", [])
     return {
         "step": step,
         "problem": record.get("problem"),
@@ -38,7 +39,8 @@ def summarize(record: dict, step: int) -> dict:
         "archived": len(archive) if archive is not None else None,
         "robust_families": record.get("robust_families"),
         "robustness_checks": record.get("robustness_checks"),
-        "batch_losses": record.get("batch_losses", []),
+        "batch_losses": batch_losses,
+        "mean_loss": average(batch_losses),
         "mean_net": average(trial["net_reward"] for trial in scored),
         "mean_dense": average(trial["rewards"][0] for trial in scored),
         "mean_solve": average(trial["rewards"][1] for trial in scored),
@@ -141,6 +143,15 @@ PAGE = """<!doctype html>
     .charts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 380px), 1fr)); margin: 12px 0; }
     canvas { display: block; width: 100%; height: 180px; margin-top: 10px; }
     .training-metrics { grid-template-columns: 1fr; }
+    .chart-grain { display: flex; justify-content: flex-end; gap: 4px; margin-bottom: 6px; }
+    .chart-grain button {
+      font: inherit; color: var(--muted); background: transparent; border: 1px solid transparent;
+      border-radius: 6px; padding: 4px 12px; cursor: pointer;
+    }
+    .chart-grain button:hover { color: var(--text); }
+    .chart-grain button[aria-pressed="true"] {
+      color: var(--text); background: var(--bg); border-color: var(--line);
+    }
     .aligned-chart + .aligned-chart { margin-top: 12px; }
     .aligned-chart canvas { height: 130px; }
     #reward { height: 225px; }
@@ -181,15 +192,19 @@ PAGE = """<!doctype html>
     </section>
     <section class="charts training-metrics" aria-label="Training metrics">
       <article class="panel">
+        <div class="chart-grain" role="group" aria-label="Reward and loss chart interval">
+          <button type="button" data-chart-grain="Epoch" aria-pressed="true">Epoch</button>
+          <button type="button" data-chart-grain="Episode" aria-pressed="false">Episode</button>
+        </div>
         <section class="aligned-chart">
-          <h2>Mean reward per epoch</h2>
+          <h2 id="reward-heading">Mean reward per epoch</h2>
           <small id="pass-summary">Waiting for episodes</small>
-          <canvas id="passes" role="img" aria-label="Mean reward per epoch"></canvas>
+          <canvas id="passes" role="img" aria-labelledby="reward-heading"></canvas>
         </section>
         <section class="aligned-chart">
-          <h2>Mean policy loss per epoch</h2>
+          <h2 id="loss-heading">Mean policy loss per epoch</h2>
           <small>Average of signed batch losses</small>
-          <canvas id="loss" role="img" aria-label="Mean signed policy loss per epoch"></canvas>
+          <canvas id="loss" role="img" aria-labelledby="loss-heading"></canvas>
         </section>
       </article>
       <article class="panel" id="theorem-comparison" hidden>
@@ -256,6 +271,19 @@ PAGE = """<!doctype html>
     let checkpoint = 0;
     let episodesPerPass = 0;
     let plannedEpisodes = 0;
+    let chartGrain = "Epoch";
+    const grainButtons = document.querySelectorAll("[data-chart-grain]");
+    for (const button of grainButtons) {
+      button.addEventListener("click", () => {
+        chartGrain = button.dataset.chartGrain;
+        for (const choice of grainButtons) {
+          choice.setAttribute("aria-pressed", choice === button ? "true" : "false");
+        }
+        show("reward-heading", "Mean reward per " + chartGrain.toLowerCase());
+        show("loss-heading", "Mean policy loss per " + chartGrain.toLowerCase());
+        redraw();
+      });
+    }
 
     function draw(id, series, format, {stacks = null, labels = [], percentScale = false, partial = -1,
       positions = [], axisTitle = ""} = {}) {
@@ -357,10 +385,31 @@ PAGE = """<!doctype html>
     function redraw() {
       const series = field => episodes.map(episode => episode[field]);
       const labels = episodes.map(episode => episode.step);
+      const significant = value => value === 0 ? "0" : value.toPrecision(2);
+      if (chartGrain === "Episode") {
+        const count = Math.max(plannedEpisodes, labels.at(-1) ?? 0);
+        const timeline = {
+          labels: Array.from({length: count}, (_, index) => index + 1),
+          positions: labels.map(step => step - 1),
+          partial: episodes.findIndex(episode => episode.step > checkpoint),
+          axisTitle: "Episode",
+        };
+        draw("passes", [series("mean_net")], number, timeline);
+        draw("loss", [series("mean_loss")], significant, timeline);
+      } else {
+        drawEpochMetrics(significant);
+      }
+      draw("reward", [series("mean_net")], number,
+        {labels, stacks: episodes.map(episode => rewardParts.map(([field]) => episode[field]))});
+      const passRate = episodes.map(episode => episode.trials ? episode.verified / episode.trials : null);
+      draw("outcomes", [passRate, series("noop_rate"), series("mean_displacement")], percent,
+        {labels, percentScale: true});
+    }
+
+    function drawEpochMetrics(lossFormat) {
       const latestEpoch = currentPass?.epoch ?? passes.at(-1)?.epoch ?? 0;
       const epochCount = Math.max(episodesPerPass ? plannedEpisodes / episodesPerPass : 0, latestEpoch);
       const timeline = {labels: Array.from({length: epochCount}, (_, index) => index + 1), axisTitle: "Epoch"};
-      const significant = value => value === 0 ? "0" : value.toPrecision(2);
       function drawEpochMetric(id, field, format) {
         const points = passes.map(pass => pass[field]);
         const positions = passes.map(pass => pass.epoch - 1);
@@ -372,12 +421,7 @@ PAGE = """<!doctype html>
         draw(id, [points], format, {...timeline, positions, partial});
       }
       drawEpochMetric("passes", "mean_reward", number);
-      drawEpochMetric("loss", "mean_loss", significant);
-      draw("reward", [series("mean_net")], number,
-        {labels, stacks: episodes.map(episode => rewardParts.map(([field]) => episode[field]))});
-      const passRate = episodes.map(episode => episode.trials ? episode.verified / episode.trials : null);
-      draw("outcomes", [passRate, series("noop_rate"), series("mean_displacement")], percent,
-        {labels, percentScale: true});
+      drawEpochMetric("loss", "mean_loss", lossFormat);
     }
 
     function renderTheoremComparison(panel) {
