@@ -1,11 +1,11 @@
-# Proof-to-proof programs fine-tune (finetune/train.py). Data: finetune/atob_data.py.
+# Supervised warm-start of the steering program writer.
 model: mlx-community/Qwen3-8B-4bit
-data: runs/atob_train/data
-adapter_path: runs/atob_train/adapters
+data: runs/steering/warmup
+adapter_path: runs/writer_warmup/adapters
 fine_tune_type: lora
 num_layers: 16
 lora_parameters: {rank: 8, dropout: 0.0, scale: 20.0}
-batch_size: 2
+batch_size: 1
 iters: 40
 learning_rate: 1.0e-5
 max_seq_length: 1536

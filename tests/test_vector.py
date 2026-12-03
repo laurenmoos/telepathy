@@ -1,0 +1,75 @@
+import numpy as np
+import pytest
+
+mx = pytest.importorskip("mlx.core", exc_type=ImportError)
+
+from telepathy.programs import vector
+from telepathy.programs.stream import Stream, generate_many
+
+
+def test_batched_rules_match_interpreter_with_aliases_gates_caps_and_prompt_boundary():
+    table = {"a": (0, np.array([1, 0], dtype=np.float32), 0.0, 1.0),
+             "b": (1, np.array([0, 1], dtype=np.float32), 0.0, 0.5)}
+    codes = [
+        'a = read("a")\namount = [6 if x > 0 and not reply else -0.5 for x, reply in zip(a, in_reply)]\n'
+        'write("b", amount)\nwrite("b", 0.25)',
+        'write("b", [2 * x if x < 0 else 0 for x in read("a")])',
+    ]
+    h = mx.array([[[9., 2.], [1., 0.], [-1., 0.]], [[9., 3.], [-1., 0.], [2., 1.]]])
+    audits = [{}, {}]
+    batch = vector.VectorBatch(codes, table, cap=4)
+    turn = batch.pass_([0, 1], start=0, length=3, first=1, reply_from=2)
+    actual = turn(1, turn(0, h))
+    assert turn.finish(actual, audits) == [(True, None), (True, None)]
+    expected = []
+    for i, code in enumerate(codes):
+        audit = {}
+        vm = Stream(code, table, 2, 0, 3, 1, 2, cap=4, audit=audit)
+        expected.append(vm(1, vm(0, h[i:i+1])))
+        assert audits[i]["writes"] == audit["writes"]
+    assert np.array(actual) == pytest.approx(np.array(mx.concatenate(expected)))
+
+
+@pytest.mark.parametrize("code", [
+    'write("a", [x for x in read("b")])',
+    'write("b", [x for x in read("a") if x > 0])',
+    'import os\nwrite("b", 1.0)',
+    'write("b", exec("42"))',
+])
+def test_compiler_rejects_programs_outside_the_supported_subset(code):
+    table = {"a": (0,), "b": (1,)}
+    with pytest.raises(ValueError):
+        vector.compile_program(code, table)
+
+
+def test_python_edit_replaces_one_write_and_preserves_its_rule_when_rescaled():
+    from dataclasses import replace
+    from telepathy.finetune.archive import python_edit
+    from telepathy.finetune.growth import Write, render
+
+    table = {"a": (0,), "b": (1,)}
+    parent = (Write("a", 1.0), Write("b", 1.0))
+    reply = 'write("b", [2.0 if x > 0 else -1.0 for x in read("a")])'
+    child = python_edit(parent, reply, table)
+    assert child[0] == parent[0]
+    assert len(child) == len(parent)
+    assert child[1].expression is not None
+    rescored = render((child[0], replace(child[1], strength=1.2)))
+    assert vector.compile_program(rescored, table)[1].amount.reads == {"a"}
+    assert "* 1.2" in rescored
+    assert python_edit(parent, 'write("a", [x for x in read("b")])', table) is None
+
+
+def test_vectorized_generation_matches_the_interpreter_including_fired_writes():
+    from test_gpu_batch import tiny_qwen
+
+    live = tiny_qwen()
+    direction = np.arange(32, dtype=np.float32) / 32
+    table = {"a": (0, direction, 0.0, 0.1), "b": (1, direction[::-1].copy(), 0.0, 0.1)}
+    codes = ['write("a", 1.0)', 'write("b", [2.0 if a > 0 else -1.0 for a in read("a")])']
+    old_audits, new_audits = [{}, {}], [{}, {}]
+    old = generate_many(live, [1, 2, 3], codes, table, 1, 4, audits=old_audits, capture_tokens=True)
+    new = generate_many(live, [1, 2, 3], codes, table, 1, 4, audits=new_audits,
+                        capture_tokens=True, vectorized=True)
+    assert new == old
+    assert [audit.get("writes") for audit in new_audits] == [audit.get("writes") for audit in old_audits]

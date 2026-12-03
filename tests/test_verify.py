@@ -27,3 +27,19 @@ def test_error_lines_point_into_the_proof():
     got = check_many([("extra", s, "subst h\nnorm_num\nnorm_num"), ("open", s, "subst h")], lines=True)
     assert got["extra"][0] is False and got["extra"][2] == [2]
     assert got["open"][0] is False and all(l < 1 for l in got["open"][2])
+
+
+def test_unused_simp_arguments_do_not_make_distinct_proof_families():
+    from types import SimpleNamespace
+
+    from telepathy.finetune.rl import lean_and_grade
+
+    pre = "theorem t (a : ℤ) : a ∣ a := by"
+    problem = SimpleNamespace(thm=pre, names={"A": [], "B": []}, B="")
+    proofs = ["simp", "simp [div_self]", "simp [\n  div_self, dvd_zero]", "simp only [dvd_refl]"]
+    rows = [dict(problem="t", proof=proof, error=None) for proof in proofs]
+    lean_and_grade(rows, {"t": problem})
+    assert all(row["passed"] for row in rows)
+    assert len({row["family"] for row in rows[:3]}) == 1
+    assert "name:dvd_refl" in rows[3]["family"]
+    assert sum(row["reward_components"]["new_family"] > 0 for row in rows[:3]) == 1

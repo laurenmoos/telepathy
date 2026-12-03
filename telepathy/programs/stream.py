@@ -16,11 +16,28 @@ on that token gives the same result both ways.
 
 The program runs once per instruction layer (see Stream), so its lines may come in any order.
 """
-import math, re
+import ast
+import math, re, sys
+from functools import lru_cache
 
 import numpy as np
 
-from .runtime import SAFE
+SAFE = {k: __builtins__[k] if isinstance(__builtins__, dict) else getattr(__builtins__, k) for k in (
+    "abs", "all", "any", "bool", "dict", "enumerate", "float", "int", "isinstance", "len", "list", "max", "min",
+    "range", "reversed", "round", "set", "sorted", "str", "sum", "tuple", "zip", "ValueError")}
+
+
+@lru_cache(maxsize=256)
+def compile_program(code):
+    code = re.sub(r"^[ \t]*(import\s+\S.*|from\s+\S+\s+import\s+.*)$", "", code, flags=re.M)
+    tree = ast.parse(code, filename="<program>")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.While):
+            raise ValueError("while loops are unavailable; use a bounded for loop")
+        if isinstance(node, (ast.Attribute, ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef,
+                             ast.Import, ast.ImportFrom)):
+            raise ValueError(f"unsupported Python construct: {type(node).__name__}")
+    return compile(tree, "<program>", "exec")
 
 
 class Stream:
@@ -29,7 +46,8 @@ class Stream:
     zeros (typical) for higher layers; only the writes at layer L are applied. So reads and writes may come in
     any order in the code."""
 
-    def __init__(self, code, table, n_layers, start, length, first, reply_from, lenient=False, cap=None):
+    def __init__(self, code, table, n_layers, start, length, first, reply_from, lenient=False, cap=None,
+                 audit=None):
         """start, length: the absolute positions of this pass; reply_from: the first reply position.
         lenient: a name that is not an instruction is not an error: its read gives zeros and its
         write does nothing (the names go to self.unknown). cap: the summed amount written to one
@@ -41,12 +59,16 @@ class Stream:
         self.in_reply = [start + i >= reply_from for i in self.idx]
         self.layers = sorted({v[0] for v in table.values()})
         self.values, self.errors, self.events = {}, [], []
-        code = re.sub(r"^\s*(import\s+\S.*|from\s+\S+\s+import\s+.*)$", "", code, flags=re.M)   # imports: dropped
+        self.applied = False
+        self.audit = audit
         try:
-            self.compiled = compile(code, "<program>", "exec")
+            self.compiled = compile_program(code)
         except SyntaxError as e:
             self.compiled = None
             self.errors.append(f"line {e.lineno}: {e.msg}")
+        except ValueError as e:
+            self.compiled = None
+            self.errors.append(str(e))
 
     def __call__(self, L, h):
         import mlx.core as mx
@@ -87,14 +109,34 @@ class Stream:
             self.events.append(("write", name))
             if self.table[name][0] == L:
                 writes.append((name, amounts))
+                if self.audit is not None and any(amounts):
+                    self.audit.setdefault("writes", set()).add(sys._getframe(1).f_lineno)
 
         env = dict(__builtins__=SAFE, read=read, write=write, n=len(self.idx),
                    in_reply=list(self.in_reply), instructions=sorted(self.table))
+        old_trace = sys.gettrace()
+        remaining = 20_000
+
+        def trace(frame, event, arg):
+            nonlocal remaining
+            if frame.f_code.co_filename != "<program>":
+                return None
+            if event == "line":
+                remaining -= 1
+                if remaining == 0:
+                    raise RuntimeError("steering program exceeded its execution limit")
+                if self.audit is not None:
+                    self.audit.setdefault("lines", set()).add(frame.f_lineno)
+            return trace
+
+        sys.settrace(trace)
         try:
             exec(self.compiled, env)
         except Exception as e:
             self.errors.append(f"{type(e).__name__}: {e}")
             return h
+        finally:
+            sys.settrace(old_trace)
         if writes:
             delta = np.zeros(h.shape[1:], dtype=np.float32)
             total = {}
@@ -105,6 +147,7 @@ class Stream:
                     amounts = np.clip(amounts, -self.cap, self.cap)
                 _, d, _, spread = self.table[name]
                 delta[self.idx] += amounts[:, None] * spread * d[None]
+            self.applied |= bool(np.any(delta))
             h = h + mx.array(delta)[None].astype(h.dtype)
         return h
 
@@ -124,10 +167,10 @@ def score(live, ids, target, code, table, first, per_token=False, positions=None
     program's errors). per_token: the mean over target tokens, not the sum. positions: the mean over
     only these target token indices."""
     import mlx.core as mx
-    from ..finetune.steer import forward
     seq = ids + target[:-1]
     hook = Stream(code, table, len(live.layers), 0, len(seq), first, len(ids), lenient, cap) if code else None
-    logits = forward(live.model, seq, hook)[0, len(ids) - 1:].astype(mx.float32)
+    from ..model.forward import forward_batch
+    logits = forward_batch(live.model, [seq], hook, output_from=len(ids) - 1)[0].astype(mx.float32)
     lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
     each = np.array(lp[mx.arange(len(target)), mx.array(target)])
     errors = hook.errors if hook else []
@@ -137,25 +180,105 @@ def score(live, ids, target, code, table, first, per_token=False, positions=None
     return (total / len(target) if per_token else total), errors
 
 
-def generate(live, ids, code, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None):
-    """The greedy reply after ids, with the program on every pass. Returns (text, errors)."""
+def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None,
+                  temperature=0.0, audits=None, capture_tokens=False, vectorized=False, steering_scales=None):
+    """Generate proofs for the same prompt using independent steering programs on batched GPU passes."""
     import mlx.core as mx
-    from mlx_lm.models.cache import make_prompt_cache
+    from mlx_lm.models.cache import KVCache, make_prompt_cache
+    from mlx_lm.sample_utils import make_sampler
+
+    width = len(codes)
+    if steering_scales is not None and not vectorized:
+        raise ValueError("steering scales require vectorized programs")
+    if not width:
+        return []
+    audits = audits if audits is not None else [None] * width
+    errors, out = ([[] for _ in codes] for _ in range(2))
+    stats = [dict(tokens=0, applied=False) for _ in codes]
+    active = [True] * width
+    lanes = list(range(width))
+    sample = make_sampler(temp=temperature, top_p=0.95, top_k=20) if temperature else None
     cache = make_prompt_cache(live.model)
-    mk = lambda s, n: Stream(code, table, len(live.layers), s, n, first, len(ids), lenient, cap) if code else None
-    hook = mk(0, len(ids))
-    logits = live.prefill(ids, hook, cache)
-    errors, out, pos = list(hook.errors) if hook else [], [], len(ids)
-    for _ in range(max_tokens):
-        y = int(mx.argmax(logits, axis=-1).item())
-        if y in live.stop:
+    if vectorized:
+        from .vector import VectorBatch
+        vector = VectorBatch(codes, table, cap, steering_scales)
+    pending = None
+    # Keep stochastic batches intact so dropping rows cannot change RNG draws.
+    compact = sample is None and bool(cache) and all(type(layer) is KVCache for layer in cache)
+
+    def feed(sequences, start, length):
+        nonlocal pending
+        if vectorized:
+            pending = vector.pass_(lanes, start, length, first, len(ids))
+            return live.prefill_batch(sequences, pending, cache)
+        hooks = [Stream(codes[i], table, len(live.layers), start, length, first, len(ids), lenient, cap, audits[i])
+                 if codes[i] and active[i] else None for i in lanes]
+
+        def layer_hook(layer, h):
+            if not any(vm and layer in vm.layers for vm in hooks):
+                return h
+            return mx.concatenate([vm(layer, h[i:i + 1]) if vm else h[i:i + 1]
+                                   for i, vm in enumerate(hooks)], axis=0)
+        logits = live.prefill_batch(sequences, layer_hook, cache)
+        for i, vm in zip(lanes, hooks, strict=True):
+            if vm:
+                errors[i].extend(vm.errors)
+                stats[i]["applied"] |= vm.applied
+                active[i] &= not vm.errors
+        return logits
+
+    def finish_vector_pass(output):
+        if pending is not None:
+            results = pending.finish(output, [audits[i] for i in lanes])
+            for i, (applied, error) in zip(lanes, results, strict=True):
+                stats[i]["applied"] |= applied
+                if error:
+                    errors[i].append(error)
+                    active[i] = False
+
+    logits = feed([ids] * width, 0, len(ids))
+    if max_tokens <= 0:
+        finish_vector_pass(logits)
+    for step in range(max_tokens):
+        if not any(active):
             break
-        out.append(y)
-        if stop in live.tok.decode(out[-8:]):
-            break
-        hook = mk(pos, 1)
-        logits = live.prefill([y], hook, cache)
-        if hook:
-            errors += hook.errors
-        pos += 1
-    return live.tok.decode(out).split(stop)[0], errors
+        tokens = (mx.argmax(logits, axis=-1) if sample is None else
+                  sample(logits - mx.logsumexp(logits, axis=-1, keepdims=True)))
+        finish_vector_pass(tokens)
+        tokens = tokens.tolist()
+        for i, token in zip(lanes, tokens, strict=True):
+            if not active[i]:
+                continue
+            stats[i]["tokens"] = step + 1
+            if token in live.stop:
+                active[i] = False
+                continue
+            out[i].append(token)
+            if stop in live.tok.decode(out[i][-8:]):
+                active[i] = False
+        if any(active) and step + 1 < max_tokens:
+            if compact:
+                keep = [row for row, lane in enumerate(lanes) if active[lane]]
+                if len(keep) != len(lanes):
+                    indices = mx.array(keep)
+                    for layer in cache:
+                        keys, values, offset = layer.state
+                        layer.state = keys[indices], values[indices], offset
+                    lanes = [lanes[row] for row in keep]
+                    tokens = [tokens[row] for row in keep]
+            logits = feed([[token] for token in tokens], len(ids) + step, 1)
+
+    if capture_tokens:
+        for row, tokens in zip(stats, out):
+            row["token_ids"] = tokens
+    return [(live.tok.decode(out[i]).split(stop)[0], errors[i], stats[i]) for i in range(width)]
+
+
+def generate(live, ids, code, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None,
+             temperature=0.0, stats=None, audit=None, capture_tokens=False):
+    """Single-lane entry point for the same streaming GPU decoder."""
+    (text, errors, measured), = generate_many(
+        live, ids, [code], table, first, max_tokens, stop, lenient, cap, temperature, [audit], capture_tokens)
+    if stats is not None:
+        stats.update(measured)
+    return text, errors

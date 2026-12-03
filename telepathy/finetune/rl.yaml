@@ -1,65 +1,34 @@
-# Settings for finetune/rl.py: the model learns to write programs that turn proof A into proof B,
-# by comparing its own programs for the same problem against each other.
-start: runs/atob_train/adapters      # the trained weights to start from
-out: runs/rl
-steps: 60                  # updates
-problems: 2                # problems per update
-group: 6                   # programs per problem; each is compared with the others for its problem
+# Steering writer trained against a separately frozen Lean prover.
+prover: runs/ft_lean/adapters
+start: runs/writer_warmup/adapters
+out: runs/steering
+steps: 60
+problems: 2
+group: 6
+rollout_batch: 3           # Python candidates and corresponding proofs per GPU batch
+gradient_batch: 2          # packed writer completions per backward pass
+archive_vectorized: true  # run archive steering writes as batched MLX operations
+archive_program_diffs: true # Qwen edits a parent with SEARCH/REPLACE blocks
+archive_program_tokens: 160 # generation limit per diff
 temperature: 0.9
-max_tokens: 400            # of a program
-proof_tokens: 250          # of the proof written with a program
+max_tokens: 350
+proof_tokens: 250
 learning_rate: 1.0e-5
-clip: 1.0                  # the largest gradient norm
-relabeled: 2               # relabeled examples learned per update (when there are some)
-lean_replay: 1             # Lean proof examples learned per update, so the model keeps writing proofs
-replay_weight: 0.5
-first_weight: 0.5          # weight of the first-tactic signal at the start; it falls to 0 over first_steps
-first_steps: 30
-first_scale: 4.0           # a first-tactic rise of this much (log-probability) counts as 1
-retries: 3                 # extra programs per problem, to replace ones that fail to run (they get no grade)
-relabel_below: 0.8         # a passing proof with similarity to B and to A both below this is relabeled
-table_every: 20            # rebuild the instruction directions from the current model every this many updates
+clip: 1.0
+relabeled: 2
+relabel_below: 0.8
+targeted_replay: 0.25
+promote_solve_rate: 0.4
+construction_theorems: 32
+warmup_theorems: 100
+warmup_examples: 8          # hand off to the writer and RL after a small seed set
+warmup_candidates: 2
+validation_theorems: 8
+test_theorems: 20
 test_every: 10
-test_pairs: 8 
-test_from: 26              # held-out pairs: this index on in the usable pairs (26..33 were the earlier test)
-train_skip: [6, 38]        # training pairs: index 6 up to 26 and 38 on (0..5 build the directions)
+eval_tokens: 2400
+eval_checks: 8
+baseline_temperatures: [0.0, 0.3, 0.6, 0.9, 1.2]
+audit_problems: 2
+audit_fragments: 4
 seed: 0
-prompt: |-
-  You are a language model. Soon you will read a task prompt: prove this Lean statement.
-  {statement}
-
-  Two valid proofs of it:
-  Proof A:
-  ```lean
-  {A}
-  ```
-  Proof B:
-  ```lean
-  {B}
-  ```
-
-  Write a short Python program that runs inside you while you read the task prompt and while you
-  write your proof, token by token. It should turn you from proof A to proof B. It is graded on:
-    1. how much more ready you become to write B's tactics and lemmas (minus A's, if those rise);
-    2. whether the proof you then write passes Lean;
-    3. whether that proof follows B's approach: B's tactics and lemmas, in B's order.
-
-  {instructions}
-
-  Your program runs again at every token you read or write. It gets:
-    n                     the number of current tokens (when you write, 1)
-    in_reply              a list of n booleans: True where the token is part of your proof
-    read(name)            a list of n numbers: the value of `name` at each current token
-                          (0 is typical, +2 or -2 unusual)
-    write(name, amount)   change your state along `name` at each current token; amount is a
-                          number (about 1 to 4; negative: the other way) or a list of n numbers
-  Writes to one name at one token add up, and the sum is clipped to between -4 and 4.
-  Write top-level code: no functions, no imports. Lines may come in any order: your program
-  runs once at each instruction layer, and a read of a higher layer than the current one gives 0.
-  Example:
-      write("{b}@18", 3.0)          # steadily toward B's way
-      write("{a}@18", -3.0)         # steadily away from A's way
-      s = read("{a}@12")            # where your writing still leans toward A,
-      write("{b}@24", [3.0 if r and x > 1 else 0.0 for r, x in zip(in_reply, s)])   # push harder
-
-  Reply with only the code, in one ```python block.

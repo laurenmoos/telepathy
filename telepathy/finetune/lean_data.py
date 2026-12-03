@@ -26,9 +26,9 @@ from ..setup.settings import settings
 from ..tasks.lean import task as lean
 from ..tasks.lean.approach import signature
 from ..tasks.lean.judge import problems
-from .verify import HEADER, check_many, statement_of
+from .verify import HEADER, VERIFIER_VERSION, check_many, statement_of
 
-WORKBOOK = "data/lean_workbook/lean_workbook.json"
+WORKBOOK = os.environ.get("TELEPATHY_WORKBOOK", "data/lean_workbook/lean_workbook.json")
 
 
 def norm(text):
@@ -70,9 +70,14 @@ def held_out(fc, n, offset=0):
     """{name: statement}: n workbook statements that are not in the training sample nor in miniF2F,
     in a fixed random order, from `offset`. Each statement has the miniF2F header."""
     wb, sample = eligible(fc)
-    used = {x["formal_statement"] for x in sample}
+    used = {norm(x["formal_statement"]) for x in sample}
     banned = {norm(s) for split in ("Valid", "Test") for s in problems(split).values()}
-    rest = [x for x in wb if x["formal_statement"] not in used and norm(x["formal_statement"]) not in banned]
+    rest = []
+    for item in wb:
+        key = norm(item["formal_statement"])
+        if key not in used and key not in banned:
+            rest.append(item)
+            used.add(key)
     rest = random.Random(fc["seed"] + 1).sample(rest, len(rest))[offset:offset + n]
     return {re.search(r"theorem\s+(\S+)", x["formal_statement"]).group(1):
             HEADER + "\n" + statement_of(x["formal_statement"]) for x in rest}
@@ -82,7 +87,8 @@ def record(tok, statement, proof):
     full = statement if "import" in statement else HEADER + "\n" + statement
     prompt = tok.apply_chat_template([{"role": "user", "content": lean.prompt(full)[0]}], tokenize=False,
                                      add_generation_prompt=True, enable_thinking=False)
-    return dict(prompt=prompt, completion=f"```lean\n{proof.strip()}\n```<|im_end|>\n")
+    return dict(prompt=prompt, completion=f"```lean\n{proof.strip()}\n```<|im_end|>\n",
+                theorem=norm(statement))
 
 
 def main(argv=None):
@@ -92,19 +98,23 @@ def main(argv=None):
     banned = {norm(s) for split in ("Valid", "Test") for s in problems(split).values()}
     _, wb = eligible(fc)
     todo = candidates(wb, banned, fc["candidates"])
+    fingerprints = {key: hashlib.sha256(f"{statement}\0{proof}".encode()).hexdigest()
+                    for key, statement, proof in todo}
     path = f"{a.out}/verified.jsonl"
     done = {}
     if os.path.exists(path):
         for line in open(path):
             r = json.loads(line)
-            done[r["key"]] = r
+            if r.get("version") == VERIFIER_VERSION and r.get("fingerprint") == fingerprints.get(r["key"]):
+                done[r["key"]] = r
     left = [c for c in todo if c[0] not in done] if fc["check"] else []
     log(f"{len(wb)} statements, {len(todo)} candidate proofs, {len(left)} left to check")
     batches = [left[i:i + fc["batch"]] for i in range(0, len(left), fc["batch"])]
     with ProcessPoolExecutor(fc["workers"]) as pool, open(path, "a") as f:
         for n, got in enumerate(pool.map(check_many, batches), 1):
             for key, (ok, msg) in got.items():
-                done[key] = dict(key=key, passed=ok, lean=msg[:500])
+                done[key] = dict(key=key, passed=ok, lean=msg[:500], version=VERIFIER_VERSION,
+                                 fingerprint=fingerprints[key])
                 f.write(json.dumps(done[key], ensure_ascii=False) + "\n")
             f.flush()
             ok = sum(r["passed"] for r in done.values())
@@ -119,7 +129,7 @@ def main(argv=None):
             kept[name].append(record(tok, st, proof))
     split = {"train": [], "valid": []}
     for name, recs in kept.items():
-        valid = int(hashlib.md5(name.encode()).hexdigest(), 16) % 100 < fc["valid_percent"]
+        valid = int(hashlib.md5(recs[0]["theorem"].encode()).hexdigest(), 16) % 100 < fc["valid_percent"]
         split["valid" if valid else "train"] += [dict(r, statement=name) for r in recs]
     for s, recs in split.items():
         with open(f"{a.out}/data/{s}.jsonl", "w") as f:

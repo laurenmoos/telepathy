@@ -39,17 +39,21 @@ class Live:
         self.stop = {self.tok.eos_token_id, *[self.tok.convert_tokens_to_ids(t) for t in ("<|im_end|>", "<|endoftext|>")]}
         self.end_think = self.tok.convert_tokens_to_ids("</think>")
 
-    def view(self, messages, think=True):
+    def view(self, messages, think=True, tools=None):
         text = self.tok.apply_chat_template(messages, tokenize=False, add_generation_prompt=True,
-                                            enable_thinking=think)
+                                            enable_thinking=think, **({"tools": tools} if tools else {}))
         enc = self.tok(text, return_offsets_mapping=True, add_special_tokens=False)
         return View(text, enc["input_ids"], enc["offset_mapping"])
 
     def prefill(self, ids, hook=None, cache=None):
         """The prompt pass. Returns the logits [1, vocab] for the next token."""
+        return self.prefill_batch([ids], hook, cache)
+
+    def prefill_batch(self, ids, hook=None, cache=None):
+        """Run equal-length token sequences with one optional hook per model layer."""
         import mlx.core as mx
         from mlx_lm.models.base import create_attention_mask
-        h = self.model.model.embed_tokens(mx.array([ids]))
+        h = self.model.model.embed_tokens(mx.array(ids))
         mask = create_attention_mask(h, cache[0] if cache else None)
         for L, layer in enumerate(self.layers):
             h = layer(h, mask, cache[L] if cache else None)
@@ -62,8 +66,35 @@ class Live:
         x = logits.astype(mx.float32)
         return np.array(x - mx.logsumexp(x, axis=-1, keepdims=True))[0]
 
+    def generate_batch(self, prompt_ids, max_tokens, temperature, return_token_ids=False):
+        """Sample Python completions and count decoded tokens, including a stop token."""
+        from mlx_lm.generate import BatchGenerator
+        from mlx_lm.sample_utils import make_sampler
+        width = len(prompt_ids)
+        batch = BatchGenerator(
+            self.model, max_tokens=max_tokens, stop_tokens=[[t] for t in sorted(t for t in self.stop if t is not None)],
+            sampler=make_sampler(temp=temperature, top_p=0.95, top_k=20),
+            completion_batch_size=width, prefill_batch_size=width,
+        )
+        try:
+            uids = batch.insert(prompt_ids)
+            texts = {uid: [] for uid in uids}
+            sampled = {uid: [] for uid in uids} if return_token_ids else None
+            counts = dict.fromkeys(uids, 0)
+            while responses := batch.next_generated():
+                for response in responses:
+                    counts[response.uid] += 1
+                    if sampled is not None:
+                        sampled[response.uid].append(response.token)
+                    if response.finish_reason != "stop":
+                        texts[response.uid].append(response.token)
+            return [(self.tok.decode(texts[uid]), counts[uid], sampled[uid]) if sampled is not None
+                    else (self.tok.decode(texts[uid]), counts[uid]) for uid in uids]
+        finally:
+            batch.close()
+
     def generate(self, messages, max_tokens=768, temperature=0.6, think=True, think_tokens=None,
-                 repetition_penalty=None, hook=None):
+                 repetition_penalty=None, hook=None, stats=None):
         """A reply to the chat. With think and think_tokens, the thinking is closed after
         think_tokens tokens and the answer follows, up to max_tokens more."""
         import mlx.core as mx
@@ -103,4 +134,6 @@ class Live:
             else:
                 logits = feed([y])
         run(logits, max_tokens, False)
+        if stats is not None:
+            stats["tokens"] = len(out)
         return self.tok.decode([t for t in out if t not in self.stop])

@@ -1,0 +1,262 @@
+"""Translate a restricted subset of Python steering into batched MLX operations."""
+
+import ast
+import operator
+from dataclasses import dataclass
+
+import numpy as np
+
+
+@dataclass(frozen=True, eq=False)
+class Expr:
+    op: str
+    args: tuple
+    reads: frozenset = frozenset()
+    boolean: bool = False
+
+
+@dataclass(frozen=True)
+class WriteOp:
+    name: str
+    amount: Expr
+    line: int
+
+
+ARITHMETIC = {ast.Add: "add", ast.Sub: "sub", ast.Mult: "mul"}
+COMPARE = {ast.Gt: "gt", ast.GtE: "ge", ast.Lt: "lt", ast.LtE: "le",
+           ast.Eq: "eq", ast.NotEq: "ne"}
+
+
+def call(node, name, arity=None):
+    return (isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+            and node.func.id == name and not node.keywords
+            and (arity is None or len(node.args) == arity))
+
+
+def name_of(node, table):
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, str) or node.value not in table:
+        raise ValueError("read and write require a named feature in the current table")
+    return node.value
+
+
+def expr(op, *args, boolean=False):
+    return Expr(op, args, frozenset().union(*(arg.reads for arg in args)), boolean)
+
+
+def compile_program(code, table):
+    """Accept pure expressions and length-preserving list comprehensions. Never execute source."""
+    if len(code) > 4096:
+        raise ValueError("steering program is too long")
+    try:
+        tree = ast.parse(code)
+    except SyntaxError as e:
+        raise ValueError(str(e)) from e
+    if sum(1 for _ in ast.walk(tree)) > 1024:
+        raise ValueError("steering program has too many operations")
+    variables = {}
+
+    def scalar(node, slots):
+        if isinstance(node, ast.Name) and node.id in slots:
+            return slots[node.id]
+        if isinstance(node, ast.Constant):
+            if type(node.value) is bool:
+                return Expr("constant", (node.value,), boolean=True)
+            if type(node.value) in (int, float) and abs(node.value) <= 64:
+                return Expr("constant", (float(node.value),))
+        if isinstance(node, ast.UnaryOp):
+            inner = scalar(node.operand, slots)
+            if isinstance(node.op, ast.USub) and not inner.boolean:
+                return expr("neg", inner)
+            if isinstance(node.op, ast.Not) and inner.boolean:
+                return expr("not", inner, boolean=True)
+        if isinstance(node, ast.BinOp) and type(node.op) in ARITHMETIC:
+            left, right = scalar(node.left, slots), scalar(node.right, slots)
+            if not (left.boolean or right.boolean):
+                return expr(ARITHMETIC[type(node.op)], left, right)
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 and type(node.ops[0]) in COMPARE:
+            left, right = scalar(node.left, slots), scalar(node.comparators[0], slots)
+            if not (left.boolean or right.boolean):
+                return expr(COMPARE[type(node.ops[0])], left, right, boolean=True)
+        if isinstance(node, ast.BoolOp):
+            terms = [scalar(value, slots) for value in node.values]
+            if all(term.boolean for term in terms):
+                op = "and" if isinstance(node.op, ast.And) else "or"
+                result = terms[0]
+                for term in terms[1:]:
+                    result = expr(op, result, term, boolean=True)
+                return result
+        if isinstance(node, ast.IfExp):
+            condition, yes, no = (scalar(part, slots) for part in (node.test, node.body, node.orelse))
+            if condition.boolean and yes.boolean == no.boolean:
+                return expr("where", condition, yes, no, boolean=yes.boolean)
+        raise ValueError("unsupported Python expression in steering program")
+
+    def vector(node):
+        if call(node, "read", 1):
+            name = name_of(node.args[0], table)
+            return Expr("read", (name,), frozenset({name}))
+        if isinstance(node, ast.Name):
+            if node.id == "in_reply":
+                return Expr("in_reply", (), boolean=True)
+            if node.id in variables:
+                return variables[node.id]
+        if isinstance(node, ast.ListComp) and len(node.generators) == 1:
+            generator = node.generators[0]
+            if not generator.ifs and not generator.is_async:
+                if call(generator.iter, "zip") and isinstance(generator.target, ast.Tuple):
+                    sources, targets = generator.iter.args, generator.target.elts
+                else:
+                    sources, targets = [generator.iter], [generator.target]
+                if len(sources) == len(targets) and 0 < len(targets) <= 8 and all(
+                        isinstance(target, ast.Name) for target in targets):
+                    names = [target.id for target in targets]
+                    if len(set(names)) == len(names):
+                        inputs = [vector(source) for source in sources]
+                        body = scalar(node.elt, dict(zip(names, inputs)))
+                        return expr("each", body, *inputs, boolean=body.boolean)
+        raise ValueError("use read, in_reply, or a length-preserving list comprehension")
+
+    writes = []
+    for statement in tree.body:
+        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(
+                statement.targets[0], ast.Name):
+            name = statement.targets[0].id
+            if name in ("read", "write", "zip", "in_reply"):
+                raise ValueError("cannot redefine the steering interface")
+            variables[name] = vector(statement.value)
+            continue
+        if not isinstance(statement, ast.Expr) or not call(statement.value, "write", 2):
+            raise ValueError("only feature assignments and write calls are supported")
+        name_node, amount_node = statement.value.args
+        name = name_of(name_node, table)
+        try:
+            amount = vector(amount_node)
+        except ValueError:
+            amount = scalar(amount_node, {})
+            if amount.boolean:
+                raise ValueError("a scalar write amount must be numeric")
+        if any(table[read][0] > table[name][0] for read in amount.reads):
+            raise ValueError("a write cannot read a later layer")
+        writes.append(WriteOp(name, amount, statement.lineno))
+    if code.strip() and not writes:
+        raise ValueError("expected at least one write")
+    return tuple(writes)
+
+
+class VectorBatch:
+    """Compile one program per proof, then pack their writes into a matrix multiply."""
+
+    def __init__(self, codes, table, cap, scales=None):
+        import mlx.core as mx
+
+        self.programs = [compile_program(code or "", table) for code in codes]
+        self.scales = [1.0] * len(codes) if scales is None else scales
+        if len(self.scales) != len(codes):
+            raise ValueError("expected one steering strength per program")
+        self.cap = cap
+        read_names = {name for program in self.programs for write in program for name in write.amount.reads}
+        write_names = {write.name for program in self.programs for write in program}
+        self.read_matrices = {}
+        self.write_matrices = {}
+        for layer in sorted({table[name][0] for name in read_names | write_names}):
+            reads = [name for name in table if name in read_names and table[name][0] == layer]
+            writes = [name for name in table if name in write_names and table[name][0] == layer]
+            if reads:
+                self.read_matrices[layer] = (
+                    reads, mx.array(np.stack([table[name][1] for name in reads], axis=1)),
+                    mx.array([float(table[name][2]) for name in reads]),
+                    mx.array([float(table[name][3]) for name in reads]),
+                )
+            if writes:
+                self.write_matrices[layer] = writes, mx.array(np.stack([table[name][3] * table[name][1] for name in writes]))
+
+    def pass_(self, lanes, start, length, first, reply_from):
+        return VectorPass(self, lanes, start, length, first, reply_from)
+
+
+class VectorPass:
+    def __init__(self, batch, lanes, start, length, first, reply_from):
+        import mlx.core as mx
+
+        self.batch = batch
+        self.lanes = lanes
+        positions = mx.arange(start, start + length)
+        self.mask = positions >= first
+        self.in_reply = positions >= reply_from
+        self.length = length
+        self.reads = {}
+        self.flags = []
+        self.operations = {
+            "add": operator.add, "sub": operator.sub, "mul": operator.mul, "neg": operator.neg,
+            "gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le,
+            "eq": operator.eq, "ne": operator.ne, "where": mx.where, "not": mx.logical_not,
+            "and": mx.logical_and, "or": mx.logical_or,
+        }
+
+    def amount(self, value, row, cache):
+        if value not in cache:
+            if value.op == "constant":
+                result = value.args[0]
+            elif value.op == "read":
+                result = self.reads[value.args[0]][row]
+            elif value.op == "in_reply":
+                result = self.in_reply
+            elif value.op == "each":
+                result = self.amount(value.args[0], row, cache)
+            else:
+                result = self.operations[value.op](*(self.amount(arg, row, cache) for arg in value.args))
+            cache[value] = result
+        return cache[value]
+
+    def __call__(self, layer, h):
+        import mlx.core as mx
+
+        if layer in self.batch.read_matrices:
+            names, directions, means, spreads = self.batch.read_matrices[layer]
+            projected = (h.astype(mx.float32) @ directions - means) / spreads
+            self.reads.update((name, projected[..., col]) for col, name in enumerate(names))
+        if layer not in self.batch.write_matrices:
+            return h
+        names, directions = self.batch.write_matrices[layer]
+        rows = []
+        for row, lane in enumerate(self.lanes):
+            amounts, cached = {}, {}
+            invalid = mx.array(False)
+            for op in self.batch.programs[lane]:
+                if op.name not in names:
+                    continue
+                value = mx.array(self.amount(op.amount, row, cached), dtype=mx.float32)
+                raw = mx.where(self.mask, value * self.batch.scales[lane], 0)
+                invalid = invalid | mx.any(~mx.isfinite(raw))
+                self.flags.append((row, op.line, mx.any(raw != 0)))
+                amounts[op.name] = amounts.get(op.name, 0) + raw
+            zero = mx.zeros(self.length)
+            packed = mx.stack([amounts.get(name, zero) for name in names], axis=-1)
+            if self.batch.cap is not None:
+                packed = mx.clip(packed, -self.batch.cap, self.batch.cap)
+            rows.append(mx.where(invalid, 0, packed))
+            self.flags.append((row, -1, invalid))
+        delta = mx.stack(rows) @ directions
+        self.flags.extend((row, 0, mx.any(delta[row] != 0)) for row in range(len(rows)))
+        return h + delta.astype(h.dtype)
+
+    def finish(self, logits, audits):
+        """Record fired writes used by the reward calculation, without tracing Python lines."""
+        import mlx.core as mx
+
+        statuses = [(False, None)] * len(self.lanes)
+        if not self.flags:
+            return statuses
+        measured = mx.stack([flag for _, _, flag in self.flags])
+        mx.eval(logits, measured)
+        for (row, line, _), active in zip(self.flags, measured.tolist(), strict=True):
+            if not active:
+                continue
+            applied, error = statuses[row]
+            if line == -1:
+                statuses[row] = applied, "steering write was not finite"
+            elif line == 0:
+                statuses[row] = True, error
+            elif audits[row] is not None:
+                audits[row].setdefault("writes", set()).add(line)
+        return statuses

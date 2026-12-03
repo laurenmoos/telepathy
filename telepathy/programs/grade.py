@@ -1,30 +1,22 @@
-"""The grade of a program that should turn proof A into proof B.
-
-The goal: with the program running, the model writes a proof that passes Lean and follows B's
-steps rather than A's. The grade:
-
-    validity * direction  +  first_weight * first
-
-    validity    1 if the proof passes Lean; otherwise the share of its lines before Lean's first
-                error (n/(n+1) if every line ran but goals are left open). Dense, and always
-                aimed at a valid proof.
-    direction   (1 + similarity to B - similarity to A) / 2, in [0, 1]: the proof's tactic and
-                lemma names compared with B's and A's, in order.
-    first       the rise in the log-probability of B's first tactic minus the rise for A's, divided
-                by first_scale and clipped to [-1, 1]. A cheap signal for the start of training;
-                first_weight goes to 0 as training goes on.
-
-    names(proof, statement)            [(name, start, end)]: the tactic and lemma names in a proof
-    similarity(x, y)                   0..1: how much two name sequences agree, in order
-    validity(passed, error_lines, proof)
-    grade(first, validity, sim_b, sim_a, first_weight, first_scale)
-"""
+"""Changed-output and verified proof-family rewards."""
 import re
 
 WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9'.]*[?!]?")
 SYNTAX = {"by", "at", "with", "fun", "only", "from", "using", "this", "in", "then", "else", "if", "let",
           "do", "for", "show", "theorem", "lemma", "example", "lean", "sorry"}
 HYP = re.compile(r"h[a-z]{0,3}[0-9']*")          # h, h1, hx, hab, h' (hypothesis names)
+PROOF_CHANGE_CREDIT = 0.05
+REWARD_VERSION = "proof_change_v1"
+ARCHIVE_REWARD_VERSION = "displacement_v1"
+REWARD_COMPONENTS = ("proof_change", "complete_proof", "target_match", "new_family")
+
+
+def uncomment(proof):
+    return re.sub(r"/-.*?-/|--[^\n]*", "", proof, flags=re.S)
+
+
+def proof_key(row):
+    return tuple(uncomment(row["proof"]).split()) if not row.get("error") else ()
 
 
 def names(proof, statement=""):
@@ -53,19 +45,18 @@ def similarity(x, y):
     return 2 * prev[-1] / (len(x) + len(y))
 
 
-def validity(passed, error_lines, proof):
-    """1 if passed; else the share of the proof's lines before the first error. error_lines are
-    proof lines from finetune.verify.check_many(lines=True); a negative one (goals left open)
-    means every line ran."""
-    n = max(len(proof.strip().splitlines()), 1)
-    if passed:
-        return 1.0
-    inside = [l for l in error_lines if l >= 0]
-    if inside:
-        return min(min(inside), n) / n
-    return n / (n + 1) if error_lines else 0.0
-
-
-def grade(first, valid, sim_b, sim_a, first_weight, first_scale=4.0):
-    direction = (1.0 + sim_b - sim_a) / 2
-    return valid * direction + first_weight * max(-1.0, min(1.0, first / first_scale))
+def portfolio_rewards(rows, targeted):
+    """Score one theorem's candidate group. Only a verified family can earn a diversity bonus."""
+    seen = set()
+    for row in rows:
+        family = row["family"]
+        passed = row["passed"] and not row["error"]
+        bonus = bool(passed and (row["follows_target"] if targeted else family and family not in seen))
+        changed = row.get("proof_changed") and not row["error"]
+        row["reward_components"] = dict(proof_change=PROOF_CHANGE_CREDIT if changed else 0.0,
+                                        complete_proof=float(passed),
+                                        target_match=0.5 * bool(targeted and bonus),
+                                        new_family=0.5 * bool(not targeted and bonus))
+        row["reward"] = sum(row["reward_components"].values())
+        if passed and family:
+            seen.add(family)

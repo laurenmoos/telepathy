@@ -57,3 +57,8 @@ def test_lenient_unknown_name_does_nothing():
 def test_cap_clips_the_summed_writes():
     out, s = run('write("a@1", 3.0)\nwrite("a@1", 3.0)\nwrite("b@2", -1.0)', np.zeros((2, 4), dtype=np.float32), cap=4.0)
     assert not s.errors and out[1, 0] == 4 and out[1, 1] == -1
+
+
+def test_vm_rejects_unbounded_while_loops():
+    s = Stream("while True:\n    pass", table(), 3, 0, 1, 0, 1)
+    assert s.errors and "while" in s.errors[0]

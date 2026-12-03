@@ -1,14 +1,4 @@
-"""Step 0, read: the plain states of the problem at hand, and candidate read instructions in them.
-
-    record(layers, positions)   a hook that saves the residual stream at those layers and positions
-    gather(live, ids, ...)      the plain states: one prompt pass with no program, as {layer: [n, d]}
-    candidates(states, k)       at each layer, the k directions along which the tokens vary most
-
-Only this problem's tokens are used (from its first token to the last prompt token). The model
-reads causally, so the tokens before them are the same on every problem and say nothing about it.
-The candidates are noisy: they come from one problem. The cache (cache.py) keeps the ones that come
-back on later problems.
-"""
+"""Collect residual-stream states at selected layers and token positions."""
 import numpy as np
 
 
@@ -32,13 +22,3 @@ def gather(live, ids, layers, positions, program=None):
     rec = Record(layers, positions, program)
     lp = live.logprobs(live.prefill(ids, rec))
     return rec.states, lp
-
-
-def candidates(states, k):
-    """[(layer, unit direction)]: at each layer, the top k principal directions of the tokens."""
-    out = []
-    for L, x in sorted(states.items()):
-        x = x - x.mean(0)
-        _, _, vt = np.linalg.svd(x, full_matrices=False)
-        out += [(L, vt[j] / np.linalg.norm(vt[j])) for j in range(min(k, len(vt)))]
-    return out

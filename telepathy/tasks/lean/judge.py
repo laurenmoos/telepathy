@@ -8,7 +8,8 @@
 """
 import os, re, subprocess, tempfile
 
-ROOT = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "lean", "miniF2F")
+ROOT = os.environ.get("TELEPATHY_LEAN_ROOT", os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))), "lean", "miniF2F"))
 
 
 def problems(split="Valid"):
@@ -31,7 +32,7 @@ def check(statement, proof, timeout=120):
     """Is `proof` (tactics) a proof of `statement` (ending ":= by")? Old spellings are fixed first."""
     proof = normalize(proof)
     body = "\n".join("  " + line for line in proof.strip("\n").splitlines())
-    with tempfile.NamedTemporaryFile("w", suffix=".lean", dir=ROOT, delete=False) as f:
+    with tempfile.NamedTemporaryFile("w", suffix=".lean", delete=False) as f:
         f.write(statement + "\n" + body + "\n")
         path = f.name
     try:
