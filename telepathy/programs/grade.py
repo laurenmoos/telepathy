@@ -1,12 +1,10 @@
-"""Changed-output and verified proof-family rewards."""
+"""Normalize proofs and identify tactics and lemma references."""
 import re
 
 WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9'.]*[?!]?")
 SYNTAX = {"by", "at", "with", "fun", "only", "from", "using", "this", "in", "then", "else", "if", "let",
           "do", "for", "show", "theorem", "lemma", "example", "lean", "sorry"}
 HYP = re.compile(r"h[a-z]{0,3}[0-9']*")          # h, h1, hx, hab, h' (hypothesis names)
-PROOF_CHANGE_CREDIT = 0.05
-ARCHIVE_REWARD_VERSION = "displacement_v1"
 
 
 def uncomment(proof):

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import random
+import shutil
 
 from .program_search import DIFF_PREFIX, apply_diff, submitted_program
 
@@ -80,6 +81,43 @@ def evaluate(writer, cases):
     return dict(counts=dict(Counter(row["outcome"] for row in rows)), cases=rows)
 
 
+def teach_requested_edits(writer, adapter, out, steps, seed):
+    """Supervised updates on known-correct patches from the edit benchmark."""
+    import mlx.core as mx
+    import mlx.nn as nn
+    import mlx.optimizers as optim
+    from mlx.utils import tree_flatten, tree_map
+    from ..model.forward import nll
+
+    model = writer.model
+    model.freeze()
+    for _, module in model.named_modules():
+        if hasattr(module, "lora_a"):
+            module.unfreeze(keys=["lora_a", "lora_b"], strict=False)
+    if not tree_flatten(model.trainable_parameters()):
+        raise ValueError("The supervised editor needs an existing LoRA adapter")
+    optimizer = optim.Adam(learning_rate=1e-5)
+    gradients = nn.value_and_grad(model, nll)
+    training = edit_cases("train")
+    rng = random.Random(seed)
+    for step in range(1, steps + 1):
+        total = None
+        for case in rng.sample(training, 4):
+            prompt = prompt_ids(writer, case)
+            target = writer.tok.encode(case.patch[len(DIFF_PREFIX):] + "<|im_end|>", add_special_tokens=False)
+            _, gradient = gradients(model, prompt + target, len(prompt))
+            total = gradient if total is None else tree_map(lambda a, b: a + b, total, gradient)
+            mx.eval(total)
+        gradient, _ = optim.clip_grad_norm(tree_map(lambda value: value / 4, total), 1.0)
+        optimizer.update(model, gradient)
+        mx.eval(model.parameters(), optimizer.state)
+        if step % 4 == 0 or step == steps:
+            print(f"Editor updates: {step}/{steps}", flush=True)
+    out.mkdir()
+    mx.save_safetensors(str(out / "adapters.safetensors"), dict(tree_flatten(model.trainable_parameters())))
+    shutil.copyfile(adapter / "adapter_config.json", out / "adapter_config.json")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", default="mlx-community/Qwen3-8B-4bit")
@@ -93,7 +131,6 @@ def main(argv=None):
 
     import mlx.core as mx
     from ..model.live import Live
-    from .rl import Learner, atomic_write
 
     args.out.mkdir(parents=True, exist_ok=False)
     mx.random.seed(args.seed)
@@ -101,25 +138,13 @@ def main(argv=None):
     writer.model.eval()
     held_out = edit_cases("test")
     before = evaluate(writer, held_out)
-    atomic_write(args.out / "before.json", json.dumps(before, indent=2) + "\n")
+    (args.out / "before.json").write_text(json.dumps(before, indent=2) + "\n")
     print("Before:", before["counts"], flush=True)
     if args.steps:
-        train = edit_cases("train")
-        learner = Learner(writer, dict(gradient_batch=1, learning_rate=1e-5, clip=1.0))
-        rng = random.Random(args.seed)
-        for step in range(1, args.steps + 1):
-            items = []
-            for case in rng.sample(train, 4):
-                prompt = prompt_ids(writer, case)
-                target = writer.tok.encode(case.patch[len(DIFF_PREFIX):] + "<|im_end|>", add_special_tokens=False)
-                items.append((prompt + target, len(prompt), 1.0))
-            learner.step(items)
-            if step % 4 == 0 or step == args.steps:
-                print(f"Editor updates: {step}/{args.steps}", flush=True)
-        learner.save(str(args.out), str(args.adapter))
+        teach_requested_edits(writer, args.adapter, args.out / "adapters", args.steps, args.seed)
         writer.model.eval()
         after = evaluate(writer, held_out)
-        atomic_write(args.out / "after.json", json.dumps(after, indent=2) + "\n")
+        (args.out / "after.json").write_text(json.dumps(after, indent=2) + "\n")
         print("After:", after["counts"], flush=True)
 
 

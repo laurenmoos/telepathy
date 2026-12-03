@@ -1,0 +1,72 @@
+{
+  "version": 1,
+  "demo": true,
+  "problems": [
+    {
+      "id": "example_square_nonnegative",
+      "statement": "theorem example_square_nonnegative (a b : ℝ) : 0 ≤ (a - b) ^ 2 := by",
+      "individuals": {
+        "p01": {
+          "source": "write('feature_12_00@12', 1.0)",
+          "fitness": 0.2,
+          "components": {"proof_progress": 0.2},
+          "lean": {"passed": false, "proof": "ring", "diagnostic": "Unsolved goal: 0 ≤ (a - b) ^ 2"}
+        },
+        "p02": {
+          "source": "write('feature_24_03@24', 1.0)",
+          "fitness": 0.15,
+          "components": {"proof_progress": 0.15},
+          "lean": {"passed": false, "proof": "linarith", "diagnostic": "linarith failed to find a contradiction"}
+        },
+        "p03": {
+          "source": "write('feature_12_00@12', 1.0)\nwrite('feature_24_03@24', 1.0)",
+          "fitness": 1.0,
+          "components": {"lean_verified": 1.0},
+          "lean": {"passed": true, "proof": "exact sq_nonneg (a - b)", "route": "sq_nonneg"}
+        },
+        "p04": {
+          "source": "write('feature_12_00@12', 0.5)",
+          "fitness": 0.27,
+          "components": {"proof_progress": 0.27},
+          "lean": {"passed": false, "proof": "simp [pow_two]", "diagnostic": "Unsolved goal after simp"}
+        },
+        "p05": {
+          "source": "write('feature_12_00@12', 0.5)\nwrite('feature_24_03@24', 1.0)",
+          "fitness": 1.25,
+          "components": {"lean_verified": 1.0, "strength_robustness": 0.25},
+          "lean": {"passed": true, "proof": "positivity", "route": "positivity"}
+        }
+      },
+      "generations": [
+        {
+          "number": 0,
+          "starter": null,
+          "survivors": ["p01", "p02"],
+          "proposals": [
+            {"operator": "seed", "parents": [], "child": "p01", "status": "evaluated"},
+            {"operator": "seed", "parents": [], "child": "p02", "status": "evaluated"}
+          ]
+        },
+        {
+          "number": 1,
+          "starter": "p01",
+          "survivors": ["p03", "p04", "p02"],
+          "proposals": [
+            {"operator": "crossover", "parents": ["p01", "p02"], "child": "p03", "status": "evaluated"},
+            {"operator": "mutation", "parents": ["p01"], "child": "p04", "status": "evaluated"}
+          ]
+        },
+        {
+          "number": 2,
+          "starter": "p03",
+          "survivors": ["p05", "p03", "p04"],
+          "proposals": [
+            {"operator": "crossover", "parents": ["p03", "p04"], "child": "p05", "status": "evaluated", "output": "write('feature_12_00@12', 0.5)\nwrite('feature_24_03@24', 1.0)"},
+            {"operator": "mutation", "parents": ["p03"], "child": "p03", "status": "cached"},
+            {"operator": "mutation", "parents": ["p03"], "status": "invalid", "error": "The patch did not match the parent source."}
+          ]
+        }
+      ]
+    }
+  ]
+}

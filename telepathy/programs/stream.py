@@ -251,6 +251,8 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
                 continue
             stats[i]["tokens"] = step + 1
             if token in live.stop:
+                if capture_tokens:
+                    stats[i]["stop_token"] = token
                 active[i] = False
                 continue
             out[i].append(token)

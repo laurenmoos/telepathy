@@ -1,9 +1,20 @@
 # Evolving steering programs with Qwen
 
-Train Qwen to be a reliable program editor. Given a parent program and a concrete edit request, it should produce a small diff that applies, makes the requested change, and leaves unrelated code alone. Use ordinary before-and-after examples for this, including edits to the steering language we actually use. Test on held-out programs by applying the diff and checking the result against the intended change. That gives us a measure of editing skill without needing to run the prover.
+Keep a population of cached, evaluated programs for each Lean theorem. The
+feature table stays fixed. Seed the cache with single writes. On later
+generations, A is the highest-fitness surviving program. B is another tested
+survivor that can offer a different instruction or proof route. Give Qwen the
+sources and past results of both programs and explicitly ask it to merge them.
+Also sample mutations of A. Qwen and the prover stay frozen.
 
-The open-ended part is deciding which edit will change a frozen prover’s behavior in a useful way. That’s where FunSearch comes in. Qwen proposes edits to a selected parent, the frozen prover tries each new program, and Lean checks the resulting proof. The search keeps useful variants as starting points and skips exact repeats. Qwen can use a few recent or promising program-and-outcome pairs as ordinary prompt context. Keep the full trace for inspection.
+Run distinct uncached children in batches, check each proof with Lean, and
+save the outcomes. Fitness uses verification, partial proof progress,
+robustness and inactive writes. Use proof routes and active features in
+selection to preserve useful alternatives for a later cross. Keep the best
+program as the next starter. Among equally fit programs, prefer the one with
+more active write sites.
 
-Start with `lean_workbook_plus_28319`. In the saved run, 17 of 18 proposals were duplicates. Qwen kept switching a weight between 1.0 and 2.0. The one new program used 2.0 and produced `norm_cast`, which Lean verified. Qwen could express the edit. The trace tells us little about whether it could make more complex edits reliably, or whether seeing both outcomes would have helped it explore.
-
-Measure the current Qwen checkpoint on the held-out edit examples, then see if training improves it. On the theorem, replay with and without prior outcomes using the same editor, prover, reward, and proposal budget. Read the resulting edits in order and count new compilable programs and distinct Lean-verified proofs. If edits fail to apply or change the wrong code, inspect the editing examples. If edits apply but keep revisiting the same programs, inspect what the search showed Qwen. Use those observations to decide what the editor needs to learn and what information the search should pass it.
+Test the loop on one theorem. Check that the merge prompt includes both cached
+outcomes, that duplicate proposals reuse the cache, and that the dashboard
+shows both parents and the resulting program. See the
+[run and trace guide](../../funsearch-handoff.md) for scoring and launch details.

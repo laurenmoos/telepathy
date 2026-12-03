@@ -66,7 +66,7 @@ class Live:
         x = logits.astype(mx.float32)
         return np.array(x - mx.logsumexp(x, axis=-1, keepdims=True))[0]
 
-    def generate_batch(self, prompt_ids, max_tokens, temperature, return_token_ids=False):
+    def generate_batch(self, prompt_ids, max_tokens, temperature, *, record_tokens=False):
         """Sample Python completions and count decoded tokens, including a stop token."""
         from mlx_lm.generate import BatchGenerator
         from mlx_lm.sample_utils import make_sampler
@@ -79,8 +79,8 @@ class Live:
         try:
             uids = batch.insert(prompt_ids)
             texts = {uid: [] for uid in uids}
-            sampled = {uid: [] for uid in uids} if return_token_ids else None
             counts = dict.fromkeys(uids, 0)
+            sampled = {uid: [] for uid in uids} if record_tokens else None
             while responses := batch.next_generated():
                 for response in responses:
                     counts[response.uid] += 1

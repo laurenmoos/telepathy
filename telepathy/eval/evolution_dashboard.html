@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Telepathy Evolution</title>
+  <style>
+    :root { color-scheme: light; --page: #f5f4ef; --card: #fffefa; --ink: #232d2a; --muted: #54645c;
+      --line: #d9ded5; --green: #246750; --lime: #e4efcb; --amber: #895120; --code: #f2f3ec;
+      font: 15px/1.45 system-ui, sans-serif; color: var(--ink); background: var(--page); }
+    * { box-sizing: border-box; }
+    body { margin: 0; }
+    main { width: min(1260px, calc(100% - 48px)); margin: 38px auto 60px; }
+    header, .toolbar, .chart-head { display: flex; justify-content: space-between; align-items: center; gap: 14px; flex-wrap: wrap; }
+    header { align-items: end; margin-bottom: 20px; }
+    h1, h2, h3, p { margin: 0; }
+    h1 { font-size: clamp(32px, 5vw, 50px); letter-spacing: -.06em; line-height: 1.05; }
+    h2 { font-size: 19px; letter-spacing: -.02em; }
+    h3 { font-size: 14px; }
+    .muted, label, th { color: var(--muted); }
+    .demo { display: inline-block; margin-top: 10px; padding: 3px 10px; border-radius: 16px; color: #365137; background: var(--lime); font-size: 13px; }
+    [hidden] { display: none !important; }
+    label { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; font-size: 13px; }
+    select { max-width: min(360px, 82vw); padding: 8px 10px; border: 1px solid var(--line); color: var(--ink); border-radius: 6px; background: var(--card); font: inherit; }
+    .panel { padding: 18px; background: var(--card); border: 1px solid var(--line); border-radius: 9px; }
+    #statement { margin: 10px 0 16px; overflow-wrap: anywhere; white-space: pre-wrap; }
+    .mono, pre, code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+    .metrics { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 12px; }
+    .metrics .panel { padding: 13px 17px; }
+    .metrics strong { display: block; font-size: 29px; font-weight: 620; letter-spacing: -.04em; }
+    .metrics span, .legend, .subtle { font-size: 13px; }
+    .chart-head { margin-bottom: 8px; }
+    .legend { display: flex; gap: 12px; color: var(--muted); }
+    .legend span::before { content: ""; display: inline-block; width: 14px; height: 3px; background: var(--swatch); margin: 0 5px 3px 0; }
+    canvas { width: 100%; height: 162px; display: block; }
+    .analysis { display: grid; grid-template-columns: minmax(290px, 1fr) minmax(0, 1.65fr); gap: 12px; margin-top: 12px; align-items: start; }
+    .scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; font-size: 13px; }
+    th, td { padding: 9px 7px; text-align: left; border-bottom: 1px solid var(--line); white-space: nowrap; }
+    td:last-child, th:last-child { text-align: right; }
+    tr.selected { background: var(--lime); }
+    .table-button { color: var(--green); border: 0; padding: 2px; background: transparent; font: inherit; text-decoration: underline; text-underline-offset: 3px; cursor: pointer; }
+    button:focus-visible, select:focus-visible, summary:focus-visible { outline: 2px solid var(--green); outline-offset: 2px; }
+    .pass { color: var(--green); }
+    .fail { color: var(--amber); }
+    .parents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 10px; }
+    .program { padding: 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+    .program header { margin: 0 0 5px; align-items: baseline; }
+    .program .mono { overflow-wrap: anywhere; }
+    .result { border-color: #9bbb9e; }
+    .relationship { margin: 6px 0; text-align: center; color: var(--green); font-size: 13px; }
+    pre { margin: 9px 0; font-size: 12px; white-space: pre-wrap; overflow-wrap: anywhere; background: var(--code); padding: 9px; border-radius: 4px; }
+    summary { cursor: pointer; font-size: 13px; color: var(--green); }
+    details + details { margin-top: 5px; }
+    #lineage > h2 { margin-bottom: 12px; }
+    .second-table { margin-top: 21px; }
+    .notice { margin: 12px 0; }
+    @media (max-width: 820px) { .analysis { grid-template-columns: 1fr; } }
+    @media (max-width: 560px) { main { width: calc(100% - 24px); margin-top: 24px; }
+      .metrics { grid-template-columns: repeat(2, 1fr); } .panel { padding: 13px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>Telepathy Evolution</h1><p class="demo" id="demo" hidden>Illustrative data</p></div>
+    <div class="toolbar" id="controls" hidden>
+      <label>Theorem <select id="problem"></select></label>
+      <label>Generation <select id="generation"></select></label>
+    </div>
+  </header>
+  <p id="notice" class="notice muted" role="status">Loading trace…</p>
+  <div id="dashboard" hidden>
+    <p id="statement" class="mono muted"></p>
+    <section class="metrics" aria-label="Generation metrics">
+      <div class="panel"><span class="muted">Best fitness</span><strong id="best">—</strong></div>
+      <div class="panel"><span class="muted">New rollouts</span><strong id="rollouts">—</strong></div>
+      <div class="panel"><span class="muted">Cache hits</span><strong id="cache-hits">—</strong></div>
+      <div class="panel"><span class="muted">Survivors</span><strong id="survivors">—</strong></div>
+    </section>
+    <section class="panel" aria-labelledby="history-title">
+      <div class="chart-head"><h2 id="history-title">Fitness by generation</h2>
+        <div class="legend"><span style="--swatch: #246750">Best</span><span style="--swatch: #9b622d">Median</span></div></div>
+      <canvas id="history" role="img" aria-label="Fitness by generation"></canvas>
+    </section>
+    <div class="analysis">
+      <section class="panel" aria-label="Generation contents">
+        <div class="chart-head"><h2>Proposals</h2><p id="invalid" class="subtle muted"></p></div>
+        <p id="no-proposals" class="subtle muted" hidden>No proposals in this generation.</p>
+        <div class="scroll"><table id="proposals-table"><thead><tr><th scope="col">Program</th><th scope="col">Operator</th><th scope="col">Outcome</th><th scope="col">Fitness</th></tr></thead><tbody id="proposals"></tbody></table></div>
+        <h2 class="second-table">Survivors</h2>
+        <div class="scroll"><table><thead><tr><th scope="col">Program</th><th scope="col">Lean</th><th scope="col">Fitness</th></tr></thead><tbody id="population"></tbody></table></div>
+      </section>
+      <section class="panel" id="lineage" aria-labelledby="lineage-title">
+        <h2 id="lineage-title">Program lineage</h2><div id="lineage-content"></div>
+      </section>
+    </div>
+  </div>
+</main>
+<script>
+  const byId = (id) => document.getElementById(id);
+  const format = (value) => typeof value === "number" ? value.toLocaleString(undefined, { maximumFractionDigits: 3 }) : "—";
+  const element = (tag, value, className) => {
+    const node = document.createElement(tag);
+    if (value != null) node.textContent = value;
+    if (className) node.className = className;
+    return node;
+  };
+  const lookup = (problem, id) => Object.hasOwn(problem.individuals, id) ? problem.individuals[id] : null;
+  const labels = { evaluated: "Evaluated", cached: "Cache hit", invalid: "Invalid", error: "Rollout error" };
+  let trace, lastResponse, problemId, generationNumber, selection;
+
+  function options(select, values, chosen) {
+    select.replaceChildren(...values.map(([value, label]) => {
+      const option = element("option", label);
+      option.value = value;
+      return option;
+    }));
+    select.value = chosen;
+  }
+
+  function draw(generations, selected) {
+    const canvas = byId("history");
+    const width = canvas.clientWidth, height = canvas.clientHeight;
+    if (!width || !height) return;
+    const scale = window.devicePixelRatio || 1;
+    canvas.width = Math.round(width * scale);
+    canvas.height = Math.round(height * scale);
+    const ctx = canvas.getContext("2d");
+    ctx.scale(scale, scale);
+    const points = generations.filter(({ metrics }) => metrics.best != null);
+    canvas.setAttribute("aria-label", points.map(({number, metrics}) => `Generation ${number}, best ${format(metrics.best)}, median ${format(metrics.median)}`).join(". ") || "No fitness measurements");
+    ctx.font = "12px system-ui";
+    if (!points.length) { ctx.fillStyle = "#54645c"; ctx.fillText("No fitness measurements yet.", 8, 24); return; }
+    const values = points.flatMap(({ metrics }) => [metrics.best, metrics.median]);
+    const low = Math.min(0, ...values), high = Math.max(...values, low + 0.1);
+    const left = 48, right = width - 16, top = 13, bottom = height - 26;
+    const first = points[0].number, last = points.at(-1).number;
+    const x = (n) => last === first ? (left + right) / 2 : left + (n - first) / (last - first) * (right - left);
+    const y = (n) => bottom - (n - low) / (high - low) * (bottom - top);
+    ctx.textAlign = "right";
+    for (let i = 0; i <= 3; i++) {
+      const value = low + (high - low) * i / 3, row = y(value);
+      ctx.beginPath(); ctx.moveTo(left, row); ctx.lineTo(right, row);
+      ctx.lineWidth = 1; ctx.strokeStyle = "#d9ded5"; ctx.stroke();
+      ctx.fillStyle = "#54645c"; ctx.fillText(format(value), left - 7, row + 4);
+    }
+    if (selected >= first && selected <= last) {
+      ctx.beginPath(); ctx.moveTo(x(selected), top); ctx.lineTo(x(selected), bottom);
+      ctx.strokeStyle = "#a7b5a7"; ctx.setLineDash([3, 4]); ctx.stroke(); ctx.setLineDash([]);
+    }
+    for (const [metric, color] of [["median", "#9b622d"], ["best", "#246750"]]) {
+      ctx.beginPath(); ctx.strokeStyle = color; ctx.fillStyle = color; ctx.lineWidth = 2;
+      points.forEach(({number, metrics}, i) => (i ? ctx.lineTo(x(number), y(metrics[metric])) : ctx.moveTo(x(number), y(metrics[metric]))));
+      ctx.stroke();
+      points.forEach(({number, metrics}) => { ctx.beginPath(); ctx.arc(x(number), y(metrics[metric]), 3, 0, 2 * Math.PI); ctx.fill(); });
+    }
+    ctx.fillStyle = "#54645c"; ctx.textAlign = "center";
+    const tickEvery = Math.max(1, Math.ceil(points.length / Math.max(1, Math.floor((right - left) / 65))));
+    points.forEach(({number}, i) => { if (i % tickEvery === 0) ctx.fillText(`Gen ${number}`, x(number), height - 5); });
+  }
+
+  function disclosure(label, content) {
+    const details = element("details");
+    details.append(element("summary", label), element("pre", content));
+    return details;
+  }
+
+  function programCard(problem, id, role, fallback) {
+    const program = lookup(problem, id);
+    const card = element("article", null, role === "Child" ? "program result" : "program");
+    const heading = element("header");
+    heading.append(element("h3", role), element("span", id, "mono subtle muted"));
+    card.append(heading);
+    if (!program) { card.append(element("p", fallback || "No cached evaluation.", "muted")); return card; }
+    const lean = program.lean || {};
+    const outcome = program.error ? "Rollout error" : lean.passed === true ? "Lean verified" : lean.passed === false ? "Lean rejected" : "Lean verdict unavailable";
+    card.append(element("p", `${outcome} · Fitness ${format(program.fitness)}`, lean.passed === true ? "pass" : "subtle muted"));
+    if (lean.route) card.append(element("p", lean.route, "subtle muted"));
+    if (program.source) card.append(element("pre", program.source, "mono"));
+    const details = [program.error, lean.proof, lean.diagnostic].filter(Boolean).join("\n\n");
+    if (details) card.append(disclosure("Lean feedback", details));
+    if (program.components && Object.keys(program.components).length) {
+      const components = Object.entries(program.components).map(([key, value]) => `${key.replaceAll("_", " ")}  ${format(value)}`).join("\n");
+      card.append(disclosure("Fitness components", components));
+    }
+    return card;
+  }
+
+  function lineage(problem, proposal, individual) {
+    const content = byId("lineage-content");
+    content.replaceChildren();
+    if (!proposal) { content.append(programCard(problem, individual, "Cached individual")); return; }
+    if (proposal.parents?.length) {
+      const parents = element("div", null, "parents");
+      proposal.parents.forEach((id, i) => parents.append(programCard(problem, id, i ? "Parent B" : "Parent A")));
+      content.append(parents, element("p", proposal.operator === "crossover" ? "↓  Merge request for A and B" : "↓  Revision request for A", "relationship"));
+    }
+    content.append(programCard(problem, proposal.child, "Child", proposal.error || labels[proposal.status]));
+    if (proposal.edit) content.append(disclosure("Qwen’s edit", proposal.edit));
+    if (proposal.output) content.append(disclosure("Qwen’s proposed merge", proposal.output));
+  }
+
+  function row(cells, active) {
+    const tr = element("tr", null, active ? "selected" : null);
+    cells.forEach((cell) => {
+      const td = element("td");
+      td.append(cell);
+      tr.append(td);
+    });
+    return tr;
+  }
+
+  function pick(label, kind, id, generation) {
+    const button = element("button", label, "table-button");
+    button.type = "button";
+    button.dataset.selection = `${kind}:${id}`;
+    button.setAttribute("aria-pressed", String(selection?.kind === kind && selection.id === id));
+    button.addEventListener("click", () => {
+      selection = {kind, id, generation};
+      render();
+      const picked = [...document.querySelectorAll("button[data-selection]")].find((node) => node.dataset.selection === button.dataset.selection);
+      picked?.focus({preventScroll: true});
+    });
+    return button;
+  }
+
+  function render() {
+    const problems = trace?.problems || [];
+    byId("demo").hidden = !trace?.demo;
+    const problem = problems.find(({id}) => id === problemId) || problems[0];
+    byId("notice").hidden = Boolean(problem);
+    byId("notice").textContent = trace?.message || "No theorems in this trace yet.";
+    byId("controls").hidden = byId("dashboard").hidden = !problem;
+    if (!problem) return;
+    problemId = problem.id;
+    const generations = [...problem.generations].sort((a, b) => a.number - b.number);
+    const generation = generations.find(({number}) => number === generationNumber) || generations.at(-1);
+    options(byId("problem"), problems.map(({id}) => [id, id]), problem.id);
+    options(byId("generation"), [["latest", "Latest"], ...generations.map(({number}) => [number, number])], generationNumber != null && generation?.number === generationNumber ? generationNumber : "latest");
+    byId("statement").textContent = problem.statement || "";
+    byId("best").textContent = format(generation?.metrics.best);
+    byId("rollouts").textContent = format(generation?.metrics.rollouts);
+    byId("cache-hits").textContent = format(generation?.metrics.cache_hits);
+    byId("survivors").textContent = format(generation?.survivors.length);
+    byId("invalid").textContent = generation?.metrics.invalid ? `${generation.metrics.invalid} invalid` : "";
+    draw(generations, generation?.number);
+
+    const proposals = generation?.proposals || [];
+    const survivors = generation?.survivors || [];
+    if (selection?.kind === "proposal" && (selection.generation !== generation?.number || !proposals[selection.id])) selection = null;
+    if (selection?.kind === "individual" && !survivors.includes(selection.id)) selection = null;
+    if (!selection && proposals.length) {
+      const first = proposals.findIndex(({status}) => status === "evaluated");
+      selection = { kind: "proposal", id: Math.max(0, first), generation: generation.number };
+    }
+    if (!selection && survivors.length) selection = {kind: "individual", id: survivors[0]};
+    byId("no-proposals").hidden = Boolean(proposals.length);
+    byId("proposals-table").hidden = !proposals.length;
+    byId("proposals").replaceChildren(...proposals.map((proposal, i) => row([
+      pick(proposal.child || `Attempt ${i + 1}`, "proposal", i, generation.number), proposal.operator, labels[proposal.status] || proposal.status,
+      format(lookup(problem, proposal.child)?.fitness),
+    ], selection?.kind === "proposal" && selection.id === i)));
+    byId("population").replaceChildren(...survivors.map((id) => {
+      const program = lookup(problem, id);
+      const passed = program?.lean?.passed;
+      return row([pick(id === generation.starter ? `${id} · starter` : id, "individual", id),
+        element("span", passed === true ? "Verified" : passed === false ? "Rejected" : "—", passed === true ? "pass" : "muted"),
+        format(program?.fitness)], selection?.kind === "individual" && selection.id === id);
+    }));
+    if (selection?.kind === "proposal") lineage(problem, proposals[selection.id]);
+    else if (selection) lineage(problem, null, selection.id);
+    else byId("lineage-content").replaceChildren(element("p", "No programs to inspect yet.", "muted"));
+  }
+
+  byId("problem").addEventListener("change", (event) => { problemId = event.target.value; generationNumber = null; selection = null; render(); });
+  byId("generation").addEventListener("change", (event) => { generationNumber = event.target.value === "latest" ? null : Number(event.target.value); selection = null; render(); });
+  window.addEventListener("resize", () => { if (trace?.problems?.length) render(); });
+
+  async function refresh() {
+    try {
+      const response = await fetch("/api/run", {cache: "no-store"});
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const content = await response.text();
+      if (content !== lastResponse) { trace = JSON.parse(content); render(); lastResponse = content; }
+    } catch (error) {
+      lastResponse = null;
+      byId("notice").hidden = false;
+      byId("notice").textContent = `Could not refresh the trace. ${error.message}`;
+    } finally { setTimeout(refresh, 2500); }
+  }
+  refresh();
+</script>
+</body>
+</html>

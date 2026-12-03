@@ -32,7 +32,7 @@ def test_error_lines_point_into_the_proof():
 def test_unused_simp_arguments_do_not_make_distinct_proof_families():
     from types import SimpleNamespace
 
-    from telepathy.finetune.rl import lean_and_grade
+    from telepathy.finetune.proof_execution import lean_and_grade
 
     pre = "theorem t (a : ℤ) : a ∣ a := by"
     problem = SimpleNamespace(thm=pre)

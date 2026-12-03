@@ -32,20 +32,20 @@ def test_aliases_cannot_cross_instruction_and_rollout_splits():
 
 
 def test_inert_program_cannot_receive_credit_for_plain_proof(monkeypatch):
-    from telepathy.finetune import rl
+    from telepathy.finetune import proof_execution
     pr = SimpleNamespace(name="p", ids=[1], first=0, prefix="")
 
     def generate(*args, stats, **kwargs):
         stats.update(tokens=3, applied=False)
         return "trivial", []
 
-    monkeypatch.setattr(rl, "generate", generate)
-    assert rl.run_proof(None, pr, {}, "x = 1", 10)["error"]
-    assert rl.run_proof(None, pr, {}, None, 10)["error"] is None
+    monkeypatch.setattr(proof_execution, "generate", generate)
+    assert proof_execution.run_proof(None, pr, {}, "x = 1", 10)["error"]
+    assert proof_execution.run_proof(None, pr, {}, None, 10)["error"] is None
 
 
 def test_family_ignores_comments_and_local_claim_names():
-    from telepathy.finetune.rl import family_of
+    from telepathy.finetune.proof_execution import family_of
 
     statement = "theorem t : True := by"
     a = "have firstClaim : True := by trivial\nexact firstClaim"

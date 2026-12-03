@@ -241,7 +241,7 @@ class VectorPass:
         return h + delta.astype(h.dtype)
 
     def finish(self, logits, audits):
-        """Record fired writes used by the reward calculation, without tracing Python lines."""
+        """Record executed write sites without tracing Python lines."""
         import mlx.core as mx
 
         statuses = [(False, None)] * len(self.lanes)
