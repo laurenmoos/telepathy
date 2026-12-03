@@ -231,6 +231,9 @@ def run_manifest(cfg, settings):
                    archive_vectorized=True, archive_program_diffs=True)
     if cfg.get("edit_feedback"):
         archive["edit_feedback"] = True
+    if cfg.get("revision_novelty"):
+        archive["revision_novelty"] = cfg["revision_novelty"]
+        archive["revision_novelty_version"] = 1
     return dict(
         model=settings["model_path"],
         prover_digest=digest_file(prover / "adapters.safetensors"),
@@ -294,6 +297,9 @@ def main(argv=None):
         parser.error("archive_program_tokens must be at most 256")
     if type(cfg["edit_feedback"]) is not bool:
         parser.error("edit_feedback must be true or false")
+    novelty = cfg["revision_novelty"]
+    if type(novelty) not in (int, float) or not 0 <= novelty <= 0.25:
+        parser.error("revision_novelty must be a number between 0 and 0.25")
     if not isinstance(cfg["temperature"], (int, float)) or not math.isfinite(cfg["temperature"]) or cfg["temperature"] <= 0:
         parser.error("temperature must be positive and finite")
     panel = cfg["archive_panel"]

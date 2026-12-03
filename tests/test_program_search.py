@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from telepathy.finetune.program_search import (
-    apply_diff, changed_lines, completion_training_items, render_feedback, search, submitted_program,
+    apply_diff, changed_lines, completion_training_items, render_feedback, revision_signature, search, submitted_program,
 )
 
 
@@ -148,3 +148,49 @@ def test_feedback_omits_current_parent_and_keeps_complete_entries_within_budget(
     assert "program 5\nOutcome:" in text
     assert "program 6" not in text and "too long" not in text
     assert len(text) <= 2400
+
+
+def test_revision_shape_ignores_tuning_and_degenerate_reads():
+    bank = {"a": (0,), "b": (1,), "c": (1,)}
+    parent = "write('a', 1.0)"
+    def signature(child):
+        return revision_signature(parent, child, bank, {1}, {1, 2})
+
+    assert not signature("write('a', -2.0)")
+    assert not signature("write('a', [2 if x > 0 else 2 for x in read('a')])")
+    assert signature(parent + "\nwrite('b', 2)") == signature(parent + "\nwrite('c', 3)")
+    assert signature(parent + "\nwrite('b', [2 if x > 0 else 0 for x in read('a')])") != signature(
+        parent + "\nwrite('b', 2)")
+    assert not revision_signature(parent, parent + "\nwrite('b', 2)", bank, {1}, {1})
+
+
+def test_new_revision_gets_reward_once_even_when_proof_is_unchanged():
+    bank = {"a": (0,), "b": (1,), "c": (1,)}
+    root = "write('a', 1.0)"
+    baseline = dict(error=None, passed=False, family=(), proof="same", lean="unsolved")
+    record = dict(baseline=baseline, starter=dict(baseline, code=root, write_lines=[1]), rounds=[])
+    targets = [root + "\nwrite('b', 1.0)", root + "\nwrite('c', 2.0)", "write('a', 2.0)"]
+
+    class Writer:
+        tok = SimpleNamespace(encode=lambda text, **kwargs: [7])
+
+        def view(self, messages, **kwargs):
+            return SimpleNamespace(ids=[9])
+
+        def generate_batch(self, prompts, *args, **kwargs):
+            return [(f"{root}\n=======\n{target}\n>>>>>>> REPLACE", 1, [10 + i])
+                    for i, target in enumerate(targets)]
+
+    def execute(codes):
+        return [dict(baseline, code=code, write_lines=list(range(1, len(code.splitlines()) + 1)))
+                for code in codes]
+
+    cfg = dict(archive_trials=3, archive_width=1, group=3, rollout_batch=3,
+               temperature=0.55, revision_novelty=0.10)
+    result, items = search(Writer(), SimpleNamespace(thm="theorem x : True := by", name="x"),
+                           cfg, random.Random(0), bank, [], root, record, execute, lambda _: None)
+    trials = result["rounds"][0]["trials"]
+    assert [trial["revision_reward"] for trial in trials] == [0.10, 0.0, 0.0]
+    assert all(trial["rewards"] == [0, 0, 0] for trial in trials)
+    assert trials[0]["net_reward"] == pytest.approx(0.05)
+    assert next(weight for ids, _, weight in items if ids[-1] == 10) > 0

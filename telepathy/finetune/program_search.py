@@ -74,22 +74,52 @@ def apply_diff(parent, reply, bank):
     return submitted_program("\n".join(original), bank)
 
 
+def expression_key(node):
+    if not isinstance(node, Expr):
+        return node
+    return node.op, tuple(expression_key(arg) for arg in node.args)
+
+
 def changed_lines(parent, child, bank):
     """Identify changed writes even if their operands changed through an assignment."""
-    def key(node):
-        if not isinstance(node, Expr):
-            return node
-        return node.op, tuple(key(arg) for arg in node.args)
-
-    old = Counter((write.name, key(write.amount)) for write in compile_program(parent, bank))
+    old = Counter((write.name, expression_key(write.amount)) for write in compile_program(parent, bank))
     changed = []
     for write in compile_program(child, bank):
-        entry = write.name, key(write.amount)
+        entry = write.name, expression_key(write.amount)
         if old[entry]:
             old[entry] -= 1
         else:
             changed.append(write.line)
     return changed
+
+
+def revision_signature(parent, child, bank, parent_lines, child_lines):
+    """Classify edits to active writes by structure, ignoring strengths and feature IDs."""
+    def operations(expr):
+        if expr.op == "each":
+            return operations(expr.args[0])
+        if expr.op == "where" and expression_key(expr.args[1]) == expression_key(expr.args[2]):
+            return operations(expr.args[1])
+        return {expr.op}.union(*(operations(arg) for arg in expr.args if isinstance(arg, Expr)))
+
+    def key(write):
+        ops = operations(write.amount)
+        signal = "read" if "read" in ops else "reply" if "in_reply" in ops else "scalar"
+        return write.name, ("conditional_" + signal if "where" in ops and signal != "scalar" else signal)
+
+    old, new = compile_program(parent, bank), compile_program(child, bank)
+
+    def delta(operation, source, reference, active):
+        kept = Counter(map(key, reference))
+        for write in source:
+            target, shape = key(write)
+            if kept[target, shape]:
+                kept[target, shape] -= 1
+            elif write.line in active:
+                yield operation, shape
+
+    return frozenset((*delta("remove", old, new, parent_lines),
+                      *delta("add", new, old, child_lines)))
 
 
 def completion_training_items(groups):
@@ -186,6 +216,8 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
     expanded = Counter()
     outputs = {proof_key(baseline), proof_key(starter)}
     families = {signature(baseline), signature(starter)}
+    revision_weight = cfg.get("revision_novelty", 0.0)
+    revision_types = set()
     attempted = checked = rejected = 0
     record.update(policy_mode="program_diff", edit_feedback=feedback, attempted_programs=0,
                   rejected_programs=0, rejected_diffs=[])
@@ -243,8 +275,17 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
             if row["error"]:
                 penalty = max(penalty, PROOF_CHANGE_CREDIT)
             dense = dense * displacement if not penalty else 0.0
+            revision, revision_reward = frozenset(), 0.0
+            if revision_weight and not row["error"] and not nodes[parent]["error"]:
+                revision = revision_signature(parent, code, bank, nodes[parent].get("write_lines", ()),
+                                              row["write_lines"])
+                if revision and revision not in revision_types:
+                    revision_reward = revision_weight
+                    revision_types.add(revision)
             trial = dict(edit=patch, result=row, rewards=[dense, complete, novel], displacement=displacement,
-                         noop_penalty=penalty, robust_reward=0.0, net_reward=dense + complete + novel - penalty)
+                         noop_penalty=penalty, robust_reward=0.0, revision_reward=revision_reward,
+                         revision_signature=sorted(revision),
+                         net_reward=dense + complete + novel + revision_reward - penalty)
             trials[code] = trial
             recorded.append(trial)
             children.append((code, tokens, None))

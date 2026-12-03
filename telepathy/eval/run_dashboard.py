@@ -46,6 +46,7 @@ def summarize(record: dict, step: int) -> dict:
         "mean_solve": average(trial["rewards"][1] for trial in scored),
         "mean_new_approach": average(trial["rewards"][2] for trial in scored),
         "mean_robust_reward": average(trial.get("robust_reward", 0) for trial in scored),
+        "mean_revision_reward": average(trial.get("revision_reward", 0) for trial in scored),
         "mean_noop_deduction": average(-trial["noop_penalty"] for trial in scored),
         "mean_displacement": average(trial.get("displacement") for trial in trials),
         "noop_rate": average(trial["noop_penalty"] > 0 for trial in trials if "noop_penalty" in trial),
@@ -253,6 +254,7 @@ PAGE = """<!doctype html>
       ["mean_new_approach", "New approach", "#6498ec"],
       ["mean_dense", "Displacement", "#efbd64"],
       ["mean_robust_reward", "Robustness", "#b795f3"],
+      ["mean_revision_reward", "Revision novelty", "#68b8d6"],
       ["mean_noop_deduction", "No-op penalty", "#f07f89"],
     ];
     const netColor = "#ffffff";

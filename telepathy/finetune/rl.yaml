@@ -8,6 +8,7 @@ archive_cases: 8
 archive_trials: 6
 archive_width: 3
 edit_feedback: false
+revision_novelty: 0.0
 archive_panel:
   - lean_workbook_49349
   - lean_workbook_plus_28319
