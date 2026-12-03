@@ -35,11 +35,10 @@ def test_unused_simp_arguments_do_not_make_distinct_proof_families():
     from telepathy.finetune.rl import lean_and_grade
 
     pre = "theorem t (a : ℤ) : a ∣ a := by"
-    problem = SimpleNamespace(thm=pre, names={"A": [], "B": []}, B="")
+    problem = SimpleNamespace(thm=pre)
     proofs = ["simp", "simp [div_self]", "simp [\n  div_self, dvd_zero]", "simp only [dvd_refl]"]
     rows = [dict(problem="t", proof=proof, error=None) for proof in proofs]
     lean_and_grade(rows, {"t": problem})
     assert all(row["passed"] for row in rows)
     assert len({row["family"] for row in rows[:3]}) == 1
     assert "name:dvd_refl" in rows[3]["family"]
-    assert sum(row["reward_components"]["new_family"] > 0 for row in rows[:3]) == 1

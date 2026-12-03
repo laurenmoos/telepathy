@@ -69,17 +69,3 @@ def test_batched_writer_loss_preserves_per_reply_weight_and_mask():
     assert abs(loss(m, rows).item() - expected.item()) < 1e-5
     _, grads = nn.value_and_grad(m, loss)(m, rows)
     assert float(mx.abs(grads["lm_head"]["weight"]).sum()) > 0.0
-
-
-def test_menu_loss_uses_only_legal_logits_at_each_prompt_end():
-    from telepathy.model.forward import forward, menu_nll
-
-    model = Toy()
-    items = [([1, 2, 3], [4, 5], [1.0, -0.25]), ([2, 4], [1, 6, 7], [0.0, 0.5, 0.0])]
-    expected = 0.0
-    for ids, legal, weights in items:
-        logits = forward(model, ids)[0, -1][mx.array(legal)]
-        expected -= float(((logits - mx.logsumexp(logits)) * mx.array(weights)).sum())
-    assert menu_nll(model, items).item() == pytest.approx(expected, abs=1e-5)
-    _, grads = nn.value_and_grad(model, menu_nll)(model, items)
-    assert bool(mx.all(mx.isfinite(grads["lm_head"]["weight"])))

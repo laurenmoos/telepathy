@@ -6,9 +6,7 @@ SYNTAX = {"by", "at", "with", "fun", "only", "from", "using", "this", "in", "the
           "do", "for", "show", "theorem", "lemma", "example", "lean", "sorry"}
 HYP = re.compile(r"h[a-z]{0,3}[0-9']*")          # h, h1, hx, hab, h' (hypothesis names)
 PROOF_CHANGE_CREDIT = 0.05
-REWARD_VERSION = "proof_change_v1"
 ARCHIVE_REWARD_VERSION = "displacement_v1"
-REWARD_COMPONENTS = ("proof_change", "complete_proof", "target_match", "new_family")
 
 
 def uncomment(proof):
@@ -43,20 +41,3 @@ def similarity(x, y):
             cur.append(prev[j] + 1 if a == b else max(prev[j + 1], cur[j]))
         prev = cur
     return 2 * prev[-1] / (len(x) + len(y))
-
-
-def portfolio_rewards(rows, targeted):
-    """Score one theorem's candidate group. Only a verified family can earn a diversity bonus."""
-    seen = set()
-    for row in rows:
-        family = row["family"]
-        passed = row["passed"] and not row["error"]
-        bonus = bool(passed and (row["follows_target"] if targeted else family and family not in seen))
-        changed = row.get("proof_changed") and not row["error"]
-        row["reward_components"] = dict(proof_change=PROOF_CHANGE_CREDIT if changed else 0.0,
-                                        complete_proof=float(passed),
-                                        target_match=0.5 * bool(targeted and bonus),
-                                        new_family=0.5 * bool(not targeted and bonus))
-        row["reward"] = sum(row["reward_components"].values())
-        if passed and family:
-            seen.add(family)

@@ -44,26 +44,3 @@ def batched_nll(model, items):
     losses = nn.losses.cross_entropy(logits, tokens[:, output_from + 1:])
     means = mx.where(reply, losses, 0).sum(axis=-1) / (stops - starts)
     return (means * mx.array([coefficient for _, _, coefficient in items])).sum()
-
-
-def menu_log_probs(model, items):
-    """Log probabilities over legal actions, with zeros in padding positions."""
-    import mlx.core as mx
-
-    lengths = [len(ids) for ids, _, _ in items]
-    width, options = max(lengths), max(len(tokens) for _, tokens, _ in items)
-    prompts = [ids + [0] * (width - len(ids)) for ids, _, _ in items]
-    next_logits = forward_batch(model, prompts, positions=[n - 1 for n in lengths])[:, 0].astype(mx.float32)
-    choices = mx.array([tokens + [0] * (options - len(tokens)) for _, tokens, _ in items])
-    active = mx.arange(options)[None, :] < mx.array([len(tokens) for _, tokens, _ in items])[:, None]
-    scores = mx.where(active, mx.take_along_axis(next_logits, choices, axis=1), -mx.inf)
-    return mx.where(active, scores - mx.logsumexp(scores, axis=1, keepdims=True), 0.0)
-
-
-def menu_nll(model, items):
-    import mlx.core as mx
-
-    logp = menu_log_probs(model, items)
-    options = logp.shape[1]
-    weights = mx.array([coeffs + [0.0] * (options - len(coeffs)) for _, _, coeffs in items])
-    return -(logp * weights).sum()

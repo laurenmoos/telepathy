@@ -5,12 +5,11 @@ from collections import Counter
 import re
 
 from ..instructions.episode import TOOL
-from ..programs.grade import proof_key
+from ..programs.grade import PROOF_CHANGE_CREDIT, proof_key
 from ..programs.vector import Expr, compile_program
 from ..setup.log import log
 from .archive import ROBUST_ROUTE_BONUS, STRENGTH_SCALES, output_displacement, route_signature, signature
-from .compositions import composition_reward
-from .growth import NOOP_COST
+from .rollout import composition_reward
 
 
 DIFF_PREFIX = "<<<<<<< SEARCH\n"
@@ -178,7 +177,7 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
             if code is None or code in visited:
                 rejected += 1
                 record["rejected_diffs"].append({"patch": patch, "reason": "invalid" if code is None else "duplicate"})
-                candidates.append((None, patch, tokens, -NOOP_COST if code is None or code == parent else 0.0))
+                candidates.append((None, patch, tokens, -PROOF_CHANGE_CREDIT if code is None or code == parent else 0.0))
                 continue
             visited.add(code)
             batch_codes.append(code)
@@ -201,10 +200,10 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
             outputs.add(proof)
             families.add(family)
             changed = changed_lines(parent, code, bank)
-            penalty = NOOP_COST * sum(line not in row["write_lines"] or proof == proof_key(nodes[parent])
+            penalty = PROOF_CHANGE_CREDIT * sum(line not in row["write_lines"] or proof == proof_key(nodes[parent])
                                      for line in changed)
             if row["error"]:
-                penalty = max(penalty, NOOP_COST)
+                penalty = max(penalty, PROOF_CHANGE_CREDIT)
             dense = dense * displacement if not penalty else 0.0
             trial = dict(edit=patch, result=row, rewards=[dense, complete, novel], displacement=displacement,
                          noop_penalty=penalty, robust_reward=0.0, net_reward=dense + complete + novel - penalty)

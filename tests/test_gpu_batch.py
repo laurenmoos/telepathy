@@ -4,7 +4,6 @@ import pytest
 mx = pytest.importorskip("mlx.core", exc_type=ImportError)
 
 from mlx_lm.models.qwen3 import Model, ModelArgs
-from telepathy.instructions import jlens
 from telepathy.model.live import Live
 from telepathy.programs import stream
 
@@ -71,25 +70,3 @@ def test_greedy_decode_drops_finished_rows_and_keeps_their_remaining_cache():
     assert [row[0] for row in rows] == ["", "4"]
     assert live.widths == [2, 1]
     assert live.remaining == [1]
-
-
-def test_single_backward_pass_matches_layerwise_directional_derivatives():
-    live = tiny_qwen()
-    ids = [1, 2, 3]
-    u = jlens.unembed(live, [4])[0]
-    vjp = getattr(jlens, "layer_directions", None)
-    assert vjp is not None
-    gradients = vjp(live, ids, [0, 1], u)
-    direction = np.random.default_rng(9).normal(size=32).astype(np.float32)
-    direction /= np.linalg.norm(direction)
-    epsilon = 0.002
-    for layer, grad in gradients.items():
-        def target_logit(change):
-            def hook(L, h):
-                if L == layer:
-                    at_last = mx.arange(h.shape[1]) == h.shape[1] - 1
-                    h = h + at_last[None, :, None] * mx.array(change * direction)[None, None, :]
-                return h
-            return live.prefill(ids, hook)[0, 4].item()
-        measured = (target_logit(epsilon) - target_logit(-epsilon)) / (2 * epsilon)
-        assert np.dot(grad, direction) == pytest.approx(measured, abs=0.002)

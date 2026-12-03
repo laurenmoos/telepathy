@@ -1,34 +1,30 @@
-# Steering writer trained against a separately frozen Lean prover.
-prover: runs/ft_lean/adapters
-start: runs/writer_warmup/adapters
-out: runs/steering
-steps: 60
-problems: 2
-group: 6
-rollout_batch: 3           # Python candidates and corresponding proofs per GPU batch
-gradient_batch: 2          # packed writer completions per backward pass
-archive_vectorized: true  # run archive steering writes as batched MLX operations
-archive_program_diffs: true # Qwen edits a parent with SEARCH/REPLACE blocks
-archive_program_tokens: 160 # generation limit per diff
-temperature: 0.9
-max_tokens: 350
-proof_tokens: 250
+# Settings used in the cloud program-diff run.
+prover: runs/ft_lean/step-250
+start: runs/steering-program-diff-cloud/checkpoints/12/adapters
+out: runs/steering-funsearch
+baseline_source: runs/steering-program-diff-cloud
+archive_epochs: 2
+archive_cases: 8
+archive_trials: 6
+archive_width: 3
+archive_panel:
+  - lean_workbook_49349
+  - lean_workbook_plus_28319
+  - lean_workbook_plus_196
+  - lean_workbook_plus_49959
+  - lean_workbook_47510
+  - lean_workbook_plus_1832
+  - lean_workbook_plus_65589
+  - lean_workbook_plus_50660
+archive_program_tokens: 160
+features_per_layer: 12
+group: 2
+rollout_batch: 2
+gradient_batch: 1
+gradient_checkpoint: true
+temperature: 0.55
+train_proof_tokens: 384
 learning_rate: 1.0e-5
 clip: 1.0
-relabeled: 2
-relabel_below: 0.8
-targeted_replay: 0.25
-promote_solve_rate: 0.4
 construction_theorems: 32
-warmup_theorems: 100
-warmup_examples: 8          # hand off to the writer and RL after a small seed set
-warmup_candidates: 2
-validation_theorems: 8
-test_theorems: 20
-test_every: 10
-eval_tokens: 2400
-eval_checks: 8
-baseline_temperatures: [0.0, 0.3, 0.6, 0.9, 1.2]
-audit_problems: 2
-audit_fragments: 4
 seed: 0

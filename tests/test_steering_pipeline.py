@@ -1,7 +1,6 @@
 from types import SimpleNamespace
 
 from telepathy.finetune import verify
-from telepathy.programs import grade
 
 
 def test_failed_lean_process_cannot_pass_without_diagnostics(monkeypatch, tmp_path):
@@ -17,32 +16,6 @@ def test_successful_process_without_a_theorem_certificate_cannot_pass(monkeypatc
     assert not verify.check_many([("p", "theorem t : True := by", "trivial")])["p"][0]
 
 
-def test_verified_reward_beats_output_change_and_only_one_duplicate_gets_bonus():
-    reward = getattr(grade, "portfolio_rewards", None)
-    assert reward is not None
-    rows = [
-        dict(passed=False, error=None, proof_changed=True, family=()),
-        dict(passed=True, error=None, family=("rfl",)),
-        dict(passed=True, error=None, family=("rfl",)),
-        dict(passed=True, error=None, family=("simp",)),
-    ]
-    reward(rows, targeted=False)
-    assert [r["reward"] for r in rows] == [0.05, 1.5, 1.0, 1.5]
-
-
-def test_budget_charges_program_tokens_and_failed_attempts():
-    from telepathy.eval import steering
-    seen = []
-
-    def attempt(limit, previous):
-        seen.append((limit, len(previous)))
-        return dict(tokens=4, passed=len(previous) > 0, family=("rfl",), error=None)
-
-    report = steering.evaluate_budget(attempt, tokens=10, checks=3, min_tokens=4)
-    assert seen == [(10, 0), (6, 1)]
-    assert (report["tokens"], report["attempts"], report["families"]) == (8, 2, 1)
-
-
 def test_aliases_cannot_cross_instruction_and_rollout_splits():
     from telepathy.programs import tokens
     split = getattr(tokens, "split_pairs", None)
@@ -56,22 +29,6 @@ def test_aliases_cannot_cross_instruction_and_rollout_splits():
     construction, training = split(items, 1)
     assert [row[0] for row in construction] == ["a"]
     assert [row[0] for row in training] == ["b", "c"]
-
-
-def test_audit_distinguishes_unobserved_and_redundant_code():
-    from telepathy.eval import steering
-    audit = getattr(steering, "audit_program", None)
-    assert audit is not None
-    code = 'if False:\n    write("b@2", 3)\nwrite("a@1", 1)'
-
-    def probe(program, trace=None):
-        if trace is not None:
-            trace.update(lines={1, 3}, writes={3})
-        return dict(passed=True, error=None, family=("rfl",))
-
-    findings = audit(code, probe, 10)
-    assert ["branch", 2] in findings["unobserved"]
-    assert ["write", 3] in findings["redundant"]
 
 
 def test_inert_program_cannot_receive_credit_for_plain_proof(monkeypatch):

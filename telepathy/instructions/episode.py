@@ -2,15 +2,10 @@
 import json
 import math
 
-import numpy as np
-
 from ..programs.grade import HYP, SYNTAX
-from .jlens import layer_directions, unembed
-from .read import gather
 
 NAME = "select_instructions"
 BUDGETS = (6, 8, 9)
-SELECTION_VERSION = 2
 TOOL = {
     "type": "function",
     "function": {
@@ -68,53 +63,7 @@ def select_features(table, activation, budget, rng):
         for name in kept]
 
 
-def inspect_prompt(prover, problem, table, budget, gradient_passes):
-    if budget not in BUDGETS or not 0 <= gradient_passes <= 3:
-        raise ValueError("Invalid instruction budget or gradient pass count")
-    layers = sorted({entry[0] for entry in table.values()})
-    first = problem.first
-    start = problem.v.offsets[first][0]
-    theorem_at = problem.v.text.find(problem.thm, start)
-    end = theorem_at + len(problem.thm) if theorem_at >= 0 else len(problem.v.text)
-    positions = [i for i, (a, b) in enumerate(problem.v.offsets)
-                 if i >= first and a < end and a < b]
-    positions = positions or [first]
-    if len(positions) > 48:
-        positions = [positions[i] for i in np.linspace(0, len(positions) - 1, 48, dtype=int)]
-    states, _ = gather(prover, problem.ids, layers, positions)
-    activation = {}
-    for layer in layers:
-        names = [name for name, entry in table.items() if entry[0] == layer]
-        vectors = np.column_stack([table[name][1] for name in names])
-        mean = np.array([table[name][2] for name in names])
-        spread = np.array([table[name][3] for name in names])
-        projections = np.clip((states[layer] @ vectors - mean) / spread, -6.0, 6.0)
-        score = 0.5 * (projections.mean(axis=0) + np.quantile(projections, 0.8, axis=0))
-        activation.update(zip(names, map(float, score)))
-
-    alignments = {}
-    ranked = shortlist(table, activation, {}, budget)
-    probes = ranked[1:3] + ranked[:1]
-    for name in probes[:gradient_passes]:
-        word = name.rsplit("@", 1)[0]
-        token_ids = prover.tok.encode(word, add_special_tokens=False)
-        if not token_ids:
-            continue
-        gradients = layer_directions(prover, problem.ids, layers, unembed(prover, token_ids[:1])[0])
-        for direction, (layer, vector, _, _) in table.items():
-            if direction.rsplit("@", 1)[0] == word:
-                gradient = gradients[layer]
-                scale = float(np.linalg.norm(gradient) * np.linalg.norm(vector))
-                if scale > 0 and np.isfinite(scale):
-                    alignments[direction] = float(np.dot(gradient, vector) / scale)
-    kept = shortlist(table, activation, alignments, budget)
-    results = [dict(name=name, activation=round(activation[name], 3),
-                    local_alignment=round(alignments[name], 3) if name in alignments else None)
-               for name in kept]
-    return {name: table[name] for name in kept}, results
-
-
-def call_tool(writer, prover, problem, table, gradient_passes, rng, temperature, inspect=None):
+def call_tool(writer, problem, rng, temperature, inspect):
     """Require a function call and let Qwen sample its budget argument."""
     prompt = (f"You will assemble a steering program for this Lean theorem:\n{problem.thm}\n\n"
               f"First call {NAME}. Choose how many relevant instructions to keep: 6, 8, or 9. "
@@ -129,5 +78,5 @@ def call_tool(writer, prover, problem, table, gradient_passes, rng, temperature,
         choices.append((budget, token, float(logits[token])))
     top = max(score for _, _, score in choices)
     budget, token, _ = rng.choices(choices, [math.exp((score - top) / temperature) for _, _, score in choices])[0]
-    allowed, results = (inspect(budget) if inspect else inspect_prompt(prover, problem, table, budget, gradient_passes))
+    allowed, results = inspect(budget)
     return allowed, tool_messages(prompt, budget, results), (ids + [token], len(ids))

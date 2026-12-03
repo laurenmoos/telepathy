@@ -42,24 +42,6 @@ def test_compiler_rejects_programs_outside_the_supported_subset(code):
         vector.compile_program(code, table)
 
 
-def test_python_edit_replaces_one_write_and_preserves_its_rule_when_rescaled():
-    from dataclasses import replace
-    from telepathy.finetune.archive import python_edit
-    from telepathy.finetune.growth import Write, render
-
-    table = {"a": (0,), "b": (1,)}
-    parent = (Write("a", 1.0), Write("b", 1.0))
-    reply = 'write("b", [2.0 if x > 0 else -1.0 for x in read("a")])'
-    child = python_edit(parent, reply, table)
-    assert child[0] == parent[0]
-    assert len(child) == len(parent)
-    assert child[1].expression is not None
-    rescored = render((child[0], replace(child[1], strength=1.2)))
-    assert vector.compile_program(rescored, table)[1].amount.reads == {"a"}
-    assert "* 1.2" in rescored
-    assert python_edit(parent, 'write("a", [x for x in read("b")])', table) is None
-
-
 def test_vectorized_generation_matches_the_interpreter_including_fired_writes():
     from test_gpu_batch import tiny_qwen
 

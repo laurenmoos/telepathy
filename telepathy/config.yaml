@@ -30,11 +30,5 @@ ftlean:                      # training data for the Lean fine-tune (finetune/le
   valid_percent: 5
   check: true               # false: build records from the proofs checked so far
 
-instructions:                # named token directions for the steering VM
-  stage: proof               # first: the first tactic; proof: the whole proof
-  words: [simp, nlinarith, sq_nonneg, linarith, rw, have, norm_num, ring_nf, intro, ring, exact, "refine'",
-          field_simp, add_comm, h1, mul_comm, constructor, mul_add, add_assoc, apply, pow_two, mul_assoc,
-          add_mul, rfl, rintro, refine, sub_eq_add_neg, use, omega, intros, positivity, simpa, mul_nonneg,
-          div_eq_mul_inv, pow_succ, subst, induction, cases, add_left_comm, mul_left_comm, sq, only, at,
-          h, h2, hx, ha, hb]
-  layers: [6, 12, 18, 24]
+instructions:
+  layers: [6, 12, 18, 24]      # theorem-local activation features
