@@ -122,7 +122,31 @@ def ranked_programs(nodes, trials, width):
     return (selected + deferred)[:width]
 
 
-def prompt_for(writer, problem, bank, history, parent, result, reference):
+def render_feedback(tried, parent):
+    """Show a few distinct evaluated programs, with verified attempts first."""
+    heading = "Previously tried programs (use as evidence; edit only the current program):"
+    entries = []
+    size = len(heading)
+    candidates = sorted(reversed(tried.items()), key=lambda entry: entry[1]["passed"], reverse=True)
+    for code, result in candidates:
+        if code == parent:
+            continue
+        outcome = ("Rollout error" if result["error"] else
+                   "Lean passed" if result["passed"] else "Lean did not verify")
+        detail = result["error"] or result["lean"]
+        entry = f"Program:\n{code}\nOutcome: {outcome}\nProof: {result['proof'][:200]}"
+        if detail:
+            entry += f"\nDiagnostic: {detail[:200]}"
+        if size + 2 + len(entry) > 2400:
+            continue
+        entries.append(entry)
+        size += 2 + len(entry)
+        if len(entries) == 4:
+            break
+    return "\n\n".join([heading, *entries]) if entries else ""
+
+
+def prompt_for(writer, problem, bank, history, parent, result, reference, feedback=""):
     features = ", ".join(f"{name} (layer {entry[0]})" for name, entry in bank.items())
     early, late = min(bank, key=lambda name: bank[name][0]), max(bank, key=lambda name: bank[name][0])
     parent_lines = parent.splitlines()
@@ -145,19 +169,26 @@ def prompt_for(writer, problem, bank, history, parent, result, reference):
               f"write({late!r}, [1.5 if x > 0 else -0.5 for x in read({early!r})])\n>>>>>>> REPLACE")
     if reference:
         prompt += f"\nAnother verified program for this theorem:\n{reference}"
+    if feedback:
+        prompt += f"\n\n{feedback}\n\nReturn only a SEARCH/REPLACE diff against the current program."
     ids = writer.view([*history, {"role": "user", "content": prompt}], think=False, tools=[TOOL]).ids
     return ids + writer.tok.encode(DIFF_PREFIX, add_special_tokens=False)
 
 
-def search(writer, problem, cfg, rng, bank, history, root, record, execute, save):
+def search(writer, problem, cfg, rng, bank, history, root, record, execute, save, *, feedback=None):
     budget, width = cfg["archive_trials"], cfg["archive_width"]
     baseline, starter = record["baseline"], record["starter"]
     nodes, trials, groups = {root: starter}, {}, []
+    canonical_root = submitted_program(root, bank) or root
+    tried = {canonical_root: starter}
+    if feedback is None:
+        feedback = cfg.get("edit_feedback", False)
     expanded = Counter()
     outputs = {proof_key(baseline), proof_key(starter)}
     families = {signature(baseline), signature(starter)}
     attempted = checked = rejected = 0
-    record.update(policy_mode="program_diff", attempted_programs=0, rejected_programs=0, rejected_diffs=[])
+    record.update(policy_mode="program_diff", edit_feedback=feedback, attempted_programs=0,
+                  rejected_programs=0, rejected_diffs=[])
     while checked < budget and attempted < 3 * budget:
         ranked = ranked_programs(nodes, trials, width)
         fewest = min(expanded[code] for code in ranked)
@@ -165,19 +196,25 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
         expanded[parent] += 1
         reference = next((code for code in ranked if code != parent and nodes[code]["passed"]
                           and route_signature(nodes[code]) != route_signature(nodes[parent])), None)
-        prompt = prompt_for(writer, problem, bank, history, parent, nodes[parent], reference)
+        canonical_parent = canonical_root if parent == root else parent
+        context = render_feedback(tried, canonical_parent) if feedback else ""
+        prompt = prompt_for(writer, problem, bank, history, parent, nodes[parent], reference, context)
         count = min(cfg["group"], cfg["rollout_batch"], budget - checked, 3 * budget - attempted)
         generated = writer.generate_batch([prompt] * count, cfg.get("archive_program_tokens", 160),
                                           cfg["temperature"], return_token_ids=True)
-        candidates, batch_codes, visited = [], [], set(nodes)
+        candidates, batch_codes, proposals, visited = [], [], [], set(tried)
         for text, _, tokens in generated:
             attempted += 1
             patch = DIFF_PREFIX + text
             code = apply_diff(parent, patch, bank)
+            event = dict(edit=patch, source=code)
+            proposals.append(event)
             if code is None or code in visited:
                 rejected += 1
-                record["rejected_diffs"].append({"patch": patch, "reason": "invalid" if code is None else "duplicate"})
-                candidates.append((None, patch, tokens, -PROOF_CHANGE_CREDIT if code is None or code == parent else 0.0))
+                event["status"] = "invalid" if code is None else "duplicate"
+                record["rejected_diffs"].append({"patch": patch, "reason": event["status"]})
+                reward = -PROOF_CHANGE_CREDIT if code is None or code == canonical_parent else 0.0
+                candidates.append((None, patch, tokens, reward))
                 continue
             visited.add(code)
             batch_codes.append(code)
@@ -186,11 +223,12 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
         results = dict(zip(batch_codes, execute(batch_codes), strict=True)) if batch_codes else {}
         checked += len(batch_codes)
         recorded, children = [], []
-        for code, patch, tokens, rejected_reward in candidates:
+        for (code, patch, tokens, rejected_reward), event in zip(candidates, proposals, strict=True):
             if code is None:
                 children.append((None, tokens, rejected_reward))
                 continue
             row = results[code]
+            event.update(status="rollout_error" if row["error"] else "scored", trial=len(recorded))
             proof = proof_key(row)
             displacement = output_displacement(proof_key(nodes[parent]), proof)
             dense, complete, novel = composition_reward(row, [baseline, nodes[parent]], outputs)
@@ -211,9 +249,10 @@ def search(writer, problem, cfg, rng, bank, history, root, record, execute, save
             recorded.append(trial)
             children.append((code, tokens, None))
         groups.append((parent, prompt, children))
-        record["rounds"].append(dict(parent=parent, trials=recorded))
+        record["rounds"].append(dict(parent=parent, trials=recorded, proposals=proposals, feedback=context))
         record.update(edits_checked=checked, attempted_programs=attempted, rejected_programs=rejected)
         nodes.update({code: row for code, row in results.items() if not row["error"]})
+        tried.update(results)
         save(record)
         log(f"{problem.name}: {checked}/{budget} programs checked; {rejected} rejected before rollout")
 

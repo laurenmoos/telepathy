@@ -3,7 +3,9 @@ from types import SimpleNamespace
 
 import pytest
 
-from telepathy.finetune.program_search import apply_diff, changed_lines, completion_training_items, search, submitted_program
+from telepathy.finetune.program_search import (
+    apply_diff, changed_lines, completion_training_items, render_feedback, search, submitted_program,
+)
 
 
 def test_action_can_rewrite_several_writes_and_bind_shared_reads():
@@ -90,3 +92,59 @@ def test_vectorized_robustness_scales_each_program_independently():
     batch = VectorBatch(['write("a", 2.0)'] * 2, table, cap=2, scales=[0.8, 1.2])
     result = batch.pass_([0, 1], 0, 1, 0, 1)(0, mx.zeros((2, 1, 2)))
     assert np.array(result) == pytest.approx(np.array([[[1.6, 0.]], [[2., 0.]]]))
+
+
+@pytest.mark.parametrize("feedback", [False, True])
+def test_search_records_rejections_and_exposes_only_completed_history(feedback):
+    bank = {"a": (0,), "b": (1,)}
+    root = "write('a', 1.0)"
+    failed = "write('a', 2.0)"
+    candidate = "write('b', 1.0)"
+    prompts = []
+
+    def patch(target):
+        return f"{root}\n=======\n{target}\n>>>>>>> REPLACE"
+
+    replies = iter([patch(failed), patch(failed), patch(root), "invalid", patch(candidate)])
+
+    class Writer:
+        tok = SimpleNamespace(encode=lambda text, **kwargs: [7])
+
+        def view(self, messages, **kwargs):
+            prompts.append(messages[-1]["content"])
+            return SimpleNamespace(ids=[9])
+
+        def generate_batch(self, prompts, *args, **kwargs):
+            return [(next(replies), 1, [10]) for _ in prompts]
+
+    baseline = dict(error=None, passed=False, family=(), proof="initial", lean="unsolved")
+    record = dict(baseline=baseline, starter=dict(baseline, code=root), rounds=[])
+    executed = []
+
+    def execute(codes):
+        executed.extend(codes)
+        return [dict(baseline, code=code, error="runtime failure" if code == failed else None,
+                     write_lines=[1]) for code in codes]
+
+    cfg = dict(archive_trials=2, archive_width=1, group=1, rollout_batch=1, temperature=0.55)
+    result, _ = search(Writer(), SimpleNamespace(thm="theorem a : True := by", name="a"),
+                       cfg, random.Random(0), bank, [], root, record, execute, lambda _: None,
+                       feedback=feedback)
+    assert executed == [failed, candidate]
+    assert [r["proposals"][0]["status"] for r in result["rounds"]] == [
+        "rollout_error", "duplicate", "duplicate", "invalid", "scored"]
+    assert "Previously tried" not in prompts[0]
+    assert ("Previously tried" in prompts[1]) is feedback
+    assert ("runtime failure" in prompts[1]) is feedback
+    assert candidate not in prompts[1]
+
+
+def test_feedback_omits_current_parent_and_keeps_complete_entries_within_budget():
+    failed = dict(passed=False, error=None, proof="bad", lean="unsolved")
+    tried = {f"program {i}": failed for i in range(7)}
+    tried["too long " + "x" * 2400] = dict(failed, passed=True)
+    text = render_feedback(tried, "program 6")
+    assert text.count("Program:\n") == 4
+    assert "program 5\nOutcome:" in text
+    assert "program 6" not in text and "too long" not in text
+    assert len(text) <= 2400

@@ -229,6 +229,8 @@ def run_manifest(cfg, settings):
                                        "archive_program_tokens")}
     archive.update(feature_version=FEATURE_VERSION, feature_scope="theorem", proof_families=FAMILY_VERSION,
                    archive_vectorized=True, archive_program_diffs=True)
+    if cfg.get("edit_feedback"):
+        archive["edit_feedback"] = True
     return dict(
         model=settings["model_path"],
         prover_digest=digest_file(prover / "adapters.safetensors"),
@@ -290,6 +292,8 @@ def main(argv=None):
             parser.error(f"{key} must be a positive integer")
     if cfg["archive_program_tokens"] > 256:
         parser.error("archive_program_tokens must be at most 256")
+    if type(cfg["edit_feedback"]) is not bool:
+        parser.error("edit_feedback must be true or false")
     if not isinstance(cfg["temperature"], (int, float)) or not math.isfinite(cfg["temperature"]) or cfg["temperature"] <= 0:
         parser.error("temperature must be positive and finite")
     panel = cfg["archive_panel"]

@@ -27,6 +27,54 @@ the same edit still appeared four times in eight samples.
 
 ## Next experiment
 
+The editor benchmark measures requested steering edits before involving Lean.
+It writes the generated patch and grade for 16 held-out requests. Pass
+`--steps` to train from the starting adapter and evaluate the same cases again.
+The holdout uses different programs and varies the target or value for each
+edit type on the same parent. Grading checks the exact canonical target, so
+an equivalent implementation can still receive `target_mismatch`.
+
+```sh
+python3 -m telepathy.finetune.edit_editor \
+  --adapter runs/steering-program-diff-cloud/checkpoints/12/adapters \
+  --steps 12 --out runs/editor-requested-edits
+```
+
+In the local benchmark, checkpoint 12 got 4 of 16 targets exactly right and
+produced 12 invalid patches. After 12 updates it got all 16 targets right.
+That result covers two held-out steering programs and the four edit types in
+the benchmark. The adapter and per-request outputs are in
+`runs/editor-requested-edits-serial/`.
+
+Replay one theorem with a fixed writer to measure the effect of history.
+The command loads the saved feature table and starter, checks that the prover
+matches the original, and writes each condition's ordered proposals and a
+comparison summary at both the full and common proposal counts. Use the
+resulting `control.json` and `history.json` to inspect the exact feedback and
+the following edits.
+
+```sh
+python3 -m telepathy.eval.replay_search \
+  runs/steering-program-diff-cloud/0002-lean_workbook_plus_28319.json \
+  --writer runs/steering-program-diff-cloud/checkpoints/12/adapters \
+  --prover runs/ft_lean/step-250 --out runs/search-replay-checkpoint12
+```
+
+Set `TELEPATHY_LEAN_ROOT` to the local miniF2F checkout if it lives outside
+this checkout. Use the same `--writer` for both replay conditions. To measure
+search with a trained editor, use its `adapters` directory as `--writer`
+and choose a fresh output directory. On a shared local GPU, run editor training
+and replay sequentially. For archive training, enable the history prompt with
+`telepathy/run.sh steering --set edit_feedback=true --set out=runs/steering-with-history`.
+
+The checkpoint 12 replay on `lean_workbook_plus_28319` used 18 proposals in
+each condition. Control produced four compilable variants and 14 duplicates.
+History produced five compilable variants and 13 duplicates. Both produced
+the same single distinct verified proof, `norm_cast`, and neither produced
+an invalid diff. The first round matched exactly. Later rounds sometimes
+proposed the weight-2.0 program even when its source and verified result
+appeared in the prompt. The traces are in `runs/search-replay-checkpoint12-serial/`.
+
 Start both conditions from checkpoint 12 and use the saved theorem panel and
 unsteered attempts. The control uses the existing prompt. In the feedback
 condition, give the writer the selected parent and a compact history of programs
