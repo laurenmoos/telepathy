@@ -1,9 +1,10 @@
 """Serve a read-only dashboard for an evolution.json trace or a labeled demo."""
 
 import argparse
+from collections import defaultdict
 import json
 from pathlib import Path
-from statistics import median
+from statistics import fmean, median
 
 from ..programs.grade import line_diff, proof_delta
 from .local_dashboard import serve_page
@@ -38,22 +39,61 @@ def snapshot(path: Path) -> dict:
         trace = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(trace, dict) or trace.get("version") != 1 or not isinstance(trace.get("problems"), list):
             raise ValueError("Expected a version 1 evolution trace.")
+        panel_generations = defaultdict(list)
+        newly_cracked = defaultdict(list)
+        previously_cracked = []
+        baselines = []
         for problem in trace["problems"]:
             individuals = problem["individuals"]
+            baseline = problem.get("baseline", {}).get("passed")
+            baselines.append(baseline)
+            verified_generations = []
             for generation in problem["generations"]:
                 for proposal in generation["proposals"]:
                     proposal_changes(problem, proposal)
                 fitness = [individuals[key]["fitness"] for key in generation["survivors"]]
+                best = max(fitness, default=None)
+                verified = {key for key in generation["survivors"]
+                            if individuals[key].get("lean", {}).get("passed") is True}
+                panel_generations[generation["number"]].append((best, bool(verified)))
+                if verified:
+                    imported = any(proposal.get("operator") == "archive" and proposal.get("child") in verified
+                                   for proposal in generation["proposals"])
+                    verified_generations.append((generation["number"], imported))
                 statuses = [proposal["status"] for proposal in generation["proposals"]]
                 generation["metrics"] = {
-                    "best": max(fitness, default=None),
+                    "best": best,
                     "median": median(fitness) if fitness else None,
                     "rollouts": (statuses.count("evaluated") + statuses.count("error")
                                  + generation.get("baseline_rollouts", 0) + generation.get("robustness_checks", 0)),
                     "cache_hits": statuses.count("cached"),
                     "invalid": statuses.count("invalid"),
                 }
-        return {**trace, "status": "ready"}
+            if baseline is False and verified_generations:
+                first_generation, imported = min(verified_generations)
+                if imported:
+                    previously_cracked.append(problem["id"])
+                else:
+                    newly_cracked[first_generation].append(problem["id"])
+        generations = []
+        for number, results in sorted(panel_generations.items()):
+            scores = [best for best, _ in results if best is not None]
+            generations.append({
+                "number": number,
+                "completed": len(results),
+                "scored": len(scores),
+                "verified": sum(verified for _, verified in results),
+                "mean_best": fmean(scores) if scores else None,
+                "newly_cracked": newly_cracked[number],
+            })
+        panel = {
+            "theorems": len(trace.get("manifest", {}).get("statements") or trace["problems"]),
+            "baseline_checked": sum(isinstance(passed, bool) for passed in baselines),
+            "baseline_verified": sum(passed is True for passed in baselines),
+            "previously_cracked": previously_cracked,
+            "generations": generations,
+        }
+        return {**trace, "status": "ready", "panel": panel}
     except FileNotFoundError:
         return {"status": "waiting", "message": f"Waiting for {path.name}."}
     except (OSError, ValueError, TypeError, KeyError) as exc:

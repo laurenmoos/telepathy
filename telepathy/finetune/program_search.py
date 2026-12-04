@@ -27,6 +27,50 @@ def submitted_program(reply, bank):
     return None
 
 
+def conditional_crossover(parent_a, parent_b, bank, feature, threshold, *, reverse=False):
+    """Gate each parent's writes with complementary per-token masks."""
+    parents = (parent_a, parent_b)
+    trees = [ast.parse(parent) for parent in parents]
+    names = {node.id for tree in trees for node in ast.walk(tree) if isinstance(node, ast.Name)}
+    gate = "crossover_gate"
+    while gate in names:
+        gate += "_"
+    comparison = "<=" if reverse else ">"
+    lines = [f"{gate} = [value {comparison} {threshold!r} for value in read({feature!r})]"]
+    for branch, (parent, tree) in enumerate(zip(parents, trees, strict=True)):
+        writes = iter(compile_program(parent, bank))
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign):
+                lines.append(ast.unparse(statement))
+                continue
+            write = next(writes)
+            amount = ast.unparse(statement.value.args[1])
+            zero = "False" if write.amount.boolean else "0"
+            if write.amount.op in {"read", "each", "in_reply"}:
+                value, loop = "amount", f"amount, flag in zip({amount}, {gate})"
+            else:
+                value, loop = f"({amount})", f"flag in {gate}"
+            left, right = (value, zero) if branch == 0 else (zero, value)
+            lines.append(f"write({write.name!r}, [{left} if flag else {right} for {loop}])")
+    return submitted_program("\n".join(lines), bank)
+
+
+def conditional_candidates(parent_a, parent_b, bank, existing, rng, limit):
+    """Try distinct gate directions and thresholds that both parents can read."""
+    earliest_write = min(bank[op.name][0] for parent in (parent_a, parent_b)
+                         for op in compile_program(parent, bank))
+    options = [(feature, threshold, reverse) for feature, entry in bank.items() if entry[0] <= earliest_write
+               for threshold in (0.0, -0.75, 0.75) for reverse in (False, True)]
+    rng.shuffle(options)
+    for feature, threshold, reverse in options:
+        source = conditional_crossover(parent_a, parent_b, bank, feature, threshold, reverse=reverse)
+        if source and source not in existing:
+            yield source
+            limit -= 1
+            if limit == 0:
+                return
+
+
 def apply_source_diff(parent, reply):
     """Apply nonoverlapping SEARCH/REPLACE hunks to the exact parent source."""
     patch = reply.strip()

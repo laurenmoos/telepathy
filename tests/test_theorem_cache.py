@@ -24,7 +24,8 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
             self.model = Frozen()
 
     monkeypatch.setattr(live, "Live", FrozenLive)
-    monkeypatch.setattr(evolution, "Problem", lambda model, name, text: SimpleNamespace(name=name, thm=text))
+    monkeypatch.setattr(evolution, "Problem", lambda model, name, text, **kwargs:
+                        SimpleNamespace(name=name, thm=text, **kwargs))
     calls = []
 
     def unsteered(*args, **kwargs):
@@ -103,6 +104,14 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
         assert record["feature_labels"]["b"] == "Goal: True"
         assert record["feature_cache_hit"] is (limit == 96)
     assert calls == ["features", "baseline", "rollouts", "baseline", "rollouts"]
+
+    args.out = tmp_path / "different-prompt"
+    prompts = {**evolution.DEFAULT_PROMPTS, "prover": "Prove this theorem: {statement}"}
+    evolution.run(args, statements, {**span_cfg, "proof_tokens": 96, "prompts": prompts})
+    changed = json.loads((args.out / "evolution.json").read_text())
+    assert changed["manifest"]["evaluator"]["prompt"].startswith("Prove this theorem: {statement}")
+    assert changed["problems"][0]["feature_cache_hit"] is False
+    assert changed["problems"][0]["generations"][0]["baseline_rollouts"] == 1
 
 
 def test_theorem_cache_separates_contexts_and_merges_publishers(tmp_path):

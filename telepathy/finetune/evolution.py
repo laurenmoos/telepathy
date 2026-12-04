@@ -5,6 +5,7 @@ from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 import fcntl
+from functools import lru_cache
 from importlib.metadata import version
 from itertools import zip_longest
 import json
@@ -14,17 +15,17 @@ import random
 import re
 import shutil
 
+import numpy as np
 import yaml
 
 from ..instructions.features import FEATURE_VERSION, SPAN_FEATURE_VERSION, discover_spans, discover_theorem
 from ..instructions.table import load_table, save_table
-from ..programs.grade import line_diff, proof_delta
+from ..programs.grade import line_diff, proof_delta, proof_key
 from ..programs.tokens import SUFFIX
 from ..programs.vector import compile_program
 from ..setup.log import log
-from ..tasks.lean.task import TASK_PROMPT
-from .evolution_config import resolve_pipeline
-from .program_search import DIFF_PREFIX, apply_diff, changed_lines, submitted_program
+from .evolution_config import DEFAULT_PROMPTS, resolve_pipeline
+from .program_search import DIFF_PREFIX, apply_diff, changed_lines, conditional_candidates, submitted_program
 from .proof_execution import CAP, Problem, lean_and_grade, run_proof
 from .rollout import generate_rollouts
 from .theorem_cache import TheoremCache, atomic_trace, file_digest
@@ -33,7 +34,8 @@ from .verify import HEADER, ROOT, VERIFIER_VERSION, statement_of
 
 STRENGTH_SCALES = (0.8, 1.2)
 PROOF_WRAPPERS = {"have", "let", "show", "exact", "refine", "refine'"}
-SEARCH_VERSION = 3
+SEARCH_VERSION = 7
+FITNESS_VERSION = 4
 UNCHANGED_PROOF_COST = 0.05
 
 
@@ -45,58 +47,60 @@ def initial_problem(name, statement, table_path, baseline):
 def fitness_components(row, writes):
     if row["error"]:
         return {"execution_error": -1.0}
-    # Treat lines before a mapped error as a weak signal. It can never outweigh a verified proof.
-    errors = row.get("error_lines", [])
-    prefix = row["proof"].splitlines()[:max(0, min(errors))] if errors else []
-    progress = 0.05 * min(4, sum(bool(line.strip()) for line in prefix))
     executed_lines = set(row["write_lines"])
     inactive = sum(op.line not in executed_lines for op in writes)
-    return dict(lean_verified=float(row["passed"]), proof_progress=0 if row["passed"] else progress,
-                inactive_writes=-0.025 * min(4, inactive))
+    return dict(lean_verified=float(row["passed"]), inactive_writes=-0.025 * min(4, inactive))
 
 
-def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_cost=UNCHANGED_PROOF_COST):
+def reasoning_route(family):
+    return " · ".join(sorted({part for part in family if part.split(":", 1)[-1] not in PROOF_WRAPPERS}))
+
+
+def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_cost=UNCHANGED_PROOF_COST,
+               *, novelty_reward=0.0, reasoning_reward=0.0):
     writes = compile_program(source, bank)
     components = fitness_components(row, writes)
     if unchanged_writes and unchanged_proof_cost:
         components["unchanged_proof"] = -unchanged_proof_cost * unchanged_writes
     if robust:
         components["strength_robustness"] = 0.25
-    route = tuple(part for part in row["family"] if part.split(":", 1)[-1] not in PROOF_WRAPPERS)
+    if novelty_reward:
+        components["proof_novelty"] = novelty_reward
+    if reasoning_reward:
+        components["reasoning_diversity"] = reasoning_reward
     active = set(row["write_lines"])
     return dict(source=source, fitness=sum(components.values()), components=components, error=row["error"],
                 active_writes=sorted(active), active_features=sorted({op.name for op in writes if op.line in active}),
                 lean=dict(passed=row["passed"], proof=row["proof"], diagnostic=row["lean"],
-                          route=" · ".join(route or row["family"])))
+                          route=reasoning_route(row["family"])))
 
 
 def rank(entry):
     return (entry["lean"]["passed"], entry["fitness"], len(entry["active_writes"]))
 
 
-def diversity(entry):
-    return entry["lean"]["route"], tuple(entry["active_features"])
+def proof_novelty(proof, references, embed):
+    """Bound cosine distance to the closest reference using unit embeddings."""
+    references = {reference for reference in references if reference}
+    if not proof or not references or proof in references:
+        return 0.0
+    vector = embed(proof)
+    similarity = max(float(np.dot(vector, embed(reference))) for reference in references)
+    return max(0.0, min(1.0, 1.0 - similarity))
 
 
 def survivors(cache, keys, width):
-    ranked = sorted((key for key in keys if not cache[key]["error"]), key=lambda key: rank(cache[key]), reverse=True)
-    selected, deferred, seen = [], [], set()
-    for key in ranked:
-        family = diversity(cache[key])
-        (deferred if family in seen else selected).append(key)
-        seen.add(family)
-    return (selected + deferred)[:width]
+    return sorted((key for key in keys if not cache[key]["error"]),
+                  key=lambda key: rank(cache[key]), reverse=True)[:width]
 
 
 def choose_partner(cache, population, starter, rng):
     ranked = sorted((key for key in population if key != starter), key=lambda key: rank(cache[key]), reverse=True)
-    alternatives = [key for key in ranked if diversity(cache[key]) != diversity(cache[starter])]
-    pool = alternatives or ranked
-    return rng.choices(pool, weights=[1 / (i + 1) for i in range(len(pool))])[0] if pool else None
+    return rng.choices(ranked, weights=[1 / (i + 1) for i in range(len(ranked))])[0] if ranked else None
 
 
 def prompt_ids(writer, statement, bank, parent, partner=None, *, proof_chars=600, diagnostic_chars=450,
-               feature_labels=None):
+               feature_labels=None, prompts=DEFAULT_PROMPTS):
     def describe(name, entry):
         lean = entry["lean"]
         verdict = "verified" if lean["passed"] else "rejected"
@@ -106,22 +110,17 @@ def prompt_ids(writer, statement, bank, parent, partner=None, *, proof_chars=600
     programs = describe("A", parent)
     if partner is None:
         prefix = DIFF_PREFIX
-        task = ("Revise program A to improve its Lean result. Return only SEARCH/REPLACE blocks. "
-                "Copy each SEARCH span exactly from program A. It must match once, and spans cannot overlap. "
-                "An empty REPLACE deletes the span.\nFormat:\n<<<<<<< SEARCH\nold lines\n=======\nnew lines\n>>>>>>> REPLACE")
+        task = prompts["mutation"]
     else:
         programs += "\n\n" + describe("B", partner)
         prefix = "```python\n"
-        task = ("Merge these two programs into one. If they write different features, keep a write target from "
-                "each program in the result. Return the complete merged Python program in one code block.")
+        task = prompts["crossover"]
     feature_labels = feature_labels or {}
     features = ", ".join(
         f"{name} (layer {entry[0]})" + (f" — {feature_labels[name][:160]}" if name in feature_labels else "")
         for name, entry in bank.items()
     )
-    prompt = (f"Lean theorem:\n{statement}\n\n{programs}\n\nFeatures: {features}\n"
-              "Use read, write, arithmetic, assignments and length-preserving list comprehensions. "
-              f"A write can read its own or an earlier layer.\n{task}")
+    prompt = prompts["writer"].format(statement=statement, programs=programs, features=features, task=task)
     return writer.view([{"role": "user", "content": prompt}], think=False).ids + writer.tok.encode(
         prefix, add_special_tokens=False)
 
@@ -134,9 +133,9 @@ def validate_rollouts(rows):
             raise RuntimeError(row["lean"])
 
 
-def advance(problem, bank, writer, evaluate, cfg, rng):
+def advance(problem, bank, writer, evaluate, cfg, rng, *, embed=None):
     """Run a generation synchronously with an injected evaluator."""
-    work = generation_work(problem, bank, writer, cfg, rng)
+    work = generation_work(problem, bank, writer, cfg, rng, embed=embed)
     rows = None
     while True:
         try:
@@ -165,9 +164,15 @@ def compare_proposal(problem, parents, source, lean, active_lines, bank):
     return changes, unchanged_writes
 
 
-def generation_work(problem, bank, writer, cfg, rng):
+def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
     """Build one generation, yielding complete evaluation batches to the runner."""
     cache = problem["individuals"]
+    baseline = problem["baseline"]
+    verified_routes = {entry["lean"]["route"] for entry in cache.values()
+                       if entry["lean"]["passed"] and not entry["error"]}
+    if baseline.get("passed") and not baseline.get("error"):
+        verified_routes.add(reasoning_route(baseline.get("family", ())))
+    solved = bool(verified_routes)
     by_source = {entry["source"]: key for key, entry in cache.items()}
     previous = problem["generations"][-1] if problem["generations"] else None
     pool = previous["survivors"] if previous else []
@@ -191,7 +196,7 @@ def generation_work(problem, bank, writer, cfg, rng):
         for name in bank:
             source = submitted_program(f"write({name!r}, 1.0)", bank)
             if source is not None and source not in by_source:
-                propose(source, "seed", [])
+                propose(source, "instruction_trial", [])
                 if len(proposals) == cfg["seed_count"]:
                     break
     else:
@@ -200,18 +205,29 @@ def generation_work(problem, bank, writer, cfg, rng):
             for name in bank:
                 source = submitted_program(f"write({name!r}, 1.0)", bank)
                 if source is not None and source not in by_source:
-                    propose(source, "seed", [])
+                    propose(source, "instruction_trial", [])
                     break
         requests = []
         context = dict(proof_chars=cfg.get("proof_context_chars", 600),
                        diagnostic_chars=cfg.get("diagnostic_context_chars", 450),
-                       feature_labels=problem.get("feature_labels"))
+                       feature_labels=problem.get("feature_labels"),
+                       prompts=cfg.get("prompts", DEFAULT_PROMPTS))
         if cfg["mutations"]:
             mutation = prompt_ids(writer, problem["statement"], bank, cache[starter], **context)
             requests = [("mutation", [starter], mutation)] * cfg["mutations"]
         if partner is not None and cfg["crossovers"]:
-            crossover = prompt_ids(writer, problem["statement"], bank, cache[starter], cache[partner], **context)
-            requests += [("crossover", [starter, partner], crossover)] * cfg["crossovers"]
+            remaining = cfg["crossovers"]
+            limit = min(cfg.get("conditional_crossovers", 0), remaining)
+            if limit:
+                candidates = conditional_candidates(cache[starter]["source"], cache[partner]["source"],
+                                                    bank, by_source, rng, limit)
+                for source in candidates:
+                    propose(source, "crossover", [starter, partner])
+                    proposals[-1]["mode"] = "conditional"
+                    remaining -= 1
+            if remaining:
+                crossover = prompt_ids(writer, problem["statement"], bank, cache[starter], cache[partner], **context)
+                requests += [("crossover", [starter, partner], crossover)] * remaining
         for offset in range(0, len(requests), cfg["batch_size"]):
             batch = requests[offset:offset + cfg["batch_size"]]
             options = {"record_tokens": True} if cfg.get("record_tokens") else {}
@@ -257,8 +273,20 @@ def generation_work(problem, bank, writer, cfg, rng):
         key = proposal["child"]
         proposal["changes"], unchanged_writes = compare_proposal(
             problem, proposal["parents"], source, row, row["write_lines"], bank)
+        novelty_reward = reasoning_reward = 0.0
+        if row["write_lines"] and not row["error"]:
+            if solved and row["passed"]:
+                route = reasoning_route(row["family"])
+                if route and route not in verified_routes:
+                    reasoning_reward = cfg.get("reasoning_diversity_weight", 0.0)
+                    verified_routes.add(route)
+            elif not solved and embed is not None:
+                references = [baseline, *(cache[parent]["lean"] for parent in proposal["parents"])]
+                novelty_reward = cfg["novelty_weight"] * proof_novelty(
+                    " ".join(proof_key(row)), (" ".join(proof_key(ref)) for ref in references if "proof" in ref), embed)
         entry = individual(source, row, bank, source in stable, unchanged_writes,
-                           cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST))
+                           cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST),
+                           novelty_reward=novelty_reward, reasoning_reward=reasoning_reward)
         if "proof_token_ids" in row:
             entry["proof_token_ids"] = row["proof_token_ids"]
             entry["proof_stop_token"] = row["proof_stop_token"]
@@ -351,6 +379,7 @@ def feature_version(cfg):
 def cache_scope(model, adapter, cfg):
     import mlx.core as mx
 
+    prover_prompt = cfg.get("prompts", DEFAULT_PROMPTS)["prover"]
     weights = {}
     metadata = {}
     for file in model.iterdir():
@@ -365,9 +394,12 @@ def cache_scope(model, adapter, cfg):
     feature_limit = "max_spans" if cfg.get("feature_method") == "theorem_spans" else "features_per_layer"
     settings = {key: cfg[key] for key in ("layers", feature_limit, "proof_tokens", "batch_size", "robustness")}
     settings["record_tokens"] = cfg.get("record_tokens", False)
+    settings["novelty_weight"] = cfg.get("novelty_weight", 0.0)
+    settings["reasoning_diversity_weight"] = cfg.get("reasoning_diversity_weight", 0.0)
     return dict(model=str(model), weights=weights, model_metadata=metadata, adapter=adapter,
-                evaluation=settings, feature_version=feature_version(cfg), verifier_version=VERIFIER_VERSION,
-                lean_root=str(Path(ROOT).resolve()), lean=lean, prompt=TASK_PROMPT + SUFFIX,
+                evaluation=settings, fitness_version=FITNESS_VERSION,
+                feature_version=feature_version(cfg), verifier_version=VERIFIER_VERSION,
+                lean_root=str(Path(ROOT).resolve()), lean=lean, prompt=prover_prompt + SUFFIX,
                 cap=CAP, strength_scales=list(STRENGTH_SCALES),
                 unchanged_proof_cost=cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST),
                 backend=[platform.system(), platform.machine(), str(mx.default_device()), version("mlx"), version("mlx-lm"),
@@ -449,6 +481,7 @@ def run(args, statements, cfg):
         from ..model.live import Live
 
         prover = Live(str(model), str(args.prover_adapter) if args.prover_adapter else None)
+        embed = lru_cache(maxsize=512)(prover.embed_text) if cfg.get("novelty_weight", 0.0) else None
         writer = prover if manifest["prover"] == manifest["writer"] else Live(
             str(model), str(args.writer_adapter) if args.writer_adapter else None)
         for live in dict.fromkeys((prover, writer)):
@@ -463,7 +496,8 @@ def run(args, statements, cfg):
         problems, banks, verdict_caches = {}, {}, {}
         span_features = cfg.get("feature_method") == "theorem_spans"
         for name, statement in statements.items():
-            problem = Problem(prover, name, HEADER + "\n" + statement)
+            problem = Problem(prover, name, HEADER + "\n" + statement,
+                              prompt_template=cfg.get("prompts", DEFAULT_PROMPTS)["prover"])
             record = saved.get(name)
             if record is None:
                 table_path = f"features-{len(saved):04d}.npz"
@@ -517,7 +551,7 @@ def run(args, statements, cfg):
             for number in range(len(record["generations"]), args.generations + 1):
                 rng = random.Random(f"{cfg['seed']}:{name}:{number}")
                 mx.random.seed(rng.randrange(2**32))
-                generation = yield from generation_work(record, bank, writer, cfg, rng)
+                generation = yield from generation_work(record, bank, writer, cfg, rng, embed=embed)
                 if number == 0:
                     generation["baseline_rollouts"] = int(not record.get("baseline_cache_hit", False))
                 atomic_trace(path, trace)
@@ -552,9 +586,12 @@ def main(argv=None):
     parser.add_argument("--revision", help="Hugging Face model revision")
     parser.add_argument("--prover-adapter")
     parser.add_argument("--writer-adapter")
-    parser.add_argument("--generations", type=int, help="Generations after the seed trials")
-    for key in ("seed-count", "population", "mutations", "crossovers", "batch-size", "proof-tokens",
-                "program-tokens", "max-spans", "seed"):
+    parser.add_argument("--generations", type=int, help="Generations after the initial instruction trials")
+    parser.add_argument("--instruction-count", type=int, help="Initial single-instruction trials per theorem")
+    parser.add_argument("--random-state", type=int, help="Random state for reproducible search")
+    parser.add_argument("--seed-count", dest="instruction_count", type=int, help=argparse.SUPPRESS)
+    parser.add_argument("--seed", dest="random_state", type=int, help=argparse.SUPPRESS)
+    for key in ("population", "mutations", "crossovers", "batch-size", "proof-tokens", "program-tokens", "max-spans"):
         parser.add_argument(f"--{key}", type=int)
     parser.add_argument("--features-per-layer", type=int, help="Legacy PCA limit or alias for --max-spans")
     parser.add_argument("--temperature", type=float)

@@ -39,10 +39,10 @@ UNKNOWN = ("A name Lean says is unknown does not exist in Mathlib. Do not guess 
            "that step, and Lean searches for a lemma that closes the goal.\n")
 
 
-def prompt(statement):
+def prompt(statement, *, template=TASK_PROMPT):
     """The problem's own part starts at its theorem line: the header before it (imports, options,
     open namespaces) is the same on every problem."""
-    return TASK_PROMPT.format(statement=statement), statement[statement.index("theorem"):]
+    return template.format(statement=statement), statement[statement.index("theorem"):]
 
 
 def tactics(reply):

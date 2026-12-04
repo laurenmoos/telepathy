@@ -45,6 +45,18 @@ class Live:
         enc = self.tok(text, return_offsets_mapping=True, add_special_tokens=False)
         return View(text, enc["input_ids"], enc["offset_mapping"])
 
+    def embed_text(self, text):
+        """Mean-pool Qwen's final contextual states into a unit-length vector."""
+        import mlx.core as mx
+
+        ids = self.tok.encode(text, add_special_tokens=False)
+        states = self.model.model(mx.array([ids])).astype(mx.float32)
+        vector = np.array(states[0].mean(axis=0))
+        norm = np.linalg.norm(vector)
+        if not np.isfinite(norm) or norm == 0:
+            raise ValueError("Qwen produced an invalid text embedding")
+        return vector / norm
+
     def prefill(self, ids, hook=None, cache=None):
         """The prompt pass. Returns the logits [1, vocab] for the next token."""
         return self.prefill_batch([ids], hook, cache)

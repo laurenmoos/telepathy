@@ -18,10 +18,10 @@ def code_of(reply):
 
 
 class Problem:
-    def __init__(self, prover, name, statement):
+    def __init__(self, prover, name, statement, *, prompt_template=lean.TASK_PROMPT):
         self.name = name
         self.thm = statement[statement.index("theorem"):].strip()
-        self.v, self.first = view_of(prover, statement)
+        self.v, self.first = view_of(prover, statement, prompt_template=prompt_template)
         self.ids = self.v.ids
         self.prefix = ""
 

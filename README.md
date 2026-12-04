@@ -29,8 +29,15 @@ pipeline. Paths are relative to the repository root when launching with
 `telepathy/run.sh`. CLI flags override YAML values. The trace's
 `manifest.pipeline` records the effective settings, and the manifest also
 records the theorem statements, checkpoint digests, and verifier environment.
-Use `training_run` to record where each checkpoint came from. GA loads those
-checkpoints frozen.
+The bundled config uses the local Lean LoRA checkpoint at
+`runs/ft_lean/step-250` for the prover and base Qwen for the writer. Both
+are frozen during evolution. This config writes to `runs/evolution-lean`.
+Optional `base_training_run`, `prover_training_run`, and `writer_training_run`
+fields under `checkpoints` record provenance.
+The `prompts` section controls the prover, the shared writer template, and
+the mutation and crossover instructions. Prompt changes require a fresh
+output directory. Changing the prover prompt also scopes a new feature and
+evaluation cache.
 
 ```sh
 telepathy/run.sh steering --config telepathy/finetune/evolution.yaml --print-config
@@ -52,8 +59,8 @@ and `--require-bf16`.
 The CUDA deployment used `mlx[cuda12]==0.32.5` and `mlx-lm==0.32.2` with
 NumPy and PyYAML.
 
-The dashboard shows fitness, new prover runs, cache hits, and the source and
-Lean feedback for each proposal and its parents. Use
+The dashboard shows aggregate fitness by generation across the theorem panel.
+The trace records individual proposals and Lean feedback. Use
 `python3 -m telepathy.eval.evolution_dashboard --demo --port 0` for an
 illustrative trace. For details, see the [search and trace guide](docs/funsearch-handoff.md).
 

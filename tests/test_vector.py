@@ -5,6 +5,7 @@ mx = pytest.importorskip("mlx.core", exc_type=ImportError)
 
 from telepathy.programs import vector
 from telepathy.programs.stream import Stream, generate_many
+from telepathy.finetune import program_search
 
 
 def test_batched_rules_match_interpreter_with_aliases_gates_caps_and_prompt_boundary():
@@ -55,3 +56,17 @@ def test_vectorized_generation_matches_the_interpreter_including_fired_writes():
                         capture_tokens=True, vectorized=True)
     assert new == old
     assert [audit.get("writes") for audit in new_audits] == [audit.get("writes") for audit in old_audits]
+
+
+def test_conditional_crossover_selects_the_correct_parent_at_each_token():
+    table = {"gate": (0, np.array([1., 0.]), 0.0, 1.0),
+             "a": (1, np.array([1., 0.]), 0.0, 1.0),
+             "b": (1, np.array([0., 1.]), 0.0, 1.0)}
+    parent_a = "amount = read('gate')\nwrite('a', amount)"
+    parent_b = "amount = [x + 3 for x in read('gate')]\nwrite('b', amount)\nwrite('b', 1)"
+    child = program_search.conditional_crossover(parent_a, parent_b, table, "gate", 0)
+    x = mx.array([[[2., 0.], [-1., 0.]]])
+    batch = vector.VectorBatch([child], table, cap=4)
+    turn = batch.pass_([0], start=0, length=2, first=0, reply_from=0)
+    result = turn(1, turn(0, x))
+    assert np.array(result) == pytest.approx(np.array([[[4., 0.], [-1., 3.]]]))
