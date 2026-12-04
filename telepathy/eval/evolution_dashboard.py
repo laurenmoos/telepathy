@@ -5,7 +5,32 @@ import json
 from pathlib import Path
 from statistics import median
 
+from ..programs.grade import line_diff, proof_delta
 from .local_dashboard import serve_page
+
+
+def proposal_changes(problem, proposal):
+    """Present applied changes for traces saved before they were recorded."""
+    proposal.pop("edit", None)
+    proposal.pop("output", None)
+    if "changes" in proposal:
+        return
+    individuals = problem["individuals"]
+    child = individuals.get(proposal.get("child"), {})
+    if "source" not in child or "proof" not in child.get("lean", {}):
+        return
+    changes = []
+    for index, key in enumerate(proposal.get("parents") or [None]):
+        parent = individuals.get(key, {}) if key is not None else {"source": "", "lean": problem.get("baseline", {})}
+        if "source" not in parent:
+            continue
+        change = dict(reference=key, program_diff=line_diff(parent["source"], child["source"]),
+                      **proof_delta(parent.get("lean", {}), {**child["lean"], "error": child.get("error")}))
+        if index == 0 and "changed_active_writes" in proposal:
+            change["changed_active_writes"] = proposal["changed_active_writes"]
+        changes.append(change)
+    if changes:
+        proposal["changes"] = changes
 
 
 def snapshot(path: Path) -> dict:
@@ -16,6 +41,8 @@ def snapshot(path: Path) -> dict:
         for problem in trace["problems"]:
             individuals = problem["individuals"]
             for generation in problem["generations"]:
+                for proposal in generation["proposals"]:
+                    proposal_changes(problem, proposal)
                 fitness = [individuals[key]["fitness"] for key in generation["survivors"]]
                 statuses = [proposal["status"] for proposal in generation["proposals"]]
                 generation["metrics"] = {

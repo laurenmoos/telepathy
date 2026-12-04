@@ -81,6 +81,29 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
     evolution.run(args, statements, {**cfg, "proof_tokens": 256})
     assert calls == ["baseline", "features", "rollouts"] * 2
 
+    args.out = tmp_path / "fresh-evaluations"
+    evolution.run(args, statements, {**cfg, "reuse_evaluations": False})
+    fresh = json.loads((args.out / "evolution.json").read_text())["problems"][0]
+    assert fresh["baseline_cache_hit"] is True
+    assert all(p["status"] == "evaluated" for p in fresh["generations"][0]["proposals"])
+    assert calls == ["baseline", "features", "rollouts"] * 2 + ["rollouts"]
+
+    def discover_spans(prover, problem, layers, count):
+        table = discover()
+        return table, {"b": "Goal: True", "a": "Binder: h"}
+
+    monkeypatch.setattr(evolution, "discover_spans", discover_spans)
+    calls.clear()
+    span_cfg = {key: value for key, value in cfg.items() if key != "features_per_layer"}
+    span_cfg.update(feature_method="theorem_spans", max_spans=2)
+    for limit in (64, 96):
+        args.out = tmp_path / f"spans-{limit}"
+        evolution.run(args, statements, {**span_cfg, "proof_tokens": limit})
+        record = json.loads((args.out / "evolution.json").read_text())["problems"][0]
+        assert record["feature_labels"]["b"] == "Goal: True"
+        assert record["feature_cache_hit"] is (limit == 96)
+    assert calls == ["features", "baseline", "rollouts", "baseline", "rollouts"]
+
 
 def test_theorem_cache_separates_contexts_and_merges_publishers(tmp_path):
     cache = TheoremCache(tmp_path, "theorem example : True := by", {"proof_tokens": 128})

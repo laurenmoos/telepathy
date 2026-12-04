@@ -1,10 +1,14 @@
-"""Fit unlabeled directions to one theorem's residual activations."""
+"""Extract directions from one theorem's residual activations."""
+
+from itertools import zip_longest
 
 import numpy as np
 
+from ..tasks.lean.spans import statement_spans
 from .read import gather
 
 FEATURE_VERSION = 2
+SPAN_FEATURE_VERSION = 5
 
 
 def fit_directions(states, layer, count):
@@ -43,3 +47,48 @@ def discover_theorem(prover, problem, proof_token_ids, layers, count):
     if len(table) < 3:
         raise ValueError(f"Too few usable activation features for {problem.name}")
     return table, activations
+
+
+def discover_spans(prover, problem, layers, max_spans):
+    """Contrast each Lean source span against the rest of the theorem in one prefill."""
+    spans = statement_spans(problem.thm)
+    if not spans:
+        raise ValueError(f"Lean returned no source spans for {problem.name}")
+    offsets = problem.v.offsets
+    start = problem.v.text.index(problem.thm, offsets[problem.first][0])
+    stop = start + max(end for _, _, end in spans)
+    positions = [i for i, (left, right) in enumerate(offsets) if left < stop and start < right and left < right]
+    token_spans = {}
+    for kind, left, right in spans:
+        mask = tuple(offsets[i][0] < start + right and start + left < offsets[i][1] for i in positions)
+        if any(mask) and not all(mask):
+            source = " ".join(problem.thm[left:right].split())
+            token_spans.setdefault(mask, f"{kind}: {source}")
+            if len(token_spans) == max_spans:
+                break
+    if not token_spans:
+        raise ValueError(f"No usable source spans mapped to Qwen tokens for {problem.name}")
+
+    states, _ = gather(prover, problem.ids, layers, positions)
+    by_layer, labels = [], {}
+    for layer in layers:
+        vectors = {}
+        hidden = states[layer]
+        for index, (positions_in_span, label) in enumerate(token_spans.items()):
+            mask = np.asarray(positions_in_span, dtype=bool)
+            delta = hidden[mask].mean(axis=0) - hidden[~mask].mean(axis=0)
+            norm = np.linalg.norm(delta)
+            if not np.isfinite(norm) or norm <= 1e-6:
+                continue
+            direction = (delta / norm).astype(np.float32)
+            projected = hidden @ direction
+            spread = float(projected.std())
+            if not np.isfinite(spread) or spread <= 1e-6:
+                continue
+            name = f"feature_{layer:02d}_{index:02d}@{layer}"
+            vectors[name] = (layer, direction, float(projected.mean()), spread)
+            labels[name] = label
+        by_layer.append(vectors)
+    table = {name: vectors[name] for row in zip_longest(*by_layer)
+             for vectors, name in zip(by_layer, row) if name is not None}
+    return table, {name: labels[name] for name in table}

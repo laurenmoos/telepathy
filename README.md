@@ -24,6 +24,19 @@ programs. Repeat the command with a larger `--generations` value to continue
 from the cache. Added generations use the same model, feature table, and
 scoring settings. The runner saves the dashboard trace after each generation.
 
+Use [evolution.yaml](telepathy/finetune/evolution.yaml) to configure the GA
+pipeline. Paths are relative to the repository root when launching with
+`telepathy/run.sh`. CLI flags override YAML values. The trace's
+`manifest.pipeline` records the effective settings, and the manifest also
+records the theorem statements, checkpoint digests, and verifier environment.
+Use `training_run` to record where each checkpoint came from. GA loads those
+checkpoints frozen.
+
+```sh
+telepathy/run.sh steering --config telepathy/finetune/evolution.yaml --print-config
+telepathy/run.sh steering --config telepathy/finetune/evolution.yaml
+```
+
 Separate output directories share `runs/theorem-cache` by default. A matching
 theorem and evaluator reuse the exact feature table, unsteered proof, and
 evaluated programs. Generation zero then shows the imported population, and
@@ -48,6 +61,11 @@ illustrative trace. For details, see the [search and trace guide](docs/funsearch
 
 `read(name)` returns standardized activation values for the current tokens.
 `write(name, amount)` adds a scalar or per-token value along that direction at
-its layer. The feature table comes from the theorem’s prompt and the frozen
-prover’s unsteered attempt. It is saved with the run and reused across
-generations so cached program sources keep their meaning.
+its layer. By default, Lean identifies goal, binder, and subexpression spans.
+The extractor selects up to `max_spans` per theorem and uses that same set at
+every configured layer. One frozen Qwen prompt pass captures their activations,
+and the extractor contrasts each span with the rest of the statement. The saved labels describe
+those source spans. Runs with matching theorem, prover and extraction settings
+share the resulting feature table even if their proof token budgets differ.
+`instruction_extraction.implementation: theorem_pca` selects the historical
+extractor for older run configurations.

@@ -69,6 +69,15 @@ class TheoremCache:
     def matches(self, feature_table):
         return file_digest(self.feature_table) == file_digest(feature_table)
 
+    def materialize_table(self, destination, build):
+        """Reuse a table whose identity is independent of proof evaluation settings."""
+        with self.locked():
+            hit = self.feature_table.is_file()
+            if not hit:
+                build(self.feature_table)
+            shutil.copyfile(self.feature_table, destination)
+            return hit
+
     def publish(self, individuals):
         additions = {entry["source"]: entry for entry in individuals if not entry["error"]}
         if not additions:

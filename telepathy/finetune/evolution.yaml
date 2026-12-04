@@ -1,0 +1,57 @@
+# Paths are relative to the directory where steering runs.
+instruction_extraction:
+  implementation: theorem_spans
+  layers: [6, 12, 18, 24]
+  max_spans: 4
+pre_training:
+  model: mlx-community/Qwen3-8B-4bit
+  revision: null
+  training_run: null
+adapter_finetuning:
+  prover_adapter: null
+  training_run: null
+writer_training:
+  writer_adapter: null
+  training_run: null
+checkpoint_selection:
+  require_bf16: false
+  prover_sha256: null
+  writer_sha256: null
+theorem_selection:
+  statement_files: [examples/steering/workbook_49349.lean]
+one_shot_baseline:
+  implementation: greedy_unsteered
+feature_cache:
+  cache_dir: runs/theorem-cache
+program_seeding:
+  seed_count: 4
+parent_selection:
+  implementation: best_with_diverse_partner
+writer_context:
+  program_tokens: 256
+  temperature: 0.55
+  proof_context_chars: 600
+  diagnostic_context_chars: 450
+mutation:
+  mutations: 2
+crossover:
+  crossovers: 4
+program_validation:
+  implementation: compile_steering_program
+evaluation_cache:
+  reuse_evaluations: true
+steered_proof_generation:
+  proof_tokens: 384
+  batch_size: 4
+lean_verification:
+  verify_workers: 2
+fitness_scoring:
+  robustness: true
+  unchanged_proof_cost: 0.05
+survivor_selection:
+  population: 8
+  generations: 4
+  seed: 0
+trace_and_dashboard:
+  out: runs/evolution
+  record_tokens: false

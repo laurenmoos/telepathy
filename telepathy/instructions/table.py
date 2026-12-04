@@ -28,13 +28,15 @@ def atomic_archive(path, arrays):
     os.replace(pending, path)
 
 
-def save_table(table, path):
+def save_table(table, path, *, labels=None):
     arrays = {name: values[1] for name, values in table.items()}
     arrays["__metadata__"] = np.array(json.dumps({k: [v[0], v[2], v[3]] for k, v in table.items()}))
+    if labels:
+        arrays["__labels__"] = np.array(json.dumps(labels, ensure_ascii=False))
     atomic_archive(Path(path), arrays)
 
 
-def load_table(path):
+def load_table(path, *, with_labels=False):
     path = Path(path)
     with np.load(path) as archive:
         if "__metadata__" in archive.files:
@@ -42,4 +44,8 @@ def load_table(path):
         else:
             with path.with_suffix(".json").open() as stream:
                 meta = json.load(stream)
-        return {k: (m[0], archive[k], m[1], m[2]) for k, m in meta.items()}
+        table = {k: (m[0], archive[k], m[1], m[2]) for k, m in meta.items()}
+        if with_labels:
+            labels = json.loads(archive["__labels__"].item()) if "__labels__" in archive.files else {}
+            return table, labels
+        return table

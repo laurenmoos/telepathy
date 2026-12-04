@@ -45,6 +45,8 @@
     .fail { color: var(--amber); }
     .parents { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(180px, 100%), 1fr)); gap: 10px; }
     .program { padding: 12px; border: 1px solid var(--line); border-radius: 6px; min-width: 0; }
+    .changes { padding: 0 0 12px; margin-bottom: 12px; border-bottom: 1px solid var(--line); }
+    .changes p { margin: 3px 0 6px; }
     .program header { margin: 0 0 5px; align-items: baseline; }
     .program .mono { overflow-wrap: anywhere; }
     .result { border-color: #9bbb9e; }
@@ -178,6 +180,11 @@
     card.append(element("p", `${outcome} · Fitness ${format(program.fitness)}`, lean.passed === true ? "pass" : "subtle muted"));
     if (lean.route) card.append(element("p", lean.route, "subtle muted"));
     if (program.source) card.append(element("pre", program.source, "mono"));
+    const concepts = (program.active_features || []).flatMap((id) => {
+      const label = problem.feature_labels?.[id];
+      return label ? [`${id}  ${label}`] : [];
+    });
+    if (concepts.length) card.append(disclosure("Active feature labels", concepts.join("\n")));
     const details = [program.error, lean.proof, lean.diagnostic].filter(Boolean).join("\n\n");
     if (details) card.append(disclosure("Lean feedback", details));
     if (program.components && Object.keys(program.components).length) {
@@ -191,14 +198,27 @@
     const content = byId("lineage-content");
     content.replaceChildren();
     if (!proposal) { content.append(programCard(problem, individual, "Cached individual")); return; }
+    const verdict = (value) => value === true ? "Verified" : value === false ? "Rejected" : "Unavailable";
+    proposal.changes?.forEach((change, i) => {
+      const label = change.reference == null ? "Unsteered baseline" : i ? "Parent B" : "Parent A";
+      const section = element("section", null, "changes");
+      const outcome = [`Lean ${verdict(change.lean_verified_before)} → ${verdict(change.lean_verified_after)}`];
+      if (change.changed_proof != null) outcome.push(change.changed_proof ? "Proof changed" : "Same proof");
+      if (change.changed_active_writes != null) {
+        const count = change.changed_active_writes;
+        outcome.push(`${count} changed active ${count === 1 ? "write" : "writes"}`);
+      }
+      section.append(element("h3", `Changes from ${label}`), element("p", outcome.join(" · "), "subtle muted"));
+      if (change.program_diff) section.append(disclosure("Python diff", change.program_diff));
+      if (change.proof_diff) section.append(disclosure("Lean proof diff", change.proof_diff));
+      content.append(section);
+    });
     if (proposal.parents?.length) {
       const parents = element("div", null, "parents");
       proposal.parents.forEach((id, i) => parents.append(programCard(problem, id, i ? "Parent B" : "Parent A")));
       content.append(parents, element("p", proposal.operator === "crossover" ? "↓  Merge request for A and B" : "↓  Revision request for A", "relationship"));
     }
     content.append(programCard(problem, proposal.child, "Child", proposal.error || labels[proposal.status]));
-    if (proposal.edit) content.append(disclosure("Qwen’s edit", proposal.edit));
-    if (proposal.output) content.append(disclosure("Qwen’s proposed merge", proposal.output));
   }
 
   function row(cells, active) {

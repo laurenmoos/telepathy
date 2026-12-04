@@ -1,4 +1,5 @@
-"""Normalize proofs and identify tactics and lemma references."""
+"""Normalize and compare proofs and identify tactics and lemma references."""
+from difflib import unified_diff
 import re
 
 WORD = re.compile(r"[A-Za-z_][A-Za-z_0-9'.]*[?!]?")
@@ -13,6 +14,20 @@ def uncomment(proof):
 
 def proof_key(row):
     return tuple(uncomment(row["proof"]).split()) if not row.get("error") else ()
+
+
+def line_diff(before, after):
+    diff = unified_diff(before.splitlines(), after.splitlines(), n=1, lineterm="")
+    return "\n".join(list(diff)[2:])
+
+
+def proof_delta(before, after):
+    has_reference = "proof" in before and not before.get("error") and not after.get("error")
+    return dict(
+        proof_diff=line_diff(before.get("proof", ""), after["proof"]),
+        changed_proof=proof_key(before) != proof_key(after) if has_reference else None,
+        lean_verified_before=before.get("passed"), lean_verified_after=after.get("passed"),
+    )
 
 
 def names(proof, statement=""):

@@ -27,3 +27,62 @@ def test_theorem_features_use_the_exact_prompt_and_its_own_attempt(monkeypatch):
     table, scores = features.discover_theorem(object(), problem, [7, 8], [6, 12], 2)
     assert len(table) == len(scores) == 4
     assert all(np.isfinite(value) for value in scores.values())
+
+
+def test_span_features_use_one_prompt_pass_and_preserve_labels(monkeypatch, tmp_path):
+    import numpy as np
+    from telepathy.instructions import features
+    from telepathy.instructions.table import load_table, save_table
+
+    statement = "theorem t (h : k ∣ n) : k ∣ n ^ 2 := by"
+    prompt = "prompt\n" + statement + "\n"
+    first = prompt.index(statement)
+    problem = SimpleNamespace(
+        name="t", thm=statement, first=first, ids=list(range(len(prompt))),
+        v=SimpleNamespace(text=prompt, offsets=[(i, i + 1) for i in range(len(prompt))]),
+    )
+    goal = statement.index("k ∣ n ^ 2")
+    binder = statement.index("(h")
+    monkeypatch.setattr(features, "statement_spans", lambda _: [
+        ("Goal", goal, goal + len("k ∣ n ^ 2")),
+        ("Binder", binder, binder + len("(h : k ∣ n)")),
+        ("Extra", 0, len("theorem")),
+    ])
+    calls = []
+
+    def gather(prover, ids, layers, slots):
+        assert ids == problem.ids
+        assert layers == [6, 12]
+        assert slots[0] == first
+        assert slots[-1] == first + goal + len("k ∣ n ^ 2") - 1
+        calls.append(slots)
+        return {layer: np.eye(len(slots), dtype=np.float32) for layer in layers}, None
+
+    monkeypatch.setattr(features, "gather", gather)
+    table, labels = features.discover_spans(object(), problem, [6, 12], 2)
+    assert len(calls) == 1
+    assert list(table) == ["feature_06_00@6", "feature_12_00@12", "feature_06_01@6", "feature_12_01@12"]
+    assert labels["feature_06_00@6"] == "Goal: k ∣ n ^ 2"
+    assert labels["feature_06_01@6"] == "Binder: (h : k ∣ n)"
+    goal_vector = table["feature_06_00@6"][1]
+    assert goal_vector[goal] > 0 > goal_vector[0]
+
+    path = tmp_path / "features.npz"
+    save_table(table, path, labels=labels)
+    restored, restored_labels = load_table(path, with_labels=True)
+    assert restored_labels == labels
+    assert list(restored) == list(table)
+    np.testing.assert_array_equal(restored["feature_06_00@6"][1], goal_vector)
+
+    def gather_with_degenerate_goal(prover, ids, layers, slots):
+        states, logits = gather(prover, ids, layers, slots)
+        states[12][:] = 0
+        states[12][0, 0] = -1
+        states[12][binder, 0] = 1
+        return states, logits
+
+    monkeypatch.setattr(features, "gather", gather_with_degenerate_goal)
+    _, labels = features.discover_spans(object(), problem, [6, 12], 2)
+    assert "feature_12_00@12" not in labels
+    assert labels["feature_12_01@12"] == "Binder: (h : k ∣ n)"
+    assert all("Extra" not in label for label in labels.values())
