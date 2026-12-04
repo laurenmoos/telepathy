@@ -12,7 +12,7 @@ def rollout_codes(prover, problem, codes, bank, limit, batch, verdict_cache=None
 
 def generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized=False,
                       steering_scales=None, record_tokens=False):
-    """Run GPU waves without waiting for Lean. Preserve row order for one Lean check."""
+    """Run GPU waves and preserve row order for batch verification."""
     rows = []
     for offset in range(0, len(codes), batch):
         wave = codes[offset:offset + batch]
@@ -29,4 +29,30 @@ def generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized=Fal
                 row["proof_token_ids"] = stats["token_ids"]
                 row["proof_stop_token"] = stats.get("stop_token")
             rows.append(row)
+    return rows
+
+
+def score_target_tokens(prover, prompt, target, codes, bank, first, reply_from, batch, scales=None):
+    """Mean target-token log probability with the same causal hooks used for generation."""
+    import mlx.core as mx
+    from ..model.forward import forward_batch
+    from ..programs.vector import VectorBatch
+
+    if not target:
+        raise ValueError("Scoring requires at least one target token")
+    sequence = prompt + target[:-1]
+    rows = []
+    for offset in range(0, len(codes), batch):
+        wave = codes[offset:offset + batch]
+        wave_scales = scales[offset:offset + batch] if scales is not None else None
+        vector = VectorBatch(wave, bank, CAP, wave_scales)
+        hook = vector.pass_(list(range(len(wave))), 0, len(sequence), first, reply_from)
+        logits = forward_batch(prover.model, [sequence] * len(wave), hook, output_from=len(prompt) - 1)
+        logits = logits.astype(mx.float32)
+        chosen = logits[:, mx.arange(len(target)), mx.array(target)]
+        means = (chosen - mx.logsumexp(logits, axis=-1)).mean(axis=-1)
+        audits = [{} for _ in wave]
+        effects = hook.finish(means, audits)
+        rows.extend(dict(logprob=value, write_lines=sorted(audit.get("writes", [])), error=error)
+                    for value, (_, error), audit in zip(means.tolist(), effects, audits, strict=True))
     return rows

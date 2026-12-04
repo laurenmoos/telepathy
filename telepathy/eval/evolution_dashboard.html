@@ -47,17 +47,18 @@
   <p id="notice" role="status">Loading trace…</p>
   <figure id="fitness" hidden>
     <svg id="chart" viewBox="0 0 640 300" role="img" aria-labelledby="chart-title chart-values"></svg>
-    <figcaption id="coverage" hidden>Some generations include only part of the theorem panel.</figcaption>
+    <figcaption id="coverage" hidden>Some generations include only part of the problem panel.</figcaption>
   </figure>
   <section id="milestones" aria-labelledby="milestones-title" hidden>
     <h2 id="milestones-title">Theorem coverage and first solves</h2>
     <p id="baseline" hidden></p>
+    <p id="final-test" hidden></p>
     <p id="previously-cracked" hidden></p>
     <div class="scroll">
       <table aria-labelledby="milestones-title">
         <thead><tr>
-          <th scope="col">Generation</th><th scope="col">Theorems finished</th>
-          <th scope="col">Verified with steering</th><th scope="col">Newly cracked</th>
+          <th scope="col">Generation</th><th id="finished-label" scope="col">Theorems finished</th>
+          <th id="solved-label" scope="col">Verified with steering</th><th id="first-solves-label" scope="col">Newly cracked</th>
         </tr></thead>
         <tbody id="generation-results"></tbody>
       </table>
@@ -71,6 +72,7 @@
 <script>
   const byId = (id) => document.getElementById(id);
   const format = new Intl.NumberFormat(undefined, {maximumFractionDigits: 3});
+  const percent = new Intl.NumberFormat(undefined, {style: "percent", maximumFractionDigits: 1});
   let lastResponse;
 
   function svg(tag, attributes = {}, content) {
@@ -80,7 +82,7 @@
     return node;
   }
 
-  function plot(points, total) {
+  function plot(points, total, sharedSearch, practiceFitness) {
     const left = 66, right = 614, top = 41, bottom = 244;
     const first = points[0].number, last = points.at(-1).number;
     const scores = points.map(p => p.mean_best);
@@ -89,12 +91,16 @@
     const low = min - padding, high = max + padding;
     const x = n => first === last ? (left + right) / 2 : left + (n - first) / (last - first) * (right - left);
     const y = value => bottom - (value - low) / (high - low) * (bottom - top);
-    const description = p => "Generation " + p.number + ", mean best fitness " + format.format(p.mean_best)
-      + (p.scored < total ? ", " + p.scored + " of " + total + " theorems scored" : "");
+    const metric = practiceFitness ? "Mean practice grid log probability per token"
+      : sharedSearch ? "Mean cell accuracy of the leading program" : "Aggregate fitness";
+    const description = p => "Generation " + p.number + ", "
+      + (practiceFitness ? "mean practice log probability " : sharedSearch ? "mean cell accuracy " : "mean best fitness ")
+      + format.format(p.mean_best)
+      + (p.scored < total ? ", " + p.scored + " of " + total + " problems scored" : "");
     const nodes = [
-      svg("title", {id: "chart-title"}, "Aggregate fitness over generations"),
+      svg("title", {id: "chart-title"}, metric + " over generations"),
       svg("desc", {id: "chart-values"}, points.map(description).join(". ")),
-      svg("text", {x: left, y: 22, class: "axis-label"}, "Aggregate fitness"),
+      svg("text", {x: left, y: 22, class: "axis-label"}, metric),
     ];
     for (let tick = 0; tick <= 4; tick++) {
       const value = low + (high - low) * tick / 4, at = y(value);
@@ -118,28 +124,60 @@
     byId("chart").replaceChildren(...nodes);
   }
 
-  function renderMilestones(panel) {
+  function renderMilestones(panel, isArc, demonstrationCredit, gridSearch, sharedSearch, practiceFitness) {
     const generations = panel?.generations || [];
-    byId("milestones").hidden = !generations.length;
+    const demonstrations = demonstrationCredit || gridSearch;
+    byId("milestones").hidden = !generations.length && !panel?.baseline_checked;
+    byId("milestones-title").textContent = practiceFitness ? "Held-out practice guesses"
+      : sharedSearch ? "Shared program on the search puzzles" : gridSearch ? "Fit on all demonstrations"
+      : demonstrationCredit ? "Held-back demonstrations" : isArc ? "ARC puzzles solved" : "Theorem coverage and first solves";
+    byId("finished-label").textContent = practiceFitness ? "Practice puzzles scored" : isArc ? "Puzzles evaluated" : "Theorems finished";
+    byId("solved-label").textContent = practiceFitness ? "Dimensions correct"
+      : sharedSearch ? "Solved by leading program" : demonstrations ? "Exact demo matches"
+      : isArc ? "Solved with steering" : "Verified with steering";
+    byId("first-solves-label").textContent = practiceFitness ? "Cells correct"
+      : sharedSearch ? "New solves over baseline" : demonstrations ? "New demo matches"
+      : isArc ? "Newly solved" : "Newly cracked";
     const baseline = byId("baseline");
-    baseline.hidden = !panel?.baseline_checked;
-    baseline.textContent = panel?.baseline_checked
-      ? "Unsteered baseline: " + panel.baseline_verified + " / " + panel.baseline_checked + " verified" : "";
+    const practiceBaseline = panel?.practice_baseline;
+    baseline.hidden = !panel?.baseline_checked && !practiceBaseline;
+    baseline.textContent = practiceBaseline ? "Unsteered practice gave " + percent.format(practiceBaseline.cell_accuracy)
+      + " correct cells and " + practiceBaseline.dimensions + " of " + practiceBaseline.total + " correct dimensions."
+      : panel?.baseline_checked
+      ? (demonstrationCredit ? "Unsteered demo baseline: " : "Unsteered baseline: ")
+        + panel.baseline_verified + " / " + panel.baseline_checked
+        + (isArc ? " solved" : " verified") : "";
+    const finalTest = panel?.test_evaluation;
+    byId("final-test").hidden = !finalTest;
+    byId("final-test").textContent = finalTest?.total === 0 ? "Final predictions saved. Test labels are unavailable."
+      : finalTest
+      ? "Final test after generation " + finalTest.generation + ": "
+        + (gridSearch ? finalTest.grid_solved : finalTest.steered_solved) + "/" + finalTest.total
+        + (gridSearch ? " solved by grid programs, " : " solved with steering, ")
+        + finalTest.baseline_solved + "/" + finalTest.total + (gridSearch ? " by direct Qwen." : " unsteered.")
+      : "";
     const previous = panel?.previously_cracked || [];
     byId("previously-cracked").hidden = !previous.length;
-    byId("previously-cracked").textContent = "Previously verified (cached): " + previous.join(", ");
+    byId("previously-cracked").textContent = (isArc ? "Previously solved (cached): " : "Previously verified (cached): ")
+      + previous.join(", ");
     const rows = generations.map(generation => {
       const row = document.createElement("tr");
       const label = document.createElement("th");
       label.scope = "row";
-      label.textContent = generation.number === 0 ? "0 · Instruction set" : generation.number;
+      label.textContent = generation.number === 0 && !isArc ? "0 · Initial trials" : generation.number;
       row.append(label);
       const cracked = generation.newly_cracked || [];
-      for (const value of [
+      const practice = generation.practice;
+      const values = practiceFitness ? [
+        generation.completed + " / " + panel.theorems,
+        practice ? practice.dimensions + " / " + practice.total : "—",
+        practice ? percent.format(practice.cell_accuracy) : "—",
+      ] : [
         generation.completed + " / " + panel.theorems,
         generation.verified + " / " + generation.completed,
         cracked.length ? cracked.join(", ") : "—",
-      ]) {
+      ];
+      for (const value of values) {
         const cell = document.createElement("td");
         cell.textContent = value;
         row.append(cell);
@@ -149,25 +187,36 @@
     byId("generation-results").replaceChildren(...rows);
   }
 
-  function renderSettings(manifest = {}, panel) {
+  function renderSettings(manifest = {}, panel, isArc) {
     const pipeline = manifest.pipeline || {};
     const checkpoints = pipeline.checkpoints || {};
     const config = {...pipeline.survivor_selection, ...pipeline.fitness_scoring, ...pipeline.crossover, ...manifest.config};
+    const gridSearch = config.arc_mode === "grid_programs";
+    const sharedSearch = config.fitness_scope === "panel";
+    const extraction = pipeline.instruction_extraction || {};
+    const perLayer = extraction.max_spans ?? extraction.features_per_layer ?? config.max_spans ?? config.features_per_layer;
+    const layerCount = (extraction.layers ?? config.layers)?.length;
+    const instructionLimit = layerCount && Number.isInteger(perLayer)
+      ? "Up to " + (layerCount * perLayer) + " (" + perLayer + " per layer × " + layerCount + " layers)"
+      : null;
     const entries = [
-      ["Theorems per generation", panel?.theorems],
-      ["Generations after initial trials", config.generations],
+      ["Problems per generation", panel?.theorems],
+      [isArc ? "Last generation" : "Generations after initial trials", config.generations],
       ["Model", manifest.model ?? checkpoints.model],
-      ["Prover adapter", checkpoints.prover_adapter === null ? "Base model" : checkpoints.prover_adapter],
-      ["Writer adapter", checkpoints.writer_adapter === null ? "Base model" : checkpoints.writer_adapter],
-      ["Instructions per theorem", pipeline.instruction_set?.instruction_count ?? config.seed_count],
-      ["Survivor cap per theorem", config.population],
+      ["Prover adapter", gridSearch ? null : checkpoints.prover_adapter === null ? "Base model" : checkpoints.prover_adapter],
+      ["Writer adapter", gridSearch ? null : checkpoints.writer_adapter === null ? "Base model" : checkpoints.writer_adapter],
+      [sharedSearch ? "Shared instructions" : "Extracted instructions per problem",
+       gridSearch ? null : sharedSearch ? panel?.instruction_count : instructionLimit],
+      ["Initial trials per problem", isArc ? null : pipeline.instruction_set?.instruction_count ?? config.seed_count],
+      ["Survivor cap per problem", config.population],
       ["Mutations / crossovers", config.mutations != null && config.crossovers != null
         ? config.mutations + " / " + config.crossovers : null],
-      ["Conditional crossovers", config.conditional_crossovers],
-      ["Proof / writer token budget", config.proof_tokens != null && config.program_tokens != null
+      ["Conditional crossovers", gridSearch ? null : config.conditional_crossovers],
+      [gridSearch ? "Direct Qwen / program token budget" : "Solver / writer token budget", config.proof_tokens != null && config.program_tokens != null
         ? config.proof_tokens + " / " + config.program_tokens : null],
-      ["Unsolved proof novelty cap", config.novelty_weight],
-      ["New verified route bonus", config.reasoning_diversity_weight],
+      ["Unsolved state novelty cap", gridSearch || sharedSearch ? null : config.novelty_weight],
+      [isArc ? "New reasoning rule bonus on solved puzzles" : "New verified route bonus",
+       gridSearch || sharedSearch ? null : config.reasoning_diversity_weight],
     ].filter(([, value]) => value != null);
     byId("run-settings").hidden = !entries.length;
     byId("settings").replaceChildren(...entries.map(([label, value]) => {
@@ -182,16 +231,22 @@
 
   function render(trace) {
     const panel = trace.panel;
+    const isArc = trace.manifest?.config?.task === "arc";
+    const gridSearch = trace.manifest?.config?.arc_mode === "grid_programs";
+    const practiceFitness = trace.manifest?.config?.panel_metric === "practice_logprob";
+    document.title = gridSearch ? "ARC grid programs · Puzzle results"
+      : isArc ? "ARC evolution · Puzzle results" : "Telepathy Evolution · Aggregate fitness";
     const points = (panel?.generations || []).filter(({mean_best}) => Number.isFinite(mean_best));
     byId("demo").hidden = !trace.demo;
     byId("fitness").hidden = !points.length;
     byId("notice").hidden = Boolean(points.length);
     byId("notice").textContent = trace.message || "No fitness scores yet.";
-    renderMilestones(panel);
-    renderSettings(trace.manifest, panel);
+    renderMilestones(panel, isArc, trace.manifest?.config?.demonstration_partial_credit === true, gridSearch,
+      trace.manifest?.config?.fitness_scope === "panel", practiceFitness);
+    renderSettings(trace.manifest, panel, isArc);
     if (points.length) {
       byId("coverage").hidden = !points.some(p => p.scored < panel.theorems);
-      plot(points, panel.theorems);
+      plot(points, panel.theorems, trace.manifest?.config?.fitness_scope === "panel", practiceFitness);
     }
   }
 

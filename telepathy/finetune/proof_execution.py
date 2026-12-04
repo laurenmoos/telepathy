@@ -4,9 +4,10 @@ import re
 from ..instructions.table import view_of
 from ..programs.grade import names, uncomment
 from ..programs.stream import generate
+from ..programs.tokens import SUFFIX
 from ..tasks.lean import task as lean
 from ..tasks.lean.approach import signature
-from .verify import check_many
+from .verify import check_many, statement_of
 
 
 CAP = 4.0
@@ -18,12 +19,35 @@ def code_of(reply):
 
 
 class Problem:
-    def __init__(self, prover, name, statement, *, prompt_template=lean.TASK_PROMPT):
+    def __init__(self, prover, name, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=SUFFIX):
         self.name = name
         self.thm = statement[statement.index("theorem"):].strip()
-        self.v, self.first = view_of(prover, statement, prompt_template=prompt_template)
+        self.statement = self.thm
+        self.v, self.first = view_of(prover, statement, prompt_template=prompt_template, reply_prefix=reply_prefix)
         self.ids = self.v.ids
         self.prefix = ""
+
+    parse_reply = staticmethod(lean.tactics)
+
+    def verify(self, rows, *, verdict_cache=None):
+        lean_and_grade(rows, {self.name: self}, verdict_cache=verdict_cache)
+        for row in rows:
+            if (row["proof"] and not row["passed"] and not row["error"] and not row["error_lines"]
+                    and row["lean"].startswith(("Lean process failed", "Lean could not run", "Lean failed without",
+                                                 "Lean took too long", "Unmapped Lean diagnostic"))):
+                raise RuntimeError(row["lean"])
+        return rows
+
+
+def load_statements(files):
+    statements = {}
+    for file in files:
+        statement = statement_of(file.read_text(encoding="utf-8"))
+        match = re.fullmatch(r"\s*theorem\s+(\S+)[\s\S]*:= by", statement)
+        if not match or match[1] in statements:
+            raise ValueError(f"Expected a single theorem with a unique name ending in ':= by' in {file}")
+        statements[match[1]] = statement.strip()
+    return statements
 
 
 def proof_names(proof, statement):
@@ -57,7 +81,7 @@ def run_proof(prover, problem, table, reply, limit, temperature=0.0, audit=None,
 
 
 def rollout_row(problem, reply, code, text, errors, stats, require_write=True):
-    suffix = lean.tactics(text)
+    suffix = getattr(problem, "parse_reply", lean.tactics)(text)
     error = errors[0] if errors else None
     if require_write and code is not None and not stats.get("applied"):
         error = error or "No activation write took effect"

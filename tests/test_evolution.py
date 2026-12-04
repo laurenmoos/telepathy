@@ -208,6 +208,108 @@ def test_solved_theorem_rewards_a_new_verified_reasoning_route_once():
     assert scores == [1.0, 1.25, 1.0, 0.0]
 
 
+def test_arc_curiosity_switches_from_grid_states_to_distinct_successful_rules():
+    from telepathy.tasks.arc.task import grade
+
+    puzzle = {"test": [{"output": [[2]]}]}
+    bank = {name: (1,) for name in "abc"}
+    cfg = dict(task="arc", seed_count=17, mutations=1, crossovers=2, population=3, robustness=False, batch_size=3,
+               program_tokens=80, temperature=0.55,
+               novelty_weight=0.25, reasoning_diversity_weight=1.0)
+
+    def row(grid, rule, writes=()):
+        reply = json.dumps({"outputs": [[[grid]]], "rule": rule})
+        result = grade(reply, puzzle)
+        return dict(result=result, passed=result["passed"], error=None, write_lines=writes)
+
+    def run_generation(baseline, evaluated, embed):
+        problem = initial_problem("puzzle", "puzzle input", "features.npz", baseline)
+        writer = SimpleNamespace(
+            view=lambda *args, **kwargs: SimpleNamespace(ids=[]),
+            tok=SimpleNamespace(encode=lambda *args, **kwargs: []),
+            generate_batch=lambda *args: [(f"write({name!r}, 0.5)", 8) for name in "abc"],
+        )
+        def evaluate(codes):
+            assert codes == [f"write({name!r}, 0.5)" for name in "abc"]
+            return evaluated
+
+        generation = advance(problem, bank, writer, evaluate, cfg, random.Random(0), embed=embed)
+        assert [event["operator"] for event in generation["proposals"]] == ["construct"] * 3
+        return [entry["components"] for entry in problem["individuals"].values()]
+
+    states = {"[[[0]]]": np.array([1, 0]), "[[[1]]]": np.array([0, 1])}
+    before = run_generation(row(0, "Keep input"), [
+        row(0, "A different description", [1]), row(1, "Change color", [1]), row(2, "Paint red", [1]),
+    ], lambda state: states.get(state, np.array([0, 1])))
+    assert [entry.get("state_novelty", 0) for entry in before] == [0, 0.25, 0.25]
+    after = run_generation(row(2, "Paint red"), [
+        row(2, "Invert colors", [1]), row(2, " invert   colors ", [1]), row(1, "Another rule", [1]),
+    ], lambda _: pytest.fail("Solved puzzles should explore reasoning"))
+    assert [entry.get("reasoning_diversity", 0) for entry in after] == [1.0, 0, 0]
+
+
+def test_arc_partial_credit_uses_a_demonstration_and_requires_the_right_shape():
+    from telepathy.tasks.arc.task import demonstration_fold, grade, prompt_input
+
+    puzzle = {"train": [{"input": [[1]], "output": [[2]]},
+                        {"input": [[3, 3]], "output": [[4, 4]]}],
+              "test": [{"input": [[5]], "output": [[9]]}]}
+    fold = demonstration_fold(puzzle)
+    assert json.loads(prompt_input(fold)) == {
+        "train": [{"input": [[1]], "output": [[2]]}], "test": [{"input": [[3, 3]]}],
+    }
+    match = grade("[[[4,0]]]", fold, demonstration_credit=True)
+    assert not match["passed"]
+    assert match["demonstration_accuracy"] == 0.5
+    row = dict(result=match, passed=False, write_lines=[1], error=None)
+    assert evolution.fitness_components(row, [])["demonstration_accuracy"] == 0.5
+    assert grade("[[[4]]]", fold, demonstration_credit=True)["demonstration_accuracy"] == 0
+    assert "demonstration_accuracy" not in grade("[[[0]]]", puzzle)
+
+
+def test_arc_test_predictions_are_saved_before_final_grading(tmp_path, monkeypatch):
+    from telepathy.tasks.arc import task
+
+    puzzle = {"train": [{"input": [[1]], "output": [[2]]}], "test": [{"input": [[3]], "output": [[4]]}]}
+    saved = {"p": {"generations": [{"survivors": ["a"]}],
+                   "individuals": {"a": {"active_writes": [1], "source": "write('f', 1)"}}}}
+    grade = task.grade
+
+    def checked_grade(reply, original):
+        assert (tmp_path / "predictions-generation-0.json").exists()
+        return grade(reply, original)
+
+    def predict(model, problem, bank, source, limit, **kwargs):
+        assert problem["test"] == [{"input": [[3]]}]
+        return {"proof": "[[[4]]]" if source else "[[[0]]]", "error": None}
+
+    monkeypatch.setattr(task, "SteeringProblem", lambda model, name, inputs, *args: inputs)
+    monkeypatch.setattr(task, "grade", checked_grade)
+    monkeypatch.setattr(evolution, "run_proof", predict)
+    cfg = {"prompts": {"prover": "{statement}"}, "reply_prefix": "", "proof_tokens": 32}
+    result = evolution.evaluate_arc_test(None, {"p": puzzle}, saved, {"p": {}}, cfg, tmp_path, 0)
+    assert (result["baseline_solved"], result["steered_solved"]) == (0, 1)
+
+
+def test_arc_with_one_survivor_requests_a_new_writer_program():
+    result = dict(passed=False, output="[]", state="[]", route="", diagnostic="")
+    row = dict(result=result, passed=False, error=None, write_lines=[1])
+    problem = initial_problem("p", "puzzle", "features.npz", row)
+    bank = {name: (1,) for name in "ab"}
+    cfg = dict(task="arc", population=2, robustness=False,
+               batch_size=2, program_tokens=80, temperature=0.55, mutations=0, crossovers=2)
+    batches = iter([[("write('a', 0.5)", 8), ("no program", 2)],
+                    [("write('b', -0.5)", 8), ("no program", 2)]])
+    writer = SimpleNamespace(view=lambda *a, **k: SimpleNamespace(ids=[]),
+                             tok=SimpleNamespace(encode=lambda *a, **k: []),
+                             generate_batch=lambda *a: next(batches))
+    advance(problem, bank, writer, lambda codes: [row] * len(codes), cfg, random.Random(0))
+    generation = advance(problem, bank, writer, lambda codes: [row] * len(codes), cfg, random.Random(0))
+    proposal, rejected = generation["proposals"]
+    assert proposal["operator"] == rejected["operator"] == "construct"
+    assert problem["individuals"][proposal["child"]]["source"] == "write('b', -0.5)"
+
+
 @pytest.mark.parametrize("checkpoint_section", ["checkpoints", "pre_training"])
 def test_config_drives_the_runner_and_flags_override_it(tmp_path, monkeypatch, checkpoint_section):
     statement = tmp_path / "test.lean"
@@ -248,6 +350,163 @@ trace_and_dashboard:
     assert args.pipeline["steered_proof_generation"]["proof_tokens"] == 96
     assert args.prover_adapter is None
     assert args.out.as_posix() == "runs/evolution"
+
+
+def test_nested_task_settings_apply_lean_inputs_and_prompts(tmp_path):
+    config = tmp_path / "ga.yaml"
+    config.write_text("""tasks:
+  lean:
+    problem_selection:
+      files: [custom.lean]
+    prompts:
+      prover: 'Prove this: {statement}'
+  arc:
+    problem_selection:
+      files: [puzzle.json]
+    prompts:
+      prover: 'Solve this: {statement}'
+""")
+    pipeline, _, cfg = resolve_pipeline(config, {})
+    assert pipeline["theorem_selection"]["statement_files"] == ["custom.lean"]
+    assert cfg["prompts"]["prover"] == "Prove this: {statement}"
+
+
+def test_arc_cli_resolves_its_config_without_a_model(capsys):
+    evolution.main(["--task", "arc", "--print-config"])
+    config = capsys.readouterr().out
+    assert "ARC-AGI puzzle" in config
+    assert "runs/arc-cache" in config
+    assert "runs/ft_lean" not in config
+    assert "grid_role_contrasts" in config
+    assert "program_tokens: 512" in config
+
+
+def test_arc_baseline_hides_expected_outputs_and_checks_each_grid(tmp_path, monkeypatch, capsys):
+    from telepathy.model import live
+    from telepathy.tasks.arc.task import attempt, load_problem
+
+    path = tmp_path / "puzzle.json"
+    path.write_text(json.dumps({
+        "train": [{"input": [[1]], "output": [[2]]}],
+        "test": [{"input": [[3]], "output": [[4]]}, {"input": [[5]], "output": [[6]]}],
+    }))
+    problem = load_problem(path)
+
+    def generate(messages, **kwargs):
+        prompt = messages[0]["content"]
+        assert prompt.startswith("Solve: ")
+        assert json.loads(prompt.removeprefix("Solve: "))["test"] == [{"input": [[3]]}, {"input": [[5]]}]
+        assert kwargs["max_tokens"] == 4608
+        return "[[[4]],[[6]]]"
+
+    config = tmp_path / "arc.yaml"
+    config.write_text(f"""checkpoints:
+  model: {tmp_path}
+tasks:
+  arc:
+    problem_selection:
+      files: [{path}]
+    prompts:
+      prover: 'Solve: {{statement}}'
+    solver_generation:
+      tokens: 64
+""")
+    model = SimpleNamespace(freeze=lambda: None, eval=lambda: None)
+    monkeypatch.setattr(live, "Live", lambda path, adapter: SimpleNamespace(model=model, generate=generate))
+    evolution.main(["--task", "arc", "--baseline-only", "--config", str(config)])
+    assert json.loads(capsys.readouterr().out)["puzzle"]["passed"]
+    wrong = SimpleNamespace(generate=lambda *args, **kwargs: "[[[4]],[[0]]]")
+    assert not attempt(wrong, problem, "{statement}", 64)["passed"]
+
+
+def test_arc_steering_records_a_solved_puzzle_without_lean(tmp_path, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from telepathy.eval.evolution_dashboard import snapshot
+    from telepathy.finetune import proof_execution, rollout
+    from telepathy.instructions import features
+    from telepathy.model import live
+
+    mlx = ModuleType("mlx")
+    mlx.__path__ = []
+    mx = ModuleType("mlx.core")
+    mx.device_info = dict
+    mx.default_device = lambda: "test"
+    mx.random = SimpleNamespace(seed=lambda _: None)
+    monkeypatch.setitem(sys.modules, "mlx", mlx)
+    monkeypatch.setitem(sys.modules, "mlx.core", mx)
+    monkeypatch.setattr(evolution, "version", lambda _: "test")
+
+    class Tokenizer:
+        def apply_chat_template(self, messages, **kwargs):
+            return messages[0]["content"]
+
+        def __call__(self, text, **kwargs):
+            return dict(input_ids=list(range(len(text))), offset_mapping=[(i, i + 1) for i in range(len(text))])
+
+    class FakeLive:
+        model = SimpleNamespace(freeze=lambda: None, eval=lambda: None)
+        tok = Tokenizer()
+
+        def __init__(self, *args):
+            pass
+
+        def embed_text(self, state):
+            return np.array([1, 0]) if "0" in state else np.array([0, 1])
+
+        def view(self, messages, **kwargs):
+            return SimpleNamespace(ids=self.tok.apply_chat_template(messages))
+
+        def generate_batch(self, prompts, *args, **kwargs):
+            import re
+
+            features = re.findall(r"(feature_\d+_\d+@\d+) \(layer", prompts[0])
+            return [(f"write({name!r}, 0.5)", 10) for name in features[:len(prompts)]]
+
+    Tokenizer.encode = lambda self, text, **kwargs: text
+
+    monkeypatch.setattr(live, "Live", FakeLive)
+    monkeypatch.setattr(proof_execution, "check_many", lambda *a, **k: pytest.fail("ARC must not invoke Lean"))
+    monkeypatch.setattr(features, "fit_directions", lambda *a, **k: pytest.fail("ARC must not invoke PCA"))
+
+    def baseline(*args, stats, **kwargs):
+        stats.update(token_ids=[1, 2], tokens=2)
+        return '{"outputs":[[[0]]],"rule":"erase"}', []
+
+    def gather(prover, ids, layers, slots):
+        values = np.arange(len(slots), dtype=float)
+        return {layer: np.column_stack((values, values % 2)) for layer in layers}, None
+
+    def rollouts(prover, ids, codes, bank, first, limit, *, audits, **kwargs):
+        for audit in audits:
+            audit["writes"] = [1]
+        return [('{"outputs":[[[2]]],"rule":"increment"}', [], {}) for _ in codes]
+
+    monkeypatch.setattr(proof_execution, "generate", baseline)
+    monkeypatch.setattr(features, "gather", gather)
+    monkeypatch.setattr(rollout, "generate_many", rollouts)
+    puzzle = tmp_path / "puzzle.json"
+    puzzle.write_text('{"train":[{"input":[[0]],"output":[[1]]}],"test":[{"input":[[1]],"output":[[2]]}]}')
+    out = tmp_path / "out"
+    argv = ["--task", "arc", "--arc-scope", "puzzle", "--problem-file", str(puzzle), "--model", str(tmp_path), "--out", str(out),
+            "--cache-dir", str(tmp_path / "cache"), "--generations", "0", "--verify-workers", "0"]
+    evolution.main(argv)
+    evolution.main(argv)
+    data = snapshot(out / "evolution.json")
+    assert data["panel"]["generations"][0]["newly_cracked"] == ["puzzle"]
+    record = data["problems"][0]
+    assert not record["baseline"]["passed"]
+    assert json.loads(record["statement"])["test"] == [{"input": [[1]]}]
+    assert set(record["feature_labels"].values()) == {
+        "Demonstration outputs vs paired inputs", "Test inputs vs demonstration inputs",
+    }
+    events = record["generations"][0]["proposals"]
+    assert {event["operator"] for event in events} == {"construct"}
+    assert len(events) == 8
+    entry = next(iter(record["individuals"].values()))
+    assert entry["result"]["route"] == "increment"
+    assert entry["components"]["state_novelty"] == 0.25
 
 
 def test_bundled_config_opts_into_the_lean_prover():

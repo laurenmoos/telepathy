@@ -86,3 +86,59 @@ def test_span_features_use_one_prompt_pass_and_preserve_labels(monkeypatch, tmp_
     assert "feature_12_00@12" not in labels
     assert labels["feature_12_01@12"] == "Binder: (h : k ∣ n)"
     assert all("Extra" not in label for label in labels.values())
+
+
+def test_arc_contrasts_use_prompt_roles_without_test_answers(monkeypatch):
+    import numpy as np
+    from telepathy.instructions import features
+    from telepathy.tasks.arc.task import prompt_input
+
+    puzzle = {"train": [{"input": [[1]], "output": [[2]]}],
+              "test": [{"input": [[3]], "output": [[9]]}]}
+    statement = prompt_input(puzzle)
+    text = "Puzzle: " + statement + "\nAnswer:"
+    first = text.index(statement)
+    problem = SimpleNamespace(name="arc", statement=statement, first=first, ids=list(range(len(text))),
+                              v=SimpleNamespace(text=text, offsets=[(i, i + 1) for i in range(len(text))]))
+    grids = [(text.index(f"[[{color}]]"), np.eye(3)[color - 1]) for color in (1, 2, 3)]
+    calls = []
+
+    def gather(prover, ids, layers, slots):
+        assert ids == problem.ids
+        assert slots == [i for start, _ in grids for i in range(start, start + 5)]
+        calls.append(slots)
+        hidden = np.array([vector for _, vector in grids for _ in range(5)])
+        return {layer: hidden for layer in layers}, None
+
+    monkeypatch.setattr(features, "gather", gather)
+    table, labels = features.discover_grid_roles(object(), problem, [6], 4)
+    assert len(calls) == 1
+    assert list(labels.values()) == ["Demonstration outputs vs paired inputs", "Test inputs vs demonstration inputs"]
+    directions = np.stack([entry[1] for entry in table.values()])
+    np.testing.assert_allclose(directions, np.array([[-1, 1, 0], [-1, 0, 1]]) / np.sqrt(2))
+    changed_answer = {**puzzle, "test": [{"input": [[3]], "output": [[8]]}]}
+    assert prompt_input(changed_answer) == statement
+
+
+def test_arc_panel_pools_original_contrasts_with_equal_puzzle_weights(monkeypatch):
+    import numpy as np
+    from telepathy.instructions import features
+
+    calls = []
+
+    def samples(prover, problem, layers, max_spans):
+        calls.append(problem)
+        if problem == "a":
+            yield 6, np.array([[0., 0.], [2., 0.]]), [("Shared role", np.array([2., 0.]))]
+        else:
+            yield 6, np.array([[0., 0.], [0., 4.]] * 10), [("Shared role", np.array([0., 4.]))]
+
+    monkeypatch.setattr(features, "grid_role_samples", samples)
+    bank, labels = features.discover_grid_role_panel(None, ["a", "b"], [6], 1)
+    assert calls == ["a", "b"]
+    layer, direction, center, spread = bank["feature_06_00@6"]
+    assert layer == 6
+    np.testing.assert_allclose(direction, [1 / np.sqrt(5), 2 / np.sqrt(5)])
+    np.testing.assert_allclose(center, np.sqrt(5) / 2)
+    assert spread > 0
+    assert labels == {"feature_06_00@6": "Shared role"}

@@ -8,12 +8,17 @@ import numpy as np
 from ..programs.tokens import SUFFIX
 from ..tasks.lean import task as lean
 
-def view_of(live, statement, *, prompt_template=lean.TASK_PROMPT):
+def view_of(live, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=SUFFIX):
     """The task prompt with thinking off, up to "```lean\\n", as a View; and the problem's first position."""
-    from ..model.live import View
     task_prompt, part = lean.prompt(statement, template=prompt_template)
+    return prompt_view(live, task_prompt, part, reply_prefix)
+
+
+def prompt_view(live, task_prompt, part, reply_prefix):
+    from ..model.live import View
+
     text = live.tok.apply_chat_template([{"role": "user", "content": task_prompt}], tokenize=False,
-                                        add_generation_prompt=True, enable_thinking=False) + SUFFIX
+                                        add_generation_prompt=True, enable_thinking=False) + reply_prefix
     enc = live.tok(text, return_offsets_mapping=True, add_special_tokens=False)
     v = View(text, enc["input_ids"], enc["offset_mapping"])
     return v, v.position_of(text.index(part))

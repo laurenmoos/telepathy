@@ -25,7 +25,8 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
 
     monkeypatch.setattr(live, "Live", FrozenLive)
     monkeypatch.setattr(evolution, "Problem", lambda model, name, text, **kwargs:
-                        SimpleNamespace(name=name, thm=text, **kwargs))
+                        SimpleNamespace(name=name, thm=text, statement=text, verify=lambda rows, **options: rows,
+                                        **kwargs))
     calls = []
 
     def unsteered(*args, **kwargs):
@@ -47,7 +48,6 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
     monkeypatch.setattr(evolution, "run_proof", unsteered)
     monkeypatch.setattr(evolution, "seed_bank", discover)
     monkeypatch.setattr(evolution, "generate_rollouts", rollouts)
-    monkeypatch.setattr(evolution, "lean_and_grade", lambda rows, *args, **kwargs: rows)
     model = tmp_path / "model"
     model.mkdir()
     (model / "model.safetensors").write_bytes(b"test checkpoint")

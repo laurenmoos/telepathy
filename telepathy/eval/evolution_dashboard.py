@@ -34,15 +34,67 @@ def proposal_changes(problem, proposal):
         proposal["changes"] = changes
 
 
+def shared_arc_panel(trace):
+    count = len(trace["manifest"]["statements"])
+    record = next(iter(trace["problems"]), {})
+    baseline = record.get("baseline", {}).get("result", {}).get("panel")
+    if trace["manifest"]["config"].get("panel_metric") == "practice_logprob":
+        return practice_arc_panel(trace, record, count)
+    panel = dict(theorems=count, baseline_checked=count if baseline else 0,
+                 baseline_verified=baseline["exact"] if baseline else 0, generations=[],
+                 instruction_count=len(record["feature_labels"]) if record else None)
+    first_solves = set()
+    for generation in record.get("generations", []):
+        winner = next(iter(generation["survivors"]), None)
+        best = record["individuals"][winner]["result"]["panel"] if winner else None
+        gains = {name for name, row in best["problems"].items()
+                 if row["passed"] and not baseline["problems"][name]["passed"]} if best else set()
+        panel["generations"].append(dict(
+            number=generation["number"], completed=count, scored=count if best else 0,
+            verified=best["exact"] if best else 0, mean_best=best["cell_accuracy"] if best else None,
+            newly_cracked=sorted(gains - first_solves),
+        ))
+        first_solves.update(gains)
+    if "test_evaluation" in trace:
+        panel["test_evaluation"] = trace["test_evaluation"]
+    return panel
+
+
+def practice_arc_panel(trace, record, count):
+    def metrics(guesses):
+        if not guesses:
+            return None
+        return dict(total=len(guesses), dimensions=sum(row["dimensions_correct"] for row in guesses.values()),
+                    cell_accuracy=fmean(row["cell_accuracy"] for row in guesses.values()),
+                    solved=sum(row["passed"] for row in guesses.values()))
+
+    panel = dict(theorems=count, generations=[], practice_baseline=metrics(trace.get("practice_baseline")),
+                 instruction_count=len(record["feature_labels"]) if record else None)
+    for generation in record.get("generations", []):
+        winner = next(iter(generation["survivors"]), None)
+        best = record["individuals"][winner]["result"]["panel"] if winner else None
+        panel["generations"].append(dict(
+            number=generation["number"], completed=count if best else 0, scored=count if best else 0,
+            mean_best=best["mean_logprob"] if best else None,
+            practice=metrics(generation["practice_guesses"]["guesses"]),
+        ))
+    if "test_evaluation" in trace:
+        panel["test_evaluation"] = trace["test_evaluation"]
+    return panel
+
+
 def snapshot(path: Path) -> dict:
     try:
         trace = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(trace, dict) or trace.get("version") != 1 or not isinstance(trace.get("problems"), list):
             raise ValueError("Expected a version 1 evolution trace.")
+        if trace.get("manifest", {}).get("config", {}).get("fitness_scope") == "panel":
+            return {**trace, "status": "ready", "panel": shared_arc_panel(trace)}
         panel_generations = defaultdict(list)
         newly_cracked = defaultdict(list)
         previously_cracked = []
         baselines = []
+        grid_search = trace.get("manifest", {}).get("config", {}).get("arc_mode") == "grid_programs"
         for problem in trace["problems"]:
             individuals = problem["individuals"]
             baseline = problem.get("baseline", {}).get("passed")
@@ -54,7 +106,7 @@ def snapshot(path: Path) -> dict:
                 fitness = [individuals[key]["fitness"] for key in generation["survivors"]]
                 best = max(fitness, default=None)
                 verified = {key for key in generation["survivors"]
-                            if individuals[key].get("lean", {}).get("passed") is True}
+                            if individuals[key].get("result", individuals[key].get("lean", {})).get("passed") is True}
                 panel_generations[generation["number"]].append((best, bool(verified)))
                 if verified:
                     imported = any(proposal.get("operator") == "archive" and proposal.get("child") in verified
@@ -69,7 +121,7 @@ def snapshot(path: Path) -> dict:
                     "cache_hits": statuses.count("cached"),
                     "invalid": statuses.count("invalid"),
                 }
-            if baseline is False and verified_generations:
+            if (baseline is False or grid_search) and verified_generations:
                 first_generation, imported = min(verified_generations)
                 if imported:
                     previously_cracked.append(problem["id"])
@@ -93,6 +145,8 @@ def snapshot(path: Path) -> dict:
             "previously_cracked": previously_cracked,
             "generations": generations,
         }
+        if "test_evaluation" in trace:
+            panel["test_evaluation"] = trace["test_evaluation"]
         return {**trace, "status": "ready", "panel": panel}
     except FileNotFoundError:
         return {"status": "waiting", "message": f"Waiting for {path.name}."}

@@ -1,7 +1,7 @@
 import pytest
 
 from telepathy.finetune.program_search import (
-    apply_diff, changed_lines, submitted_program,
+    apply_diff, changed_lines, submitted_program, validate_submission,
 )
 
 
@@ -25,6 +25,13 @@ def test_diff_preserves_unmentioned_lines_and_rejects_ambiguous_matches():
     assert apply_diff(parent, patch.replace("write('c', 1.0)", "write('c', 2.0)"), bank) is None
     assert apply_diff(parent, patch + "\n" + patch, bank) is None
     assert apply_diff(parent, "write('a', -1.0)", bank) is None
+
+
+def test_validation_exposes_why_a_program_was_rejected():
+    bank = {"early": (6,), "late": (12,)}
+    source, reason = validate_submission('write("early", [x for x in read("late")])', bank)
+    assert source is None
+    assert reason == "a write cannot read a later layer"
 
 
 def test_vectorized_robustness_scales_each_program_independently():

@@ -12,19 +12,26 @@ DIFF_PREFIX = "<<<<<<< SEARCH\n"
 
 def submitted_program(reply, bank):
     """Keep one complete, compilable program and canonicalize cosmetic differences."""
+    return validate_submission(reply, bank)[0]
+
+
+def validate_submission(reply, bank):
+    """Return canonical source or the first reason the submission was rejected."""
     code = reply.strip()
     fenced = re.fullmatch(r"```(?:python)?\s*\n([\s\S]+?)\n?```", code)
     if fenced:
         code = fenced[1].strip()
-    if not code or len(code) > 4096:
-        return None
+    if not code:
+        return None, "Empty writer reply"
+    if len(code) > 4096:
+        return None, "Steering program exceeds the length limit"
     try:
         normalized = ast.unparse(ast.parse(code))
         if compile_program(normalized, bank):
-            return normalized
-    except (SyntaxError, ValueError, RecursionError):
-        pass
-    return None
+            return normalized, None
+    except (SyntaxError, ValueError, RecursionError) as error:
+        return None, str(error)
+    return None, "Expected at least one activation write"
 
 
 def conditional_crossover(parent_a, parent_b, bank, feature, threshold, *, reverse=False):
