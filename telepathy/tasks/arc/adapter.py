@@ -71,8 +71,6 @@ def extract_features(prover, problem, cfg, **options):
 
 
 def configure(pipeline, cfg, options):
-    if options.get("arc_zip_edits") and not options.get("arc_staged"):
-        raise ValueError("--arc-zip-edits requires --arc-staged")
     if options.get("arc_staged"):
         if (cfg.get("puzzle_metric") != "target_logprob_gain" or cfg.get("fitness_scope") == "panel"
                 or cfg.get("arc_mode") == "grid_programs" or options.get("baseline_only")
@@ -80,8 +78,6 @@ def configure(pipeline, cfg, options):
             raise ValueError("--arc-staged requires puzzle-scope ARC activation steering with extracted directions and target_logprob_gain")
         cfg.update(staged_arc=True, grid_first=True, staged_fitness=True, staged_exploration_slots=2)
         pipeline["fitness_scoring"]["grid_first"] = True
-        if options.get("arc_zip_edits"):
-            cfg["arc_zip_edits"] = True
 
 
 def run(pipeline, fields, cfg, options):

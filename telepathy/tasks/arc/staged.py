@@ -6,7 +6,6 @@ import random
 
 from .features import discover_grid_roles
 from ...instructions.table import load_table, prompt_view, save_table
-from ...instructions.zip_edits import discover_zip_edits, grid_token_positions, zip_programs
 from ...log import log
 from . import search, task as arc
 from ...finetune import evolution as ga
@@ -56,7 +55,7 @@ class IsolatedCopyProblem(arc.SteeringProblem):
 def isolated_rollouts(prover, problem, codes, bank, cfg, scales=None):
     rows = ga.generate_rollouts(prover, problem, codes, bank, search.arc_budget(problem.puzzle, cfg), cfg["batch_size"],
                                 vectorized=True, steering_scales=scales,
-                                record_tokens=cfg.get("record_tokens", False) or cfg.get("arc_zip_edits", False),
+                                record_tokens=cfg.get("record_tokens", False),
                                 measure_activations=True)
     target = prover.tok.encode(json.dumps(problem.puzzle["test"][0]["output"], separators=(",", ":")),
                                add_special_tokens=False)
@@ -70,36 +69,6 @@ def isolated_rollouts(prover, problem, codes, bank, cfg, scales=None):
 def is_identity_baseline(row, task):
     state = row["result"]["state"]
     return bool(not row["error"] and state and json.loads(state) == [pair["input"] for pair in task["test"]])
-
-
-def evaluate_zip(prover, name, task, prefix, codes, bank, cfg, likelihood):
-    """Keep the same one-grid reply format when adding demos or changing the query."""
-    batches = []
-    for pair in task["test"]:
-        problem = IsolatedCopyProblem(prover, name, {"train": task["train"], "test": [pair]}, prefix)
-        if likelihood:
-            rows = isolated_rollouts(prover, problem, codes, bank, cfg)
-            rows = search.verify_arc_scored_rollouts(problem, rows, rows[0]["target_score"]["logprob"])
-        else:
-            rows = problem.verify(ga.generate_rollouts(
-                prover, problem, codes, bank, search.arc_budget(problem.puzzle, cfg), cfg["batch_size"],
-                vectorized=True,
-            ))
-        batches.append(rows)
-    if len(batches) == 1:
-        return batches[0]
-    combined = []
-    for rows in zip(*batches, strict=True):
-        results = [prediction(row) for row in rows]
-        combined.append(dict(
-            error=next((row["error"] for row in rows if row["error"]), None),
-            result=dict(
-                state=json.dumps([result["grids"][0] if result["grids"] else None for result in results]),
-                passed=all(result["exact"] for result in results),
-                cell_accuracy=sum(result["cell_accuracy"] for result in results) / len(results),
-            ),
-        ))
-    return combined
 
 
 def stage_tasks(puzzle):
@@ -231,11 +200,6 @@ def run_staged_arc(pipeline, fields, cfg):
 
         records = {record["id"]: record for record in trace["problems"]}
         template, prefix = cfg["prompts"]["prover"], cfg["reply_prefix"]
-        zip_edits = cfg.get("arc_zip_edits", False)
-        if zip_edits and prefix:
-            raise ValueError("Paired edits require an empty reply prefix")
-        if zip_edits and (min(cfg["layers"]) < 0 or max(cfg["layers"]) >= len(prover.layers)):
-            raise ValueError("Paired edit extraction layers are out of range for this model")
         for name, stages in tasks.items():
             state = trace["staged_arc"].setdefault(
                 name, {"isolated": [], "visible_demo_count": len(stages["isolated"])})
@@ -250,18 +214,13 @@ def run_staged_arc(pipeline, fields, cfg):
                 bank, labels = load_table(table_path, with_labels=True)
             else:
                 evidence = {"train": stages["held_out"]["train"], "test": []}
-                if zip_edits:
-                    bank, labels = discover_zip_edits(prover, evidence["train"], cfg["layers"])
-                else:
-                    extraction = arc.SteeringProblem(prover, name, evidence, template, prefix)
-                    bank, labels = discover_grid_roles(prover, extraction, cfg["layers"], cfg["max_spans"])
+                extraction = arc.SteeringProblem(prover, name, evidence, template, prefix)
+                bank, labels = discover_grid_roles(prover, extraction, cfg["layers"], cfg["max_spans"])
                 if len(bank) < 2:
                     raise ValueError(f"{name}: too few usable directions in the visible demos")
                 save_table(bank, table_path, labels=labels)
 
             def evaluate(task, codes, *, likelihood):
-                if zip_edits:
-                    return evaluate_zip(prover, name, task, prefix, codes, bank, cfg, likelihood)
                 problem = arc.SteeringProblem(prover, name, task, template, prefix,
                                               demonstration_credit=True, measure_cells=True)
                 if likelihood:
@@ -284,13 +243,6 @@ def run_staged_arc(pipeline, fields, cfg):
                         record = ga.initial_problem(key, problem.statement, table_path.name, baseline)
                         record["feature_labels"] = labels
                         record["baseline_identity"] = is_identity_baseline(baseline, task)
-                        if zip_edits and record["baseline_identity"]:
-                            tokens, positions = grid_token_positions(prover.tok, baseline["result"]["output"])
-                            if tokens != baseline["proof_token_ids"]:
-                                raise ValueError(f"{key}: could not align baseline output tokens with its grid")
-                            record["seed_programs"] = zip_programs(bank, index, len(task["test"][0]["input"][0]), positions)
-                            if not record["seed_programs"]:
-                                raise ValueError(f"{key}: no usable paired directions for this demo")
                         records[key] = record
                         trace["problems"].append(record)
                         state["isolated"].append(dict(demo=index, record=key, **task["test"][0]))

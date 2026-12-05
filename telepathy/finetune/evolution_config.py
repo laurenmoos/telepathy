@@ -10,7 +10,7 @@ import yaml
 from ..tasks import DEFAULT_TASK, TASK_MODULES, adapter_for
 
 
-DEFAULT_PIPELINE = Path(__file__).with_name("evolution.yaml")
+DEFAULT_PIPELINE = Path(__file__).resolve().parents[1] / "config.yaml"
 LEGACY_COMPONENTS = {
     "checkpoint_selection": ("checkpoints", {
         "require_bf16": "require_bf16", "prover_sha256": "prover_sha256", "writer_sha256": "writer_sha256",

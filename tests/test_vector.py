@@ -8,6 +8,15 @@ from telepathy.programs.stream import Stream, generate_many
 from telepathy.finetune import program_search
 
 
+def test_reply_position_targets_same_next_token_in_prefill_and_cached_decode():
+    table = {"a": (0, np.array([1.0], dtype=np.float32), 0.0, 1.0)}
+    batch = vector.VectorBatch(["write('a', [2 if p == 1 else 0 for p in reply_position])"], table, cap=4)
+    full = batch.pass_([0], start=0, length=5, first=0, reply_from=3)
+    incremental = batch.pass_([0], start=3, length=2, first=0, reply_from=3)
+    assert np.asarray(full(0, mx.zeros((1, 5, 1)))).ravel().tolist() == [0, 0, 0, 2, 0]
+    assert np.asarray(incremental(0, mx.zeros((1, 2, 1)))).ravel().tolist() == [2, 0]
+
+
 def test_batched_rules_match_interpreter_with_aliases_gates_caps_and_prompt_boundary():
     table = {"a": (0, np.array([1, 0], dtype=np.float32), 0.0, 1.0),
              "b": (1, np.array([0, 1], dtype=np.float32), 0.0, 0.5)}

@@ -58,7 +58,7 @@ def output_budget(statement, cfg):
 
 
 def configure(pipeline, cfg, options):
-    arc_options = {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged", "arc_zip_edits", "baseline_only"}
+    arc_options = {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged", "baseline_only"}
     if arc_options & options.keys():
         raise ValueError("ARC options require --task arc")
 

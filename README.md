@@ -15,7 +15,7 @@ telepathy/run.sh steering --arc-scope puzzle --problem-file puzzle.json
 python3 -m telepathy.eval.evolution_dashboard runs/evolution-arc/evolution.json
 ```
 
-The [shared search defaults](telepathy/finetune/evolution.yaml) and the selected
+The [shared search defaults](telepathy/config.yaml) and the selected
 task's defaults are merged before applying `--config` and CLI overrides.
 Custom YAML can put task overrides under `tasks.arc` or `tasks.lean`. Paths
 are relative to the repository root when launching with `telepathy/run.sh`.

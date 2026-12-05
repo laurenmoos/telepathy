@@ -3,13 +3,14 @@
 import argparse
 from collections import defaultdict
 import hashlib
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 from statistics import fmean, median
+from urllib.parse import urlsplit
 
 from ..programs.grade import line_diff, proof_delta
 from ..tasks.arc.task import demonstration_fold, is_grid, load_problem, prompt_input
-from .local_dashboard import serve_page
 
 
 def proposal_changes(problem, proposal):
@@ -197,16 +198,52 @@ def snapshot(path: Path, arc_demo_dir: Path | None = None) -> dict:
         return {"status": "error", "message": f"Unable to read {path.name}. {exc}"}
 
 
+def serve_dashboard(trace: Path, arc_demo_dir: Path | None, port: int) -> None:
+    page = Path(__file__).with_suffix(".html").read_bytes()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            # Reject arbitrary Host headers so a remote site cannot rebind to this service.
+            valid_hosts = {f"127.0.0.1:{self.server.server_port}", f"localhost:{self.server.server_port}"}
+            if self.headers.get("Host") not in valid_hosts:
+                self.send_error(403)
+                return
+
+            path = urlsplit(self.path).path
+            if path == "/":
+                body = page
+                content_type = "text/html; charset=utf-8"
+            elif path == "/api/run":
+                body = json.dumps(snapshot(trace, arc_demo_dir)).encode("utf-8")
+                content_type = "application/json; charset=utf-8"
+            else:
+                self.send_error(404)
+                return
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, format, *args):
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", port), Handler) as server:
+        print(f"Telepathy Evolution · http://127.0.0.1:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("trace", type=Path, help="Path to evolution.json")
     parser.add_argument("--port", type=int, default=8766, help="Local port (default: 8766)")
     parser.add_argument("--arc-demo-dir", type=Path, help="Directory containing the original ARC puzzle JSON files")
     args = parser.parse_args()
-    directory = Path(__file__).parent
-    path = args.trace.resolve()
-    page = (directory / "evolution_dashboard.html").read_text(encoding="utf-8")
-    serve_page(page, lambda: snapshot(path, args.arc_demo_dir), args.port, "Telepathy Evolution")
+    serve_dashboard(args.trace.resolve(), args.arc_demo_dir, args.port)
 
 
 if __name__ == "__main__":

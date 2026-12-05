@@ -308,10 +308,7 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                    diagnostic_chars=cfg.get("diagnostic_context_chars", 450),
                    feature_labels=problem.get("feature_labels"),
                    prompts=(cfg.get("prompts") or adapter_for("lean").DEFAULT_PROMPTS))
-    if previous is None and problem.get("seed_programs"):
-        for source in problem["seed_programs"]:
-            propose(source, "edit_seed", [])
-    elif starter is None and constructs_programs:
+    if starter is None and constructs_programs:
         prompt = prompt_ids(writer, problem["statement"], bank, **context)
         requests = [("construct", [], prompt)] * (cfg["mutations"] + cfg["crossovers"])
     elif starter is None:
@@ -809,7 +806,6 @@ def main(argv=None):
                         help="Choose the ARC program representation")
     parser.add_argument("--arc-scope", choices=("panel", "puzzle"), help="Share ARC instructions and fitness across puzzles")
     parser.add_argument("--arc-staged", action="store_true", help="Train on isolated demos, select for visible reuse, then test frozen")
-    parser.add_argument("--arc-zip-edits", action="store_true", help="Seed staged ARC from paired per-cell edit activations")
     parser.add_argument("--arc-instruction-bank", choices=("extracted", "random"),
                         help="Use extracted activation directions or their matched random control")
     parser.add_argument("--print-config", action="store_true", help="Show the resolved config and exit before loading models")
