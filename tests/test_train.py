@@ -1,6 +1,6 @@
 import json, os
 
-from telepathy.finetune.train import Records
+from telepathy.tasks.lean.train import Records
 
 
 def test_only_the_completion_is_after_the_offset(tmp_path):

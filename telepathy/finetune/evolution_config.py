@@ -7,48 +7,12 @@ from string import Formatter
 
 import yaml
 
-from ..setup.settings import settings as model_settings
 from ..programs.tokens import SUFFIX
-from ..tasks.lean.task import TASK_PROMPT
+from ..tasks import DEFAULT_TASK, TASK_MODULES, adapter_for
 
 
 DEFAULT_PIPELINE = Path(__file__).with_name("evolution.yaml")
-# Preserve the original prompt identity for existing runs and caches.
-DEFAULT_PROMPTS = {
-    "construct": (
-        "Write a short activation-steering program in one or two statements. It changes model activations while the solver answers the puzzle.\n"
-        "Use only assignments to token vectors and top-level write calls. Include at least one write.\n"
-        "read(\"feature\") returns a token vector. write(\"feature\", amount) accepts a scalar or a token vector.\n"
-        "Copy exact quoted feature names from the list, including @layer. Read from the write layer or an earlier layer.\n"
-        "For token-dependent amounts use a length-preserving list comprehension with arithmetic (+, -, *, /) or comparisons.\n"
-        "Choose the features and amounts yourself. Return only code, with no comments, functions, loops, or bitwise operators."
-    ),
-    "prover": TASK_PROMPT,
-    "feedback": "Program {name}:\n{source}\nProof it produced:\n{output}\nLean {verdict}:\n{diagnostic}",
-    "writer": (
-        "Lean theorem:\n{statement}\n\n{programs}\n\nFeatures: {features}\n"
-        "Use read, write, arithmetic, assignments and length-preserving list comprehensions. "
-        "A write can read its own or an earlier layer.\n{task}"
-    ),
-    "mutation": (
-        "Revise program A to improve its Lean result. Return only SEARCH/REPLACE blocks. "
-        "Copy each SEARCH span exactly from program A. It must match once, and spans cannot overlap. "
-        "An empty REPLACE deletes the span.\nFormat:\n<<<<<<< SEARCH\nold lines\n=======\nnew lines\n>>>>>>> REPLACE"
-    ),
-    "crossover": (
-        "Merge these two programs into one. If they write different features, keep a write target from "
-        "each program in the result. Return the complete merged Python program in one code block.\n"
-        "To route between parents, use complementary per-token amounts, not an if statement. Example:\n"
-        "gate = [x > 0 for x in read('context')]\n"
-        "write('A', [1.0 if flag else 0 for flag in gate])\n"
-        "write('B', [0 if flag else 1.0 for flag in gate])\n"
-        "Replace the example names with listed features. Read the gate at or before both write layers."
-    ),
-}
 LEGACY_COMPONENTS = {
-    "pre_training": ("checkpoints", {"model": "model", "revision": "revision", "training_run": "base_training_run"}),
-    "adapter_finetuning": ("checkpoints", {"prover_adapter": "prover_adapter", "training_run": "prover_training_run"}),
-    "writer_training": ("checkpoints", {"writer_adapter": "writer_adapter", "training_run": "writer_training_run"}),
     "checkpoint_selection": ("checkpoints", {
         "require_bf16": "require_bf16", "prover_sha256": "prover_sha256", "writer_sha256": "writer_sha256",
     }),
@@ -104,16 +68,20 @@ def load_yaml(path):
 def load_task_pipeline(path, task):
     """Resolve the selected task block into the existing runner schema."""
     pipeline = load_yaml(path)
-    tasks = pipeline.pop("tasks", {})
+    tasks = ({task: load_yaml(adapter_for(task).CONFIG)} if path.resolve() == DEFAULT_PIPELINE.resolve()
+             else pipeline.pop("tasks", {}))
     if not isinstance(tasks, dict):
         raise ValueError("tasks must contain a mapping")
-    unknown = tasks.keys() - {"lean", "arc"}
+    unknown = tasks.keys() - TASK_MODULES.keys()
     if unknown:
         raise ValueError(f"Unknown evolution task: {', '.join(sorted(map(str, unknown)))}")
     for name, settings in tasks.items():
         if not isinstance(settings, dict):
             raise ValueError(f"tasks.{name} must contain a mapping")
     for section, entries in tasks.get(task, {}).items():
+        if path.resolve() == DEFAULT_PIPELINE.resolve() and section == "instruction_set":
+            pipeline[section] = entries
+            continue
         if section not in TASK_COMPONENTS:
             raise ValueError(f"Unknown GA component: tasks.{task}.{section}")
         if not isinstance(entries, dict):
@@ -156,15 +124,38 @@ def validate_prompt(key, template, fields):
         raise ValueError(f"prompts.{key} must use these placeholders: {placeholders}")
 
 
+def select_task(path, overrides):
+    if "task" in overrides:
+        return overrides["task"]
+    if {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged", "baseline_only", "problem_files"} & overrides.keys():
+        return DEFAULT_TASK
+    if {"statement_files", "instruction_count", "verify_workers"} & overrides.keys():
+        return "lean"
+    if path is not None:
+        if path.resolve() == DEFAULT_PIPELINE.resolve():
+            return "lean"  # Historical explicit use of the bundled pipeline.
+        config = load_yaml(path)
+        tasks = config.get("tasks", {})
+        if "tasks" not in config or (isinstance(tasks, dict) and "lean" in tasks and "arc" not in tasks):
+            return "lean"  # Legacy configurations had no task selector.
+    return DEFAULT_TASK
+
+
+def __getattr__(name):
+    if name == "DEFAULT_PROMPTS":
+        return adapter_for("lean").DEFAULT_PROMPTS
+    raise AttributeError(name)
+
+
 def resolve_pipeline(path, overrides):
-    task = overrides.get("task", "lean")
+    task = overrides.get("task") or select_task(path, overrides)
+    adapter = adapter_for(task)
     pipeline = load_task_pipeline(DEFAULT_PIPELINE, task)
     # The bundled YAML opts into the local adapter when passed explicitly.
     # Other launches retain the base-model defaults unless they opt in too.
     pipeline["checkpoints"].update(
         revision=None, prover_adapter=None, writer_adapter=None, require_bf16=False,
         prover_sha256=None, writer_sha256=None,
-        base_training_run=None, prover_training_run=None, writer_training_run=None,
     )
     bundled = path is not None and path.resolve() == DEFAULT_PIPELINE.resolve()
     pipeline["trace_and_dashboard"] = {
@@ -175,14 +166,15 @@ def resolve_pipeline(path, overrides):
     extraction.setdefault("features_per_layer", 4)
     custom = {}
     if path is None and task == "lean":
-        legacy, _ = model_settings([])
+        legacy = adapter.read_settings()
         pipeline["checkpoints"]["model"] = legacy["model_path"]
         pipeline["instruction_extraction"]["layers"] = legacy["instructions"]["layers"]
         pipeline["theorem_selection"]["statement_files"] = []
     else:
         custom = load_task_pipeline(path or DEFAULT_PIPELINE, task)
+        legacy_components = LEGACY_COMPONENTS | getattr(adapter, "LEGACY_COMPONENTS", {})
         for section, entries in custom.items():
-            target, aliases = LEGACY_COMPONENTS.get(section, (section, None))
+            target, aliases = legacy_components.get(section, (section, None))
             if target not in pipeline:
                 raise ValueError(f"Unknown GA component: {section}")
             if not isinstance(entries, dict):
@@ -291,12 +283,13 @@ def resolve_pipeline(path, overrides):
     cfg["seed"] = values["random_state"]
     if task == "lean":
         cfg["seed_count"] = values["instruction_count"]
-    if prompts != DEFAULT_PROMPTS:
+    defaults = adapter.DEFAULT_PROMPTS if task == "lean" else None
+    if prompts != defaults:
         cfg["prompts"] = dict(prompts)
         if task == "lean":
             # Keep historical Lean trace identities when these prompts are unchanged.
             for key in ("feedback", "construct"):
-                if prompts[key] == DEFAULT_PROMPTS[key]:
+                if prompts[key] == defaults[key]:
                     del cfg["prompts"][key]
     cfg[feature_limit] = values[feature_limit]
     if feature_method != "theorem_pca":
@@ -325,7 +318,7 @@ def resolve_pipeline(path, overrides):
             if values["try_unused_instructions"]:
                 cfg["try_unused_instructions"] = True
         cfg["task"] = task
-        pipeline.pop("instruction_set")
+        pipeline.pop("instruction_set", None)
     if task != "lean" or values["reply_prefix"] != SUFFIX:
         cfg["reply_prefix"] = values["reply_prefix"]
     cfg.update({key: values[key] for key, default in OPTIONAL_SEARCH_FIELDS.items()

@@ -4,6 +4,6 @@
     model/          the model: the prompt pass with a hook after each layer, and generation
     instructions/   read instructions: candidates from the problem at hand, and the cache
     programs/       the llm_program: running it, tracing it, the model writing it
-    tasks/          the tasks; only these know about the task (tasks/lean: Lean on miniF2F)
-    setup/          settings and the log
+    tasks/          task adapters and defaults (ARC puzzles and optional Lean proofs)
+    __main__.py     the command entry point
 """

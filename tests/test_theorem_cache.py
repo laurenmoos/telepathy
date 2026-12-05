@@ -24,7 +24,9 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
             self.model = Frozen()
 
     monkeypatch.setattr(live, "Live", FrozenLive)
-    monkeypatch.setattr(evolution, "Problem", lambda model, name, text, **kwargs:
+    from telepathy.tasks.lean import adapter
+
+    monkeypatch.setattr(adapter, "Problem", lambda model, name, text, **kwargs:
                         SimpleNamespace(name=name, thm=text, statement=text, verify=lambda rows, **options: rows,
                                         **kwargs))
     calls = []
@@ -93,7 +95,9 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
         table = discover()
         return table, {"b": "Goal: True", "a": "Binder: h"}
 
-    monkeypatch.setattr(evolution, "discover_spans", discover_spans)
+    from telepathy.tasks.lean import adapter
+
+    monkeypatch.setattr(adapter, "discover_spans", discover_spans)
     calls.clear()
     span_cfg = {key: value for key, value in cfg.items() if key != "features_per_layer"}
     span_cfg.update(feature_method="theorem_spans", max_spans=2)

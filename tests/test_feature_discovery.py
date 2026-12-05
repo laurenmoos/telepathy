@@ -15,7 +15,7 @@ def test_activation_features_are_fit_without_tactic_labels():
 
 def test_theorem_features_use_the_exact_prompt_and_its_own_attempt(monkeypatch):
     import numpy as np
-    from telepathy.instructions import features
+    from telepathy.tasks.lean import features
 
     def gather(prover, ids, layers, slots):
         assert ids == [1, 2, 3, 7, 8]
@@ -31,7 +31,7 @@ def test_theorem_features_use_the_exact_prompt_and_its_own_attempt(monkeypatch):
 
 def test_span_features_use_one_prompt_pass_and_preserve_labels(monkeypatch, tmp_path):
     import numpy as np
-    from telepathy.instructions import features
+    from telepathy.tasks.lean import features
     from telepathy.instructions.table import load_table, save_table
 
     statement = "theorem t (h : k ∣ n) : k ∣ n ^ 2 := by"
@@ -90,7 +90,7 @@ def test_span_features_use_one_prompt_pass_and_preserve_labels(monkeypatch, tmp_
 
 def test_arc_contrasts_use_prompt_roles_without_test_answers(monkeypatch):
     import numpy as np
-    from telepathy.instructions import features
+    from telepathy.tasks.arc import features
     from telepathy.tasks.arc.task import prompt_input
 
     puzzle = {"train": [{"input": [[1]], "output": [[2]]}],
@@ -122,7 +122,7 @@ def test_arc_contrasts_use_prompt_roles_without_test_answers(monkeypatch):
 
 def test_arc_random_instruction_control_matches_layout_and_recalibrates(monkeypatch):
     import numpy as np
-    from telepathy.instructions import features
+    from telepathy.tasks.arc import features
 
     hidden = np.array([[0., 0., 0.], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.]])
 
@@ -147,7 +147,7 @@ def test_arc_random_instruction_control_matches_layout_and_recalibrates(monkeypa
 
 def test_arc_panel_pools_original_contrasts_with_equal_puzzle_weights(monkeypatch):
     import numpy as np
-    from telepathy.instructions import features
+    from telepathy.tasks.arc import features
 
     calls = []
 

@@ -1,50 +1,37 @@
 # Telepathy
 
-Telepathy evolves Python programs that steer a frozen Qwen model while it writes
-Lean proofs. A second frozen Qwen role mutates a tested program or merges two
-tested programs. The prover runs the resulting program, Lean checks the proof,
-and selection keeps the strongest program and useful alternatives.
+Telepathy evolves programs that steer a frozen Qwen model on ARC-AGI puzzles.
+A second frozen Qwen role proposes, mutates, and merges steering programs.
+The search ranks candidates on task feedback and retains the strongest programs.
 
 ## Run locally
 
-Set `TELEPATHY_LEAN_ROOT` to your Lean checkout with Mathlib and
-`TELEPATHY_PYTHON` to your Python environment if needed. The default model is
-the cached Qwen3-8B 4-bit model. Use `--prover-adapter` and `--writer-adapter`
-to load optional frozen adapters.
+Set `TELEPATHY_PYTHON` to your Python environment if needed. The default model
+is the cached Qwen3-8B 4-bit model.
 
 ```sh
-telepathy/run.sh steering --statement-file examples/steering/workbook_49349.lean --out runs/evolution
-python3 -m telepathy.eval.evolution_dashboard runs/evolution/evolution.json
+telepathy/run.sh steering --print-config
+telepathy/run.sh steering --arc-scope puzzle --problem-file puzzle.json
+python3 -m telepathy.eval.evolution_dashboard runs/evolution-arc/evolution.json
 ```
 
-A statement file contains one theorem ending in `:= by`. Pass
-`--statement-file` multiple times to search several theorems. Generation zero
-tests single writes. Later generations batch mutations and crossovers of cached
-programs. Repeat the command with a larger `--generations` value to continue
-from the cache. Added generations use the same model, feature table, and
-scoring settings. The runner saves the dashboard trace after each generation.
+The [shared search defaults](telepathy/finetune/evolution.yaml) and the selected
+task's defaults are merged before applying `--config` and CLI overrides.
+Custom YAML can put task overrides under `tasks.arc` or `tasks.lean`. Paths
+are relative to the repository root when launching with `telepathy/run.sh`.
+The trace records the effective pipeline and input identities. Use a fresh
+output directory when changing prompts or scoring settings.
 
-Use [evolution.yaml](telepathy/finetune/evolution.yaml) to configure the GA
-pipeline. Paths are relative to the repository root when launching with
-`telepathy/run.sh`. CLI flags override YAML values. The trace's
-`manifest.pipeline` records the effective settings, and the manifest also
-records the theorem statements, checkpoint digests, and verifier environment.
-The bundled config uses the local Lean LoRA checkpoint at
-`runs/ft_lean/step-250` for the prover and base Qwen for the writer. Both
-are frozen during evolution. This config writes to `runs/evolution-lean`.
-Optional `base_training_run`, `prover_training_run`, and `writer_training_run`
-fields under `checkpoints` record provenance.
-The `tasks.lean` section holds the theorem files, prover adapter, prompts,
-feature extraction, and verification settings. `tasks.arc` uses the same
-fields and runs ARC-AGI steering or its greedy baseline. Shared search settings stay at
-the top level. Prompt changes require a fresh
-output directory. Changing the prover prompt also scopes a new feature and
-evaluation cache.
+## Task adapters
 
-```sh
-telepathy/run.sh steering --config telepathy/finetune/evolution.yaml --print-config
-telepathy/run.sh steering --config telepathy/finetune/evolution.yaml
-```
+The shared steering runner handles model calls, candidate selection, cache
+records, and traces. Each package under `telepathy/tasks/` owns its inputs,
+prompts, feature extraction, and scoring. The registry loads the selected
+adapter's defaults. ARC supplies its grid-program and staged search modes.
+Lean supplies its theorem verifier, data preparation, and LoRA training.
+`python -m telepathy` and `telepathy/run.sh` use the same command entry point.
+
+## ARC
 
 See [one steering program per ARC task](telepathy/tasks/arc/README.md) for a
 worked example of the grids Qwen sees on each pass.
@@ -113,7 +100,17 @@ short transformation rule. Only exact grid matches can earn a reasoning
 bonus. The rule is normalized and deduplicated as text. The evaluator
 checks the grids; it does not execute the rule.
 
-Separate output directories share `runs/theorem-cache` by default. A matching
+## Lean
+
+Set `TELEPATHY_LEAN_ROOT` to a Lean checkout with Mathlib. A statement file
+contains one theorem ending in `:= by`. Pass `--statement-file` once per
+theorem.
+
+```sh
+telepathy/run.sh steering --task lean --statement-file examples/steering/workbook_49349.lean
+```
+
+Separate Lean output directories share `runs/theorem-cache` by default. A matching
 theorem and evaluator reuse the exact feature table, unsteered proof, and
 evaluated programs. Generation zero then shows the imported population, and
 later generations continue from it. Point multiple launches at the same

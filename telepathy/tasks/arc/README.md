@@ -43,7 +43,7 @@ The runtime evaluates compiled expressions as batched tensor operations. A `read
 
 ## Score candidate fitness
 
-With puzzle scope, the YAML defaults to `puzzle_metric: target_logprob_gain`. For task `0d3d703e`, Qwen sees demonstrations 1–3 and demonstration 4’s input. In a separate scoring pass, Qwen starts from the same fixed JSON prefix and scores each token of demonstration 4’s correct output given the preceding correct tokens. The scorer averages over the grid tokens. **Fitness is the steered mean minus the unsteered mean**, in nats per token. A program can earn positive fitness even if it still generates a wrong grid. [Evolution YAML](../../finetune/evolution.yaml) · [Token scoring](../../finetune/rollout.py#L50)
+With puzzle scope, the YAML defaults to `puzzle_metric: target_logprob_gain`. For task `0d3d703e`, Qwen sees demonstrations 1–3 and demonstration 4’s input. In a separate scoring pass, Qwen starts from the same fixed JSON prefix and scores each token of demonstration 4’s correct output given the preceding correct tokens. The scorer averages over the grid tokens. **Fitness is the steered mean minus the unsteered mean**, in nats per token. A program can earn positive fitness even if it still generates a wrong grid. [ARC defaults](evolution.yaml) · [Token scoring](../../finetune/rollout.py)
 
 ![Two illustrative programs produce the same incorrect grid and receive different fitness scores on demonstration 4](0d3d703e-fitness.svg)
 

@@ -1,4 +1,4 @@
-"""One log line: seconds since the start, then the message."""
+"""Print elapsed time and a message."""
 import time
 
 T0 = time.time()

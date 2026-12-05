@@ -1,13 +1,41 @@
 """Run and verify batches of compiled steering programs."""
 
-from ..programs.stream import generate_many
-from .proof_execution import CAP, lean_and_grade, rollout_row
+import re
+
+from ..programs.stream import generate, generate_many
 
 
-def rollout_codes(prover, problem, codes, bank, limit, batch, verdict_cache=None, vectorized=False,
-                  steering_scales=None):
-    rows = generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized, steering_scales)
-    return lean_and_grade(rows, {problem.name: problem}, verdict_cache=verdict_cache)
+CAP = 4.0
+
+
+def code_of(reply):
+    m = re.search(r"```python\n(.*?)```", reply, re.S)
+    return (m[1] if m else reply).strip()
+
+
+def run_proof(prover, problem, table, reply, limit, temperature=0.0, audit=None, require_write=True,
+              capture_tokens=False):
+    code = code_of(reply) if reply is not None else None
+    if reply is not None and not code:
+        return dict(problem=problem.name, reply=reply, code="", proof="", error="Empty program", proof_tokens=0)
+    stats = {}
+    text, errors = generate(prover, problem.ids, code, table, problem.first, limit,
+                            cap=CAP, temperature=temperature, stats=stats, audit=audit,
+                            **({"capture_tokens": True} if capture_tokens else {}))
+    row = rollout_row(problem, reply, code, text, errors, stats, require_write)
+    if capture_tokens:
+        row["proof_token_ids"] = stats["token_ids"]
+        row["proof_stop_token"] = stats.get("stop_token")
+    return row
+
+
+def rollout_row(problem, reply, code, text, errors, stats, require_write=True):
+    suffix = problem.parse_reply(text)
+    error = errors[0] if errors else None
+    if require_write and code is not None and not stats.get("applied"):
+        error = error or "No activation write took effect"
+    return dict(problem=problem.name, reply=reply, code=code, proof=(problem.prefix + suffix).strip(),
+                error=error, proof_tokens=stats.get("tokens", 0))
 
 
 def generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized=False,

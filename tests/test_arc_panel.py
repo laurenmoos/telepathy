@@ -30,7 +30,9 @@ def test_arc_panel_shares_one_bank_and_one_population_then_freezes_the_winner(tm
             assert all("[[9]]" not in problem.statement for problem in problems)
         return bank, {"a": "First role", "b": "Second role"}
 
-    monkeypatch.setattr(evolution, "discover_grid_role_panel", discover)
+    from telepathy.tasks.arc import search
+
+    monkeypatch.setattr(search, "discover_grid_role_panel", discover)
 
     class Tokenizer:
         def apply_chat_template(self, messages, **kwargs):

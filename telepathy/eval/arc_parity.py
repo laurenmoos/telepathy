@@ -6,13 +6,14 @@ from itertools import zip_longest
 import json
 from pathlib import Path
 
-from ..finetune.evolution import (
-    arc_budget, cache_scope, checkpoint_path, generate_arc_scored_rollouts, record_arc_target_score,
-    score_arc_target, verify_arc_scored_rollouts,
-)
-from ..finetune.proof_execution import run_proof
+from ..finetune.evolution import cache_scope, checkpoint_path
+from ..finetune.rollout import run_proof
 from ..finetune.theorem_cache import atomic_trace, file_digest
 from ..instructions.table import load_table
+from ..tasks.arc.search import (
+    arc_budget, generate_arc_scored_rollouts, record_arc_target_score, score_arc_target,
+    verify_arc_scored_rollouts,
+)
 from ..tasks.arc import task as arc
 
 

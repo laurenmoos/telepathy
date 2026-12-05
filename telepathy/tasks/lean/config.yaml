@@ -19,7 +19,7 @@ attempt:                     # plain Lean proof generation and repair
   temperature: 0.6
   repetition_penalty: 1.05
 
-ftlean:                      # training data for the Lean fine-tune (finetune/lean_data.py)
+ftlean:                      # training data for the Lean fine-tune (data.py)
   statements: 3000           # Lean Workbook statements with proofs, a random sample
   max_chars: 400             # of the statements at most this long
   seed: 0

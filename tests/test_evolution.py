@@ -1,5 +1,7 @@
 import json
 import random
+import subprocess
+import sys
 from threading import Event
 from types import SimpleNamespace
 
@@ -9,6 +11,21 @@ import pytest
 from telepathy.finetune import evolution
 from telepathy.finetune.evolution import advance, initial_problem, schedule
 from telepathy.finetune.evolution_config import DEFAULT_PIPELINE, load_yaml, resolve_pipeline
+
+
+def test_package_entry_point_starts_arc_without_lean_training():
+    result = subprocess.run([sys.executable, "-m", "telepathy", "steering", "--print-config"],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "grid_role_contrasts" in result.stdout
+    assert "training_run" not in result.stdout
+
+
+def test_arc_rejects_legacy_lean_pretraining_config(tmp_path):
+    config = tmp_path / "arc.yaml"
+    config.write_text("pre_training:\n  model: other-model\n")
+    with pytest.raises(ValueError, match="pre_training"):
+        resolve_pipeline(config, {"task": "arc"})
 
 
 def test_scheduler_keeps_gpu_busy_during_lean_and_returns_full_batches_in_order():
@@ -419,7 +436,7 @@ def test_arc_partial_credit_uses_a_demonstration_and_requires_the_right_shape():
 
 
 def test_arc_test_predictions_are_saved_before_final_grading(tmp_path, monkeypatch):
-    from telepathy.tasks.arc import task
+    from telepathy.tasks.arc import search, task
 
     puzzle = {"train": [{"input": [[1]], "output": [[2]]}, {"input": [[5]], "output": [[6]]}],
               "test": [{"input": [[3]], "output": [[4]]}]}
@@ -443,7 +460,7 @@ def test_arc_test_predictions_are_saved_before_final_grading(tmp_path, monkeypat
     monkeypatch.setattr(task, "grade", checked_grade)
     monkeypatch.setattr(evolution, "generate_rollouts", predict)
     cfg = {"prompts": {"prover": "{statement}"}, "reply_prefix": "", "proof_tokens": 32, "batch_size": 2}
-    result = evolution.evaluate_arc_test(None, {"p": puzzle}, saved, {"p": {}}, cfg, tmp_path, 0)
+    result = search.evaluate_arc_test(None, {"p": puzzle}, saved, {"p": {}}, cfg, tmp_path, 0)
     assert (result["baseline_solved"], result["steered_solved"]) == (0, 1)
     data = json.loads((tmp_path / "predictions-generation-0.json").read_text())
     assert data["p"]["steered"]["activation_coverage"] == {"changed_vector_pct": 50.0}
@@ -532,7 +549,7 @@ def test_nested_task_settings_apply_lean_inputs_and_prompts(tmp_path):
     prompts:
       prover: 'Solve this: {statement}'
 """)
-    pipeline, _, cfg = resolve_pipeline(config, {})
+    pipeline, _, cfg = resolve_pipeline(config, {"task": "lean"})
     assert pipeline["theorem_selection"]["statement_files"] == ["custom.lean"]
     assert cfg["prompts"]["prover"] == "Prove this: {statement}"
 
@@ -545,6 +562,18 @@ def test_arc_cli_resolves_its_config_without_a_model(capsys):
     assert "runs/ft_lean" not in config
     assert "grid_role_contrasts" in config
     assert "program_tokens: 512" in config
+
+
+def test_default_steering_uses_arc_without_importing_lean():
+    script = """
+import sys
+from telepathy.finetune.evolution import main
+main(['--print-config'])
+assert not any(name.startswith('telepathy.tasks.lean') for name in sys.modules)
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "grid_role_contrasts" in result.stdout
 
 
 def test_arc_baseline_hides_expected_outputs_and_checks_each_grid(tmp_path, monkeypatch, capsys):
@@ -594,7 +623,8 @@ def test_arc_steering_records_a_solved_puzzle_without_lean(tmp_path, monkeypatch
 
     from telepathy.eval.evolution_dashboard import snapshot
     from telepathy.finetune import proof_execution, rollout
-    from telepathy.instructions import features
+    from telepathy.tasks.arc import adapter, features
+    from telepathy.tasks.lean import features as lean_features
     from telepathy.model import live
 
     mlx = ModuleType("mlx")
@@ -638,7 +668,7 @@ def test_arc_steering_records_a_solved_puzzle_without_lean(tmp_path, monkeypatch
 
     monkeypatch.setattr(live, "Live", FakeLive)
     monkeypatch.setattr(proof_execution, "check_many", lambda *a, **k: pytest.fail("ARC must not invoke Lean"))
-    monkeypatch.setattr(features, "fit_directions", lambda *a, **k: pytest.fail("ARC must not invoke PCA"))
+    monkeypatch.setattr(lean_features, "fit_directions", lambda *a, **k: pytest.fail("ARC must not invoke PCA"))
 
     def baseline(*args, stats, **kwargs):
         stats.update(token_ids=[1, 2], tokens=2)
@@ -674,19 +704,19 @@ def test_arc_steering_records_a_solved_puzzle_without_lean(tmp_path, monkeypatch
         return [dict(logprob=-2.0 if source is None else [-2.25, -1.5][min(i, 1)],
                      write_lines=[1] if source else [], error=None) for i, source in enumerate(codes)]
 
-    monkeypatch.setattr(proof_execution, "generate", baseline)
+    monkeypatch.setattr(rollout, "generate", baseline)
     monkeypatch.setattr(features, "gather", gather)
     monkeypatch.setattr(rollout, "generate_many", rollouts)
     monkeypatch.setattr(evolution, "score_target_tokens", score_grid)
     extraction_prompts = []
-    discover = evolution.discover_grid_roles
+    discover = adapter.discover_grid_roles
 
     def record_extraction(prover, problem, layers, max_spans, **options):
         extraction_prompts.append(json.loads(problem.statement))
         assert ("control_rng" in options) == (bank_kind == "random")
         return discover(prover, problem, layers, max_spans, **options)
 
-    monkeypatch.setattr(evolution, "discover_grid_roles", record_extraction)
+    monkeypatch.setattr(adapter, "discover_grid_roles", record_extraction)
     puzzle = tmp_path / "puzzle.json"
     train = [{"input": [[0]], "output": [[1]]}]
     if hold_out_demonstration:

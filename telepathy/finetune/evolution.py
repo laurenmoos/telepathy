@@ -10,7 +10,6 @@ import hashlib
 from importlib.metadata import version
 from itertools import zip_longest
 import json
-import math
 from pathlib import Path
 import platform
 import random
@@ -19,26 +18,19 @@ import shutil
 import numpy as np
 import yaml
 
-from ..instructions.features import (
-    FEATURE_VERSION, GRID_ROLE_FEATURE_VERSION, SPAN_FEATURE_VERSION,
-    discover_grid_role_panel, discover_grid_roles, discover_spans, discover_theorem,
-)
 from ..instructions.table import load_table, save_table
 from ..programs.grade import line_diff, proof_delta, proof_key
 from ..programs.tokens import SUFFIX
 from ..programs.vector import compile_program
-from ..setup.log import log
-from ..tasks.arc import task as arc
-from ..tasks.arc.panel import practice_puzzles, summarize as summarize_arc_panel, summarize_logprob
-from .evolution_config import DEFAULT_PROMPTS, resolve_pipeline
+from ..log import log
+from ..tasks import DEFAULT_TASK, TASK_MODULES, adapter_for
+from .evolution_config import resolve_pipeline, select_task
 from .program_search import (
     DIFF_PREFIX, apply_source_diff, changed_lines, conditional_candidates, instruction_mutations,
     submitted_program, validate_submission,
 )
-from .proof_execution import CAP, Problem, load_statements, run_proof
-from .rollout import generate_rollouts, score_target_tokens
+from .rollout import CAP, generate_rollouts, run_proof, score_target_tokens
 from .theorem_cache import TheoremCache, atomic_trace, file_digest
-from .verify import HEADER, ROOT, VERIFIER_VERSION
 
 
 STRENGTH_SCALES = (0.8, 1.2)
@@ -188,21 +180,23 @@ def choose_partner(cache, population, starter, rng, *, grid_first=False):
 
 
 def prompt_ids(writer, statement, bank, parent=None, partner=None, *, proof_chars=600, diagnostic_chars=450,
-               feature_labels=None, prompts=DEFAULT_PROMPTS):
+               feature_labels=None, prompts=None):
+    if prompts is None:
+        prompts = adapter_for("lean").DEFAULT_PROMPTS
     def describe(name, entry):
         result = result_of(entry)
         if "logprob_gain" in result.get("panel", {}):
             verdict = "improved" if result["passed"] else "no improvement"
         else:
             verdict = "verified" if result["passed"] else "rejected"
-        return prompts.get("feedback", DEFAULT_PROMPTS["feedback"]).format(
+        return (prompts.get("feedback") or adapter_for("lean").DEFAULT_PROMPTS["feedback"]).format(
             name=name, source=entry["source"], output=result["output"][:proof_chars],
             verdict=verdict, diagnostic=result["diagnostic"][:diagnostic_chars])
 
     if parent is None:
         programs = ""
         prefix = "```python\n"
-        task = prompts.get("construct", DEFAULT_PROMPTS["construct"])
+        task = prompts.get("construct") or adapter_for("lean").DEFAULT_PROMPTS["construct"]
     elif partner is None:
         programs = describe("A", parent)
         prefix = DIFF_PREFIX
@@ -314,7 +308,7 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
     context = dict(proof_chars=cfg.get("proof_context_chars", 600),
                    diagnostic_chars=cfg.get("diagnostic_context_chars", 450),
                    feature_labels=problem.get("feature_labels"),
-                   prompts=cfg.get("prompts", DEFAULT_PROMPTS))
+                   prompts=(cfg.get("prompts") or adapter_for("lean").DEFAULT_PROMPTS))
     if previous is None and problem.get("seed_programs"):
         for source in problem["seed_programs"]:
             propose(source, "edit_seed", [])
@@ -538,150 +532,23 @@ def require_bf16(live, mx):
         raise ValueError("The frozen checkpoint is not unquantized BF16")
 
 
-def load_arc_problems(pipeline, *, require_test_outputs=True, selection="statement_files"):
-    files = pipeline["theorem_selection"][selection]
-    if not files and selection == "statement_files":
-        raise ValueError("Set tasks.arc.problem_selection.files or supply --problem-file")
-    problems = {}
-    for filename in files:
-        path = Path(filename).expanduser()
-        if path.stem in problems:
-            raise ValueError(f"Duplicate ARC puzzle name: {path.stem}")
-        problems[path.stem] = arc.load_problem(path, require_test_outputs=require_test_outputs)
-    return problems
+PROMPT_EXTRACTORS = {"theorem_spans", "grid_role_contrasts"}
 
 
-def run_arc_baseline(pipeline, fields):
-    problems = load_arc_problems(pipeline)
-
-    from ..model.live import Live
-
-    model = checkpoint_path(fields["model"], fields["revision"])
-    adapter = fields["prover_adapter"]
-    live = Live(str(model), str(adapter) if adapter else None)
-    if fields["require_bf16"]:
-        import mlx.core as mx
-
-        require_bf16(live, mx)
-    live.model.freeze()
-    live.model.eval()
-    template = pipeline["prompts"]["prover"]
-    generation = pipeline["steered_proof_generation"]
-    budgets = {name: arc.output_budget(problem, generation["proof_tokens"], generation["tokens_per_test_grid"])
-               for name, problem in problems.items()}
-    prefix = generation["reply_prefix"]
-    if not prefix:
-        return {name: arc.attempt(live, problem, template, budgets[name]) for name, problem in problems.items()}
-    results = {}
-    for name, puzzle in problems.items():
-        problem = arc.SteeringProblem(live, name, puzzle, template, prefix)
-        row = run_proof(live, problem, {}, None, budgets[name])
-        problem.verify([row])
-        result = row["result"]
-        results[name] = dict(passed=result["passed"], reply=result["output"], diagnostic=result["diagnostic"])
-    return results
-
-
-def run_arc_grid_programs(pipeline, fields, cfg):
-    import mlx.core as mx
-    from ..model.live import Live
-    from ..tasks.arc.grid_search import search
-
-    puzzles = load_arc_problems(pipeline, require_test_outputs=False)
-    visible = {
-        name: {"train": puzzle["train"], "test": [{"input": pair["input"]} for pair in puzzle["test"]]}
-        for name, puzzle in puzzles.items()
-    }
-    model = checkpoint_path(fields["model"], fields["revision"])
-    out = fields["out"]
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / "evolution.json"
-    generation = fields["generations"]
-    prediction_path = out / f"predictions-generation-{generation}.json"
-    if fields["prover_adapter"] or fields["writer_adapter"]:
-        raise ValueError("Grid program search requires a base model without adapters")
-    manifest = dict(config=cfg, model=fields["model"], checkpoint=str(model), pipeline=pipeline,
-                    grid_search_version=1, statements={
-                        name: hashlib.sha256(arc.prompt_input(puzzle).encode()).hexdigest()
-                        for name, puzzle in visible.items()
-                    })
-
-    with lock_run(out):
-        trace = json.loads(path.read_text()) if path.exists() else dict(version=1, manifest=manifest, problems=[])
-        if trace["manifest"] != manifest:
-            raise ValueError("Grid search inputs or settings changed. Use a new output directory.")
-        if prediction_path.exists():
-            predictions = json.loads(prediction_path.read_text())
-        else:
-            live = Live(str(model))
-            if fields["require_bf16"]:
-                require_bf16(live, mx)
-            live.model.freeze()
-            live.model.eval()
-            round_number = len(trace["problems"][0]["generations"]) if trace["problems"] else 0
-
-            def generate(prompts, tokens, temperature):
-                width = cfg["batch_size"]
-                for offset in range(0, len(prompts), width):
-                    ids = [live.view([{"role": "user", "content": prompt}], think=False).ids
-                           for prompt in prompts[offset:offset + width]]
-                    for reply, _ in live.generate_batch(ids, tokens, temperature):
-                        yield reply
-
-            def propose(prompts):
-                mx.random.seed(random.Random(f"{cfg['seed']}:{round_number}").randrange(2**32))
-                return generate(prompts, cfg["program_tokens"], cfg["temperature"])
-
-            def checkpoint(records, number):
-                nonlocal round_number
-                trace["problems"] = records
-                atomic_trace(path, trace)
-                round_number = number + 1
-                log(f"ARC grid programs · generation {number} · {len(records)} puzzles · {path}")
-
-            _, predictions = search(visible, propose, prompt=cfg["prompts"]["grid_program"], generations=generation,
-                                    mutations=cfg["mutations"], crossovers=cfg["crossovers"],
-                                    population=cfg["population"], checkpoint=checkpoint, completed=trace["problems"])
-            baseline_groups = {}
-            for name, puzzle in visible.items():
-                baseline_groups.setdefault(arc_budget(puzzle, cfg), []).append(name)
-            for budget, names in baseline_groups.items():
-                baseline = [cfg["prompts"]["prover"].format(statement=arc.prompt_input(visible[name])) for name in names]
-                for name, reply in zip(names, generate(baseline, budget, 0.0), strict=True):
-                    predictions[name]["baseline"] = reply
-            atomic_trace(prediction_path, predictions)
-
-        scores = {}
-        for name, row in predictions.items():
-            puzzle = puzzles[name]
-            if all("output" in pair for pair in puzzle["test"]):
-                scores[name] = dict(grid=arc.grade(json.dumps(row["outputs"]), puzzle)["passed"],
-                                    baseline=arc.grade(row["baseline"], puzzle)["passed"])
-        trace["test_evaluation"] = dict(
-            generation=generation, predictions=prediction_path.name, total=len(scores), problems=scores,
-            grid_solved=sum(row["grid"] for row in scores.values()),
-            baseline_solved=sum(row["baseline"] for row in scores.values()),
-        )
-        atomic_trace(path, trace)
-        summary = trace["test_evaluation"]
-        log(f"Final test: {summary['grid_solved']}/{len(scores)} solved by grid programs, "
-            f"{summary['baseline_solved']}/{len(scores)} by direct Qwen; {len(predictions)} predictions")
-
-
-PROMPT_EXTRACTORS = {
-    "theorem_spans": SPAN_FEATURE_VERSION,
-    "grid_role_contrasts": GRID_ROLE_FEATURE_VERSION,
-}
+def __getattr__(name):
+    if name in {"DEFAULT_PROMPTS", "Problem", "discover_spans"}:
+        return getattr(adapter_for("lean"), name)
+    raise AttributeError(name)
 
 
 def feature_version(cfg):
-    return PROMPT_EXTRACTORS.get(cfg.get("feature_method"), FEATURE_VERSION)
+    return adapter_for(cfg.get("task", "lean")).feature_version(cfg)
 
 
 def cache_scope(model, adapter, cfg):
     import mlx.core as mx
 
-    prover_prompt = cfg.get("prompts", DEFAULT_PROMPTS)["prover"]
+    prover_prompt = (cfg.get("prompts") or adapter_for("lean").DEFAULT_PROMPTS)["prover"]
     weights = {}
     metadata = {}
     for file in model.iterdir():
@@ -690,13 +557,7 @@ def cache_scope(model, adapter, cfg):
             weights[file.name] = [stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_dev, stat.st_ino]
         elif file.suffix in {".json", ".jinja", ".txt", ".model", ".tiktoken", ".py"} and file.is_file():
             metadata[file.name] = file_digest(file)
-    if cfg.get("task") == "arc":
-        evaluator = dict(task="arc", verifier_version=arc.VERIFIER_VERSION)
-    else:
-        lean = {name: file_digest(Path(ROOT) / name)
-                for name in ("lean-toolchain", "lake-manifest.json", "lakefile.lean", "lakefile.toml")
-                if (Path(ROOT) / name).is_file()}
-        evaluator = dict(verifier_version=VERIFIER_VERSION, lean_root=str(Path(ROOT).resolve()), lean=lean)
+    evaluator = adapter_for(cfg.get("task", "lean")).evaluator_identity()
     device = mx.device_info()
     feature_limit = "max_spans" if cfg.get("feature_method") in PROMPT_EXTRACTORS else "features_per_layer"
     settings = {key: cfg[key] for key in ("layers", feature_limit, "proof_tokens", "batch_size", "robustness")}
@@ -728,7 +589,7 @@ def cache_scope(model, adapter, cfg):
 
 
 def seed_bank(prover, problem, baseline, cfg):
-    bank, activation = discover_theorem(prover, problem, baseline["proof_token_ids"], cfg["layers"],
+    bank, activation = adapter_for("lean").discover_theorem(prover, problem, baseline["proof_token_ids"], cfg["layers"],
                                         cfg["features_per_layer"])
     # Interleave layers so that the initial writes test different points in the model.
     layers = [[name for name in sorted(bank, key=lambda key: -abs(activation[key])) if bank[name][0] == layer]
@@ -740,21 +601,12 @@ def materialize_span_table(root, prover, problem, cfg, evaluator, destination):
     scope = {key: evaluator[key] for key in ("model", "weights", "model_metadata", "adapter",
                                              "feature_version", "backend", "prompt")}
     scope.update(layers=cfg["layers"], max_spans=cfg["max_spans"])
-    options = {}
-    if cfg["feature_method"] == "grid_role_contrasts":
-        discover = discover_grid_roles
-        if cfg.get("arc_instruction_bank") == "random":
-            scope["random_instruction_seed"] = cfg["seed"]
-            digest = hashlib.sha256(f"{cfg['seed']}:{problem.statement}".encode()).digest()
-            options["control_rng"] = np.random.default_rng(int.from_bytes(digest, "big"))
-        cache = TheoremCache(root / "grid-role-features", problem.statement, scope)
-    else:
-        scope["lean"] = evaluator["lean"]
-        discover = discover_spans
-        cache = TheoremCache(root / "span-features", problem.thm, scope)
+    adapter = adapter_for(cfg.get("task", "lean"))
+    namespace, identity, options = adapter.feature_cache(problem, cfg, evaluator, scope)
+    cache = TheoremCache(root / namespace, identity, scope)
 
     def build(path):
-        bank, labels = discover(prover, problem, cfg["layers"], cfg["max_spans"], **options)
+        bank, labels = adapter.extract_features(prover, problem, cfg, **options)
         if len(bank) < 2:
             raise ValueError(f"The prover produced fewer than two usable features for {problem.name}")
         save_table(bank, path, labels=labels)
@@ -762,302 +614,24 @@ def materialize_span_table(root, prover, problem, cfg, evaluator, destination):
     return cache.materialize_table(destination, build)
 
 
-def arc_budget(puzzle, cfg):
-    return arc.output_budget(puzzle, cfg["proof_tokens"], cfg.get("tokens_per_test_grid", 0))
-
-
-def arc_prediction(row):
-    return {key: row[key] for key in ("proof", "error", "proof_tokens", "activation_coverage") if key in row}
-
-
-def evaluate_arc_test(prover, puzzles, saved, banks, cfg, out, generation):
-    """Persist one prediction per strategy before scoring any real test output."""
-    path = out / f"predictions-generation-{generation}.json"
-    if path.exists():
-        predictions = json.loads(path.read_text())
-    else:
-        predictions = {}
-        template = cfg["prompts"]["prover"]
-        prefix = cfg["reply_prefix"]
-        for name, puzzle in puzzles.items():
-            record = saved[name]
-            survivors = record["generations"][generation]["survivors"]
-            survivor = next((key for key in survivors if cfg.get("puzzle_metric") == "target_logprob_gain"
-                             or record["individuals"][key]["active_writes"]), None)
-            source = record["individuals"][survivor]["source"] if survivor else None
-            inputs = {"train": puzzle["train"], "test": [{"input": pair["input"]} for pair in puzzle["test"]]}
-            problem = arc.SteeringProblem(prover, name, inputs, template, prefix)
-            budget = arc_budget(inputs, cfg)
-            codes = [None, source] if source else [None]
-            rows = generate_rollouts(prover, problem, codes, banks[name], budget, cfg["batch_size"],
-                                     vectorized=True, measure_activations=True)
-            baseline, steered = rows[0], rows[-1]
-            predictions[name] = dict(program=survivor, token_budget=budget,
-                                     baseline=arc_prediction(baseline), steered=arc_prediction(steered))
-        atomic_trace(path, predictions)
-
-    return score_arc_predictions(puzzles, predictions, path, generation)
-
-
-def score_arc_predictions(puzzles, predictions, path, generation):
-    scores = {}
-    for name, predictions_for_puzzle in predictions.items():
-        if any("output" not in pair for pair in puzzles[name]["test"]):
-            continue
-        scores[name] = {
-            mode: not (reply := predictions_for_puzzle[mode])["error"] and arc.grade(reply["proof"], puzzles[name])["passed"]
-            for mode in ("baseline", "steered")
-        }
-    return dict(generation=generation, predictions=path.name, total=len(scores), problems=scores,
-                baseline_solved=sum(row["baseline"] for row in scores.values()),
-                steered_solved=sum(row["steered"] for row in scores.values()))
-
-
-def evaluate_shared_arc_test(prover, puzzles, bank, record, cfg, out, generation):
-    path = out / f"predictions-generation-{generation}.json"
-    if path.exists():
-        predictions = json.loads(path.read_text())
-    else:
-        individual = next(iter(record["generations"][-1]["survivors"]), None)
-        source = record["individuals"][individual]["source"] if individual else None
-        predictions = {}
-        for name, puzzle in puzzles.items():
-            visible = {"train": puzzle["train"], "test": [{"input": pair["input"]} for pair in puzzle["test"]]}
-            problem = arc.SteeringProblem(prover, name, visible, cfg["prompts"]["prover"], cfg["reply_prefix"])
-            budget = arc_budget(visible, cfg)
-            codes = [None, source] if source else [None]
-            rows = generate_rollouts(prover, problem, codes, bank, budget, cfg["batch_size"], vectorized=True)
-            baseline, steered = rows[0], rows[-1]
-            predictions[name] = dict(program=individual, source=source, token_budget=budget,
-                                     baseline=arc_prediction(baseline), steered=arc_prediction(steered))
-        atomic_trace(path, predictions)
-    return score_arc_predictions(puzzles, predictions, path, generation)
-
-
-def score_arc_target(live, problem, codes, bank, cfg, scales=None):
-    prefix = live.tok.encode('{"outputs":[\n', add_special_tokens=False)
-    grid = problem.puzzle["test"][0]["output"]
-    target = live.tok.encode(json.dumps(grid, separators=(",", ":")), add_special_tokens=False)
-    return score_target_tokens(live, problem.ids + prefix, target, codes, bank,
-                               problem.first, len(problem.ids), cfg["batch_size"], scales)
-
-
-def record_arc_target_score(row, score, baseline=None):
-    mean = score["logprob"]
-    failure = score["error"] or (None if math.isfinite(mean) else "Non-finite grid token score")
-    if failure:
-        row.update(error=failure, passed=False)
-        row["result"].update(passed=False, diagnostic=failure)
-        return
-    baseline = mean if baseline is None else baseline
-    gain = mean - baseline
-    result = row["result"]
-    result["demonstration_logprob"] = dict(mean=mean, baseline=baseline, gain=gain)
-    result["diagnostic"] += f"; target log probability {gain:+.4f} nats/token vs unsteered"
-
-
-def generate_arc_scored_rollouts(prover, problem, codes, bank, cfg, scales=None):
-    rows = generate_rollouts(prover, problem, codes, bank, arc_budget(problem.puzzle, cfg), cfg["batch_size"],
-                             vectorized=True, steering_scales=scales,
-                             record_tokens=cfg.get("record_tokens", False), measure_activations=True)
-    scores = score_arc_target(prover, problem, codes, bank, cfg, scales)
-    for row, score in zip(rows, scores, strict=True):
-        row["target_score"] = score
-    return rows
-
-
-def verify_arc_scored_rollouts(problem, rows, baseline):
-    verified = problem.verify(rows)
-    for row in verified:
-        score = row.pop("target_score")
-        if not row["error"]:
-            record_arc_target_score(row, score, baseline)
-    return verified
-
-
-def score_arc_practice(live, problems, codes, bank, cfg, scales=None, baseline=None):
-    batches = {name: score_arc_target(live, problem, codes, bank, cfg, scales) for name, problem in problems.items()}
-    results = []
-    for batch in zip(*batches.values(), strict=True):
-        result, error = summarize_logprob(dict(zip(batches, batch, strict=True)), baseline)
-        if error:
-            result = dict(passed=False, output="", state="", route="", diagnostic=error)
-        executed = sorted({line for row in batch for line in row["write_lines"]})
-        results.append(dict(result=result, passed=result["passed"], write_lines=executed, error=error))
-    return results
-
-
-def log_practice_guesses(live, puzzles, bank, source, cfg):
-    guesses = {}
-    for name, puzzle in puzzles.items():
-        visible = {"train": puzzle["train"], "test": [{"input": puzzle["test"][0]["input"]}]}
-        problem = arc.SteeringProblem(live, name, visible, cfg["prompts"]["prover"], cfg["reply_prefix"])
-        prediction, = generate_rollouts(live, problem, [source], bank, arc_budget(visible, cfg),
-                                        cfg["batch_size"], vectorized=True)
-        score = arc.grade(prediction["proof"], puzzle, measure_cells=True)
-        guesses[name] = dict(reply=prediction["proof"], error=prediction["error"],
-                             passed=not prediction["error"] and score["passed"],
-                             dimensions_correct=not prediction["error"] and score["dimensions_correct"],
-                             cell_accuracy=0.0 if prediction["error"] else score["cell_accuracy"])
-    return guesses
-
-
-def run_arc_panel(pipeline, fields, cfg):
-    import mlx.core as mx
-    from ..model.live import Live
-
-    practice_metric = cfg.get("panel_metric") == "practice_logprob"
-    puzzles = load_arc_problems(pipeline, require_test_outputs=not practice_metric)
-    evaluation = load_arc_problems(pipeline, require_test_outputs=False, selection="evaluation_files")
-    held_out = (load_arc_problems(pipeline, require_test_outputs=False, selection="practice_log_files")
-                if practice_metric else {})
-    visible_inputs = {arc.prompt_input(puzzle) for puzzle in (*puzzles.values(), *held_out.values())}
-    if (puzzles.keys() | held_out.keys()) & evaluation.keys() or any(
-        arc.prompt_input(puzzle) in visible_inputs for puzzle in evaluation.values()
-    ):
-        raise ValueError("ARC search and final evaluation must use disjoint puzzles")
-    if practice_metric:
-        puzzles, held_out = practice_puzzles(puzzles, held_out)
-    if fields["prover_adapter"] or fields["writer_adapter"]:
-        raise ValueError("ARC panel steering requires a base model without adapters")
-    model = checkpoint_path(fields["model"], fields["revision"])
-    out = fields["out"]
-    out.mkdir(parents=True, exist_ok=True)
-    path = out / "evolution.json"
-    destination = out / "panel-instructions.npz"
-    manifest = dict(config=cfg, model=fields["model"], checkpoint=str(model), pipeline=pipeline,
-                    panel_search_version=1, evaluator=cache_scope(model, None, cfg), statements={
-                        name: hashlib.sha256(json.dumps(puzzle, sort_keys=True).encode()).hexdigest()
-                        for name, puzzle in puzzles.items()
-                    }, evaluation={
-                        name: hashlib.sha256(arc.prompt_input(puzzle).encode()).hexdigest()
-                        for name, puzzle in evaluation.items()
-                    })
-    if practice_metric:
-        manifest["practice_log"] = {name: hashlib.sha256(json.dumps(puzzle, sort_keys=True).encode()).hexdigest()
-                                    for name, puzzle in held_out.items()}
-    generations = fields["generations"]
-    with lock_run(out):
-        trace = json.loads(path.read_text()) if path.exists() else dict(version=1, manifest=manifest, problems=[])
-        if trace["manifest"] != manifest:
-            raise ValueError("ARC panel inputs or settings changed. Use a new output directory.")
-        if not path.exists():
-            if destination.exists():
-                raise ValueError("The shared instruction bank has no run manifest. Use a new output directory.")
-            atomic_trace(path, trace)
-        record = trace["problems"][0] if trace["problems"] else None
-        if record and len(record["generations"]) > generations and (not evaluation or "test_evaluation" in trace):
-            log(f"ARC panel search already complete: {path}")
-            return
-
-        live = Live(str(model))
-        if fields["require_bf16"]:
-            require_bf16(live, mx)
-        live.model.freeze()
-        live.model.eval()
-        prompt = cfg["prompts"]["prover"]
-        prefix = cfg["reply_prefix"]
-        problems = {name: arc.SteeringProblem(live, name, puzzle, prompt, prefix, measure_cells=True)
-                    for name, puzzle in puzzles.items()}
-        budgets = {name: arc_budget(puzzle, cfg) for name, puzzle in puzzles.items()}
-        if record is None:
-            if not destination.exists():
-                extraction = [
-                    arc.SteeringProblem(live, name, {"train": puzzle["train"], "test": []}, prompt, prefix)
-                    for name, puzzle in puzzles.items()
-                ]
-                bank, labels = discover_grid_role_panel(live, extraction, cfg["layers"], cfg["max_spans"])
-                if len(bank) < 2:
-                    raise ValueError("The ARC panel produced fewer than two usable instructions")
-                pending = out / "panel-instructions.pending.npz"
-                save_table(bank, pending, labels=labels)
-                pending.replace(destination)
-            bank, labels = load_table(destination, with_labels=True)
-            if practice_metric:
-                score, = score_arc_practice(live, problems, [None], {}, cfg)
-                if score["error"]:
-                    raise ValueError(score["error"])
-                baseline = score["result"]
-            else:
-                baselines = {name: problem.verify([run_proof(live, problem, {}, None, budgets[name])])[0]
-                             for name, problem in problems.items()}
-                baseline = summarize_arc_panel(baselines)
-            statement = cfg["prompts"]["panel_context"].format(size=len(problems))
-            record = initial_problem("arc-panel", statement, destination.name, dict(result=baseline, passed=False))
-            record["feature_labels"] = labels
-            trace["problems"] = [record]
-            atomic_trace(path, trace)
-            log(f"Extracted {len(bank)} shared instructions from {len(problems)} ARC puzzles · {path}")
-        else:
-            bank = load_table(destination)
-        baseline_stats = record["baseline"]["result"]["panel"]
-
-        def evaluate(codes, scales=None):
-            if practice_metric:
-                return score_arc_practice(live, problems, codes, bank, cfg, scales, baseline_stats)
-            batches = {
-                name: problem.verify(generate_rollouts(live, problem, codes, bank, budgets[name],
-                                                       cfg["batch_size"], vectorized=True, steering_scales=scales))
-                for name, problem in problems.items()
-            }
-            results = []
-            for batch in zip(*batches.values(), strict=True):
-                result = summarize_arc_panel(dict(zip(batches, batch, strict=True)), baseline_stats)
-                executed = sorted({line for row in batch for line in row["write_lines"]})
-                error = "Steering failed on every puzzle" if all(row["error"] for row in batch) else None
-                results.append(dict(result=result, passed=result["passed"], write_lines=executed, error=error))
-            return results
-
-        for number in range(len(record["generations"]), generations + 1):
-            rng = random.Random(f"{cfg['seed']}:arc-panel:{number}")
-            mx.random.seed(rng.randrange(2**32))
-            generation = advance(record, bank, live, evaluate, cfg, rng)
-            winner = next(iter(generation["survivors"]), None)
-            if practice_metric:
-                if "practice_baseline" not in trace:
-                    trace["practice_baseline"] = log_practice_guesses(live, held_out, {}, None, cfg)
-                guesses = next((item["practice_guesses"]["guesses"] for item in reversed(record["generations"][:-1])
-                                if item["practice_guesses"]["program"] == winner), None)
-                if guesses is None:
-                    if winner:
-                        source = record["individuals"][winner]["source"]
-                        guesses = log_practice_guesses(live, held_out, bank, source, cfg)
-                    else:
-                        guesses = trace["practice_baseline"]
-                generation["practice_guesses"] = dict(program=winner, guesses=guesses)
-                cells = sum(row["cell_accuracy"] for row in guesses.values()) / len(guesses)
-                dimensions = sum(row["dimensions_correct"] for row in guesses.values())
-                log(f"Generation {number} held-out practice · {cells:.1%} cells · {dimensions}/{len(guesses)} dimensions correct")
-            atomic_trace(path, trace)
-            result = record["individuals"][winner]["result"]["diagnostic"] if winner else "no valid program"
-            log(f"ARC panel generation {number} · {result} · {path}")
-        if evaluation:
-            trace["test_evaluation"] = evaluate_shared_arc_test(live, evaluation, bank, record, cfg, out, generations)
-            atomic_trace(path, trace)
-            final = trace["test_evaluation"]
-            log(f"Frozen program · {final['steered_solved']}/{final['total']} solved with steering, "
-                f"{final['baseline_solved']}/{final['total']} unsteered")
-
-
 def run(args, statements, cfg):
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     path = out / "evolution.json"
     model = checkpoint_path(args.model, getattr(args, "revision", None))
-    is_arc = cfg.get("task") == "arc"
+    adapter = adapter_for(cfg.get("task", "lean"))
+    is_arc = adapter.NAME == "arc"
     target_fitness = is_arc and cfg.get("puzzle_metric") == "target_logprob_gain"
     demonstration_credit = is_arc and (target_fitness or cfg.get("demonstration_partial_credit", False))
     test_puzzles = statements if demonstration_credit else None
     if test_puzzles is not None:
-        statements = {name: arc.demonstration_fold(puzzle) for name, puzzle in test_puzzles.items()}
-    identities = ({name: hashlib.sha256(json.dumps(puzzle, sort_keys=True).encode()).hexdigest()
-                   for name, puzzle in statements.items()} if is_arc else statements)
+        statements = adapter.search_inputs(test_puzzles)
+    identities = {name: adapter.problem_identity(problem) for name, problem in statements.items()}
     manifest = dict(search_version=SEARCH_VERSION, config=cfg, model=args.model, prover=adapter_digest(args.prover_adapter),
                     writer=adapter_digest(args.writer_adapter), features=feature_version(cfg),
-                    verifier=arc.VERIFIER_VERSION if is_arc else VERIFIER_VERSION, statements=identities)
+                    verifier=adapter.VERIFIER_VERSION, statements=identities)
     if test_puzzles is not None:
-        manifest["test_inputs"] = {name: hashlib.sha256(arc.prompt_input(puzzle).encode()).hexdigest()
-                                   for name, puzzle in test_puzzles.items()}
+        manifest["test_inputs"] = adapter.test_input_identities(test_puzzles)
     for role in ("prover", "writer"):
         expected = getattr(args, f"{role}_sha256", None)
         if expected and (manifest[role] or {}).get("adapters.safetensors") != expected:
@@ -1116,13 +690,11 @@ def run(args, statements, cfg):
             log(f"Loaded unquantized BF16 checkpoints on {mx.default_device()}")
         problems, banks, verdict_caches = {}, {}, {}
         span_features = cfg.get("feature_method") in PROMPT_EXTRACTORS
-        template = cfg.get("prompts", DEFAULT_PROMPTS)["prover"]
+        template = (cfg.get("prompts") or adapter_for("lean").DEFAULT_PROMPTS)["prover"]
         prefix = cfg.get("reply_prefix", SUFFIX)
         for name, statement in statements.items():
-            problem = (arc.SteeringProblem(prover, name, statement, template, prefix,
-                                           demonstration_credit=demonstration_credit) if is_arc
-                       else Problem(prover, name, HEADER + "\n" + statement,
-                                    prompt_template=template, reply_prefix=prefix))
+            problem = adapter.make_problem(prover, name, statement, template, prefix,
+                                           demonstration_credit=demonstration_credit)
             record = saved.get(name)
             if record is None:
                 table_path = f"features-{len(saved):04d}.npz"
@@ -1133,18 +705,14 @@ def run(args, statements, cfg):
                     feature_cache_hit = cached is not None
                     if cached is None:
                         if span_features:
-                            extraction_problem = problem
-                            if is_arc:
-                                extraction_problem = arc.SteeringProblem(
-                                    prover, name, {"train": statement["train"], "test": []}, template, prefix)
+                            extraction_problem = adapter.extraction_problem(prover, problem, statement, template, prefix)
                             feature_cache_hit = materialize_span_table(
                                 args.cache_dir, prover, extraction_problem, cfg, scope, destination)
-                        budget = arc_budget(statement, cfg) if is_arc else cfg["proof_tokens"]
+                        budget = adapter.output_budget(statement, cfg)
                         baseline = run_proof(prover, problem, {}, None, budget, capture_tokens=True)
                         problem.verify([baseline])
                         if target_fitness and not baseline["error"]:
-                            score, = score_arc_target(prover, problem, [None], {}, cfg)
-                            record_arc_target_score(baseline, score)
+                            adapter.score_baseline(prover, problem, baseline, cfg)
                         if baseline["error"]:
                             raise RuntimeError(baseline["error"])
                         if not span_features:
@@ -1205,8 +773,8 @@ def run(args, statements, cfg):
         def generate(name, codes, scales):
             problem, bank = problems[name], banks[name]
             if target_fitness:
-                return generate_arc_scored_rollouts(prover, problem, codes, bank, cfg, scales)
-            budget = arc_budget(statements[name], cfg) if is_arc else cfg["proof_tokens"]
+                return adapter.generate_scored_rollouts(prover, problem, codes, bank, cfg, scales)
+            budget = adapter.output_budget(statements[name], cfg)
             return generate_rollouts(prover, problem, codes, bank, budget, cfg["batch_size"],
                                      vectorized=True, steering_scales=scales,
                                      record_tokens=cfg.get("record_tokens", False), measure_activations=is_arc)
@@ -1214,13 +782,13 @@ def run(args, statements, cfg):
         def verify(name, rows):
             if target_fitness:
                 baseline = saved[name]["baseline"]["result"]["demonstration_logprob"]["mean"]
-                return verify_arc_scored_rollouts(problems[name], rows, baseline)
+                return adapter.verify_scored_rollouts(problems[name], rows, baseline)
             return problems[name].verify(rows, verdict_cache=verdict_caches[name])
 
         for _ in schedule([(name, work_for(name)) for name in statements], generate, verify, args.verify_workers):
             pass
         if test_puzzles is not None:
-            trace["test_evaluation"] = evaluate_arc_test(prover, test_puzzles, saved, banks, cfg, out, args.generations)
+            trace["test_evaluation"] = adapter.evaluate_test(prover, test_puzzles, saved, banks, cfg, out, args.generations)
             atomic_trace(path, trace)
             scores = trace["test_evaluation"]
             log(f"Final test grids: {scores['steered_solved']}/{scores['total']} solved with steering, "
@@ -1230,7 +798,7 @@ def run(args, statements, cfg):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, help="YAML configuration for the GA pipeline")
-    parser.add_argument("--task", choices=("lean", "arc"), help="Select a task from the YAML (default: lean)")
+    parser.add_argument("--task", choices=TASK_MODULES, help=f"Select a task (default: {DEFAULT_TASK})")
     parser.add_argument("--baseline-only", action="store_true", help="Run the unsteered ARC baseline")
     parser.add_argument("--arc-mode", choices=("activation_steering", "grid_programs"),
                         help="Choose the ARC program representation")
@@ -1240,8 +808,10 @@ def main(argv=None):
     parser.add_argument("--arc-instruction-bank", choices=("extracted", "random"),
                         help="Use extracted activation directions or their matched random control")
     parser.add_argument("--print-config", action="store_true", help="Show the resolved config and exit before loading models")
-    parser.add_argument("--problem-file", "--statement-file", dest="statement_files", action="append",
-                        help="Lean theorem file or labeled ARC JSON puzzle; may be repeated")
+    parser.add_argument("--problem-file", dest="problem_files", action="append",
+                        help="Task input file; may be repeated")
+    parser.add_argument("--statement-file", dest="statement_files", action="append",
+                        help="Legacy Lean theorem file; may be repeated")
     parser.add_argument("--out")
     parser.add_argument("--cache-dir",
                         help="Shared per-theorem feature and evaluation cache")
@@ -1264,48 +834,19 @@ def main(argv=None):
     parser.add_argument("--no-robustness", dest="robustness", action="store_false")
     overrides = vars(parser.parse_args(argv))
     try:
-        if overrides.get("arc_zip_edits") and not overrides.get("arc_staged"):
-            parser.error("--arc-zip-edits requires --arc-staged")
-        if {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged"} & overrides.keys() and overrides.get("task") != "arc":
-            parser.error("ARC mode, scope, and instruction bank options require --task arc")
+        task = select_task(overrides.get("config"), overrides)
+        overrides["task"] = task
+        if "problem_files" in overrides:
+            overrides["statement_files"] = overrides.pop("problem_files")
+        adapter = adapter_for(task)
         pipeline, run_fields, cfg = resolve_pipeline(overrides.get("config"), overrides)
-        if overrides.get("arc_staged"):
-            if (cfg.get("puzzle_metric") != "target_logprob_gain" or cfg.get("fitness_scope") == "panel"
-                    or cfg.get("arc_mode") == "grid_programs" or overrides.get("baseline_only")
-                    or cfg.get("arc_instruction_bank") == "random"):
-                parser.error("--arc-staged requires puzzle-scope ARC activation steering with extracted directions and target_logprob_gain")
-            cfg.update(staged_arc=True, grid_first=True, staged_fitness=True, staged_exploration_slots=2)
-            pipeline["fitness_scoring"]["grid_first"] = True
-            if overrides.get("arc_zip_edits"):
-                cfg["arc_zip_edits"] = True
-        if overrides.get("task") == "arc":
-            if overrides.get("print_config"):
-                print(yaml.safe_dump(pipeline, sort_keys=False), end="")
-            elif overrides.get("arc_staged"):
-                from .arc_staged import run_staged_arc
-
-                run_staged_arc(pipeline, run_fields, cfg)
-            elif overrides.get("baseline_only"):
-                print(json.dumps(run_arc_baseline(pipeline, run_fields), indent=2))
-            elif cfg.get("arc_mode") == "grid_programs":
-                run_arc_grid_programs(pipeline, run_fields, cfg)
-            elif cfg.get("fitness_scope") == "panel":
-                run_arc_panel(pipeline, run_fields, cfg)
-            else:
-                puzzles = load_arc_problems(pipeline, require_test_outputs=not (
-                    cfg.get("puzzle_metric") == "target_logprob_gain" or cfg.get("demonstration_partial_credit")))
-                run(argparse.Namespace(**run_fields, pipeline=pipeline), puzzles, cfg)
-            return
-        if overrides.get("baseline_only"):
-            parser.error("--baseline-only is currently available for --task arc")
-        statements = load_statements(Path(filename).expanduser()
-                                     for filename in pipeline["theorem_selection"]["statement_files"])
+        adapter.configure(pipeline, cfg, overrides)
+        if overrides.get("print_config"):
+            print(yaml.safe_dump(pipeline, sort_keys=False), end="")
+        else:
+            adapter.run(pipeline, run_fields, cfg, overrides)
     except (OSError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))
-    if overrides.get("print_config"):
-        print(yaml.safe_dump(pipeline, sort_keys=False), end="")
-        return
-    run(argparse.Namespace(**run_fields, pipeline=pipeline), statements, cfg)
 
 
 if __name__ == "__main__":

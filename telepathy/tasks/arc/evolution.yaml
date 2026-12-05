@@ -1,0 +1,102 @@
+checkpoints:
+  prover_adapter: null
+problem_selection:
+  files: []
+  mode: activation_steering
+  # These puzzles are only used to check the frozen winning program.
+  evaluation_files: []
+  # If empty, reserve the last file above for logging practice guesses.
+  practice_log_files: []
+prompts:
+  grid_program: |-
+    Write a single grid transformation that maps every shown input to its output.
+    Return only a JSON array of up to eight operations, applied in order.
+    An empty array copies the input. Use integer colors from 0 to 9.
+    Allowed operations:
+    {operations}
+
+    Input and output examples in scoring order:
+    {examples}
+    Earlier programs and their per-example cell accuracy (1 is exact):
+    {parents}
+    {instruction}
+  prover: |-
+    Infer the grid transformation from the demonstration pairs in "train".
+    Apply it to each input grid in "test". Return only a JSON object with an
+    "outputs" array containing exactly one output grid per entry in "test",
+    in the same order, and a "rule" string summarizing the transformation
+    in one short sentence. The "train" entries are examples only.
+    Each grid is a rectangular array of rows with integer colors from 0 to 9.
+    Grid sizes are given as [rows, columns].
+
+    {statement}
+  feedback: |-
+    Program {name}:
+    {source}
+    Puzzle response:
+    {output}
+    Exact-grid check {verdict}:
+    {diagnostic}
+  writer: |-
+    ARC-AGI puzzle:
+    {statement}
+
+    {programs}
+
+    Features: {features}
+    Use read, write, arithmetic, assignments and length-preserving list comprehensions. A write can read its own or an earlier layer.
+    {task}
+  panel_context: |-
+    Evolve a single steering program that improves Qwen's grid predictions across {size} ARC puzzles.
+    Use the shared instructions below. All puzzles use the same program.
+    For each write, use a number or compute one number per token with a comprehension.
+    For example, write("target", [0.5 * x for x in read("source")]).
+    For two reads, use for x, y in zip(read("a"), read("b")). Arithmetic goes inside
+    the comprehension. Replace example names with listed names. Do not index or use range.
+  mutation: |-
+    Revise program A to improve its ARC-AGI result. Return only SEARCH/REPLACE blocks.
+    Copy each SEARCH span exactly from program A. It must match once, and spans cannot overlap.
+    An empty REPLACE deletes the span.
+    Format:
+    <<<<<<< SEARCH
+    old lines
+    =======
+    new lines
+    >>>>>>> REPLACE
+instruction_extraction:
+  implementation: grid_role_contrasts
+  bank: extracted
+  try_unused_instructions: true
+  scope: panel
+  layers: [6, 12, 18, 24]
+  max_spans: 4
+  features_per_layer: 4
+feature_cache:
+  cache_dir: runs/arc-cache
+solver_generation:
+  tokens: 384
+  # A full 30×30 grid needs about 1,800 Qwen tokens before formatting.
+  tokens_per_test_grid: 2304
+  batch_size: 4
+  reply_prefix: ""
+verification:
+  verify_workers: 2
+writer_context:
+  program_tokens: 512
+  solution_context_chars: 600
+  diagnostic_context_chars: 450
+fitness_scoring:
+  scope: panel
+  panel_metric: practice_logprob
+  # With puzzle scope, hold out the last demonstration for the task's own program.
+  # Fitness is steered minus unsteered mean log P(correct output token), in nats per token.
+  # Condition both scores on the retained demonstrations, the held-out input, the same
+  # JSON prefix, and the preceding correct output tokens. The original test stays separate.
+  # Higher likelihood wins. Generated exact match and cell accuracy break ties.
+  # Set grid_matches to use the grid-based scoring instead.
+  puzzle_metric: target_logprob_gain
+  grid_first: false
+  # These bonuses and penalties apply only to grid-based scoring.
+  state_novelty_weight: 0.25
+  reasoning_diversity_weight: 1.0
+  unchanged_solution_cost: 0.05

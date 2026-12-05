@@ -1,4 +1,4 @@
-# The Lean fine-tune (finetune/train.py). Data: finetune/lean_data.py.
+# Lean LoRA fine-tuning configuration. Prepare the examples with data.py.
 model: mlx-community/Qwen3-8B-4bit
 data: runs/ft_lean/data
 adapter_path: runs/ft_lean/adapters

@@ -32,16 +32,16 @@ def test_aliases_cannot_cross_instruction_and_rollout_splits():
 
 
 def test_inert_program_cannot_receive_credit_for_plain_proof(monkeypatch):
-    from telepathy.finetune import proof_execution
-    pr = SimpleNamespace(name="p", ids=[1], first=0, prefix="")
+    from telepathy.finetune import rollout
+    pr = SimpleNamespace(name="p", ids=[1], first=0, prefix="", parse_reply=str)
 
     def generate(*args, stats, **kwargs):
         stats.update(tokens=3, applied=False)
         return "trivial", []
 
-    monkeypatch.setattr(proof_execution, "generate", generate)
-    assert proof_execution.run_proof(None, pr, {}, "x = 1", 10)["error"]
-    assert proof_execution.run_proof(None, pr, {}, None, 10)["error"] is None
+    monkeypatch.setattr(rollout, "generate", generate)
+    assert rollout.run_proof(None, pr, {}, "x = 1", 10)["error"]
+    assert rollout.run_proof(None, pr, {}, None, 10)["error"] is None
 
 
 def test_family_ignores_comments_and_local_claim_names():

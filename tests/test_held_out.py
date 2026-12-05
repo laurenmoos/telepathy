@@ -1,7 +1,7 @@
 import json
 
 from telepathy.finetune import lean_data
-from telepathy.setup.settings import settings
+from telepathy.tasks.lean.settings import settings
 
 
 def test_workbook_partitions_exclude_aliases(monkeypatch, tmp_path):

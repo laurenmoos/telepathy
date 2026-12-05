@@ -4,223 +4,21 @@ checkpoints:
   model: mlx-community/Qwen3-8B-4bit
   writer_adapter: null
 
-tasks:
-  # Keep the {placeholders} in the solver and writer templates.
-  # Use {{ and }} for literal braces in those two templates.
-  lean:
-    checkpoints:
-      prover_adapter: runs/ft_lean/step-250
-
-    problem_selection:
-      # The same panel is used for the initial instruction trials and every generation.
-      # MiniF2F test statements are from yangky11/miniF2F-lean4, commit 5746b7d6.
-      files:
-        - examples/steering/workbook_49349.lean
-        - examples/steering/minif2f/mathd_algebra_33.lean
-        - examples/steering/minif2f/mathd_algebra_44.lean
-        - examples/steering/minif2f/mathd_algebra_141.lean
-        - examples/steering/minif2f/mathd_algebra_156.lean
-        - examples/steering/minif2f/mathd_algebra_209.lean
-        - examples/steering/minif2f/mathd_algebra_419.lean
-        - examples/steering/minif2f/mathd_numbertheory_3.lean
-        - examples/steering/minif2f/mathd_numbertheory_12.lean
-        - examples/steering/minif2f/mathd_numbertheory_237.lean
-        - examples/steering/minif2f/mathd_numbertheory_299.lean
-        - examples/steering/minif2f/mathd_numbertheory_345.lean
-        - examples/steering/minif2f/mathd_numbertheory_353.lean
-        - examples/steering/minif2f/mathd_numbertheory_447.lean
-        - examples/steering/minif2f/amc12b_2020_p2.lean
-        - examples/steering/minif2f/aime_1983_p1.lean
-
-    prompts:
-      construct: &construct_prompt |-
-        Write a short activation-steering program in one or two statements. It changes model activations while the solver answers the puzzle.
-        Use only assignments to token vectors and top-level write calls. Include at least one write.
-        read("feature") returns a token vector. write("feature", amount) accepts a scalar or a token vector.
-        Copy exact quoted feature names from the list, including @layer. Read from the write layer or an earlier layer.
-        For token-dependent amounts use a length-preserving list comprehension with arithmetic (+, -, *, /) or comparisons.
-        Choose the features and amounts yourself. Return only code, with no comments, functions, loops, or bitwise operators.
-      prover: |-
-        Complete this Lean 4 proof (Mathlib is imported). Think about the math first. Then reply
-        with only the tactics that come after ":= by", in one ```lean block.
-
-        Write Lean 4, not Lean 3:
-        - one tactic per line; no commas between tactics
-        - obtain ⟨a, b⟩ := h  (not: cases h with a b)
-        - fun x => ...  (not: λ x, ...)
-        - have h : P := by tactic
-        - sums are written ∑ k ∈ Finset.range n, f k  (not: ∑ k in ...)
-        Use the hypothesis names given in the statement (like h₀, h₁).
-        Prefer tactics that do the algebra themselves: norm_num, linarith, nlinarith [sq_nonneg (x - y)],
-        omega, ring_nf, field_simp, positivity, decide, simp. Use rw only with an equation whose left side
-        appears exactly in the goal.
-        If you need a Mathlib lemma but are not sure of its exact name, write exact? at that step:
-        Lean searches for a lemma that closes the goal.
-
-        ```lean
-        {statement}
-        ```
-      feedback: |-
-        Program {name}:
-        {source}
-        Proof it produced:
-        {output}
-        Lean {verdict}:
-        {diagnostic}
-      writer: |-
-        Lean theorem:
-        {statement}
-
-        {programs}
-
-        Features: {features}
-        Use read, write, arithmetic, assignments and length-preserving list comprehensions. A write can read its own or an earlier layer.
-        {task}
-      mutation: |-
-        Revise program A to improve its Lean result. Return only SEARCH/REPLACE blocks. Copy each SEARCH span exactly from program A. It must match once, and spans cannot overlap. An empty REPLACE deletes the span.
-        Format:
-        <<<<<<< SEARCH
-        old lines
-        =======
-        new lines
-        >>>>>>> REPLACE
-      crossover: &crossover |-
-        Merge these two programs into one. If they write different features, keep a write target from each program in the result. Return the complete merged Python program in one code block.
-        To route between parents, use complementary per-token amounts, not an if statement. Example:
-        gate = [x > 0 for x in read('context')]
-        write('A', [1.0 if flag else 0 for flag in gate])
-        write('B', [0 if flag else 1.0 for flag in gate])
-        Replace the example names with listed features. Read the gate at or before both write layers.
-
-    instruction_extraction:
-      implementation: theorem_spans
-      layers: [6, 12, 18, 24]
-      max_spans: 4
-      features_per_layer: 4
-    feature_cache:
-      cache_dir: runs/theorem-cache
-
-    solver_generation:
-      tokens: 384
-      batch_size: 4
-      reply_prefix: "```lean\n"
-    verification:
-      verify_workers: 2
-    writer_context:
-      program_tokens: 256
-      solution_context_chars: 600
-      diagnostic_context_chars: 450
-    fitness_scoring:
-      state_novelty_weight: 0.25
-      reasoning_diversity_weight: 1.0
-      unchanged_solution_cost: 0.05
-
-  # Set files to labeled ARC-AGI puzzle JSONs.
-  arc:
-    checkpoints:
-      prover_adapter: null
-    problem_selection:
-      files: []
-      mode: activation_steering
-      # These puzzles are only used to check the frozen winning program.
-      evaluation_files: []
-      # If empty, reserve the last file above for logging practice guesses.
-      practice_log_files: []
-    prompts:
-      construct: *construct_prompt
-      grid_program: |-
-        Write a single grid transformation that maps every shown input to its output.
-        Return only a JSON array of up to eight operations, applied in order.
-        An empty array copies the input. Use integer colors from 0 to 9.
-        Allowed operations:
-        {operations}
-
-        Input and output examples in scoring order:
-        {examples}
-        Earlier programs and their per-example cell accuracy (1 is exact):
-        {parents}
-        {instruction}
-      prover: |-
-        Infer the grid transformation from the demonstration pairs in "train".
-        Apply it to each input grid in "test". Return only a JSON object with an
-        "outputs" array containing exactly one output grid per entry in "test",
-        in the same order, and a "rule" string summarizing the transformation
-        in one short sentence. The "train" entries are examples only.
-        Each grid is a rectangular array of rows with integer colors from 0 to 9.
-        Grid sizes are given as [rows, columns].
-
-        {statement}
-      feedback: |-
-        Program {name}:
-        {source}
-        Puzzle response:
-        {output}
-        Exact-grid check {verdict}:
-        {diagnostic}
-      writer: |-
-        ARC-AGI puzzle:
-        {statement}
-
-        {programs}
-
-        Features: {features}
-        Use read, write, arithmetic, assignments and length-preserving list comprehensions. A write can read its own or an earlier layer.
-        {task}
-      panel_context: |-
-        Evolve a single steering program that improves Qwen's grid predictions across {size} ARC puzzles.
-        Use the shared instructions below. All puzzles use the same program.
-        For each write, use a number or compute one number per token with a comprehension.
-        For example, write("target", [0.5 * x for x in read("source")]).
-        For two reads, use for x, y in zip(read("a"), read("b")). Arithmetic goes inside
-        the comprehension. Replace example names with listed names. Do not index or use range.
-      mutation: |-
-        Revise program A to improve its ARC-AGI result. Return only SEARCH/REPLACE blocks.
-        Copy each SEARCH span exactly from program A. It must match once, and spans cannot overlap.
-        An empty REPLACE deletes the span.
-        Format:
-        <<<<<<< SEARCH
-        old lines
-        =======
-        new lines
-        >>>>>>> REPLACE
-      crossover: *crossover
-    instruction_extraction:
-      implementation: grid_role_contrasts
-      bank: extracted
-      try_unused_instructions: true
-      scope: panel
-      layers: [6, 12, 18, 24]
-      max_spans: 4
-      features_per_layer: 4
-    feature_cache:
-      cache_dir: runs/arc-cache
-    solver_generation:
-      tokens: 384
-      # A full 30×30 grid needs about 1,800 Qwen tokens before formatting.
-      tokens_per_test_grid: 2304
-      batch_size: 4
-      reply_prefix: ""
-    verification:
-      verify_workers: 2
-    writer_context:
-      program_tokens: 512
-      solution_context_chars: 600
-      diagnostic_context_chars: 450
-    fitness_scoring:
-      scope: panel
-      panel_metric: practice_logprob
-      # With puzzle scope, hold out the last demonstration for the task's own program.
-      # Fitness is steered minus unsteered mean log P(correct output token), in nats per token.
-      # Condition both scores on the retained demonstrations, the held-out input, the same
-      # JSON prefix, and the preceding correct output tokens. The original test stays separate.
-      # Higher likelihood wins. Generated exact match and cell accuracy break ties.
-      # Set grid_matches to use the grid-based scoring instead.
-      puzzle_metric: target_logprob_gain
-      grid_first: false
-      # These bonuses and penalties apply only to grid-based scoring.
-      state_novelty_weight: 0.25
-      reasoning_diversity_weight: 1.0
-      unchanged_solution_cost: 0.05
+prompts:
+  construct: |-
+    Write a short activation-steering program in one or two statements. It changes model activations while the solver answers the puzzle.
+    Use only assignments to token vectors and top-level write calls. Include at least one write.
+    read("feature") returns a token vector. write("feature", amount) accepts a scalar or a token vector.
+    Copy exact quoted feature names from the list, including @layer. Read from the write layer or an earlier layer.
+    For token-dependent amounts use a length-preserving list comprehension with arithmetic (+, -, *, /) or comparisons.
+    Choose the features and amounts yourself. Return only code, with no comments, functions, loops, or bitwise operators.
+  crossover: |-
+    Merge these two programs into one. If they write different features, keep a write target from each program in the result. Return the complete merged Python program in one code block.
+    To route between parents, use complementary per-token amounts, not an if statement. Example:
+    gate = [x > 0 for x in read('context')]
+    write('A', [1.0 if flag else 0 for flag in gate])
+    write('B', [0 if flag else 1.0 for flag in gate])
+    Replace the example names with listed features. Read the gate at or before both write layers.
 
 # Shared search settings
 one_shot_baseline:
@@ -228,9 +26,6 @@ one_shot_baseline:
 evaluation_cache:
   reuse_evaluations: true
 
-# Candidate generation. instruction_set applies to the legacy Lean runner.
-instruction_set:
-  instruction_count: 6
 parent_selection:
   implementation: best_with_diverse_partner
 writer_context:

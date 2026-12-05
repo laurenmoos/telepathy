@@ -1,17 +1,9 @@
-"""Persist theorem-local activation directions and build the prover prompt."""
+"""Persist activation directions and tokenize solver prompts."""
 import json
 import os
 from pathlib import Path
 
 import numpy as np
-
-from ..programs.tokens import SUFFIX
-from ..tasks.lean import task as lean
-
-def view_of(live, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=SUFFIX):
-    """The task prompt with thinking off, up to "```lean\\n", as a View; and the problem's first position."""
-    task_prompt, part = lean.prompt(statement, template=prompt_template)
-    return prompt_view(live, task_prompt, part, reply_prefix)
 
 
 def prompt_view(live, task_prompt, part, reply_prefix):
