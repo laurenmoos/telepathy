@@ -3,20 +3,21 @@ import re
 
 from ...instructions.table import prompt_view
 from ...programs.grade import names, uncomment
-from ...programs.tokens import SUFFIX
+
 from . import task as lean
 from .approach import signature
+from .prompts import REPLY_PREFIX
 from .verify import check_many, statement_of
 
 
-def view_of(live, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=SUFFIX):
+def view_of(live, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=REPLY_PREFIX):
     """The task prompt with thinking off, up to "```lean\\n", as a View; and the problem's first position."""
     task_prompt, part = lean.prompt(statement, template=prompt_template)
     return prompt_view(live, task_prompt, part, reply_prefix)
 
 
 class Problem:
-    def __init__(self, prover, name, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=SUFFIX):
+    def __init__(self, prover, name, statement, *, prompt_template=lean.TASK_PROMPT, reply_prefix=REPLY_PREFIX):
         self.name = name
         self.thm = statement[statement.index("theorem"):].strip()
         self.statement = self.thm

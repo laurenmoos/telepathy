@@ -1,4 +1,4 @@
-"""Serve a read-only dashboard for an evolution.json trace or a labeled demo."""
+"""Serve a read-only dashboard for an evolution.json trace."""
 
 import argparse
 from collections import defaultdict
@@ -199,14 +199,12 @@ def snapshot(path: Path, arc_demo_dir: Path | None = None) -> dict:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    source = parser.add_mutually_exclusive_group(required=True)
-    source.add_argument("trace", nargs="?", type=Path, help="Path to evolution.json")
-    source.add_argument("--demo", action="store_true", help="Display illustrative data")
+    parser.add_argument("trace", type=Path, help="Path to evolution.json")
     parser.add_argument("--port", type=int, default=8766, help="Local port (default: 8766)")
     parser.add_argument("--arc-demo-dir", type=Path, help="Directory containing the original ARC puzzle JSON files")
     args = parser.parse_args()
     directory = Path(__file__).parent
-    path = directory / "evolution_demo.json" if args.demo else args.trace.resolve()
+    path = args.trace.resolve()
     page = (directory / "evolution_dashboard.html").read_text(encoding="utf-8")
     serve_page(page, lambda: snapshot(path, args.arc_demo_dir), args.port, "Telepathy Evolution")
 

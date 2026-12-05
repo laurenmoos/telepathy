@@ -5,7 +5,7 @@ from pathlib import Path
 
 from ...finetune.theorem_cache import file_digest
 from .features import discover_spans, discover_theorem
-from .prompts import DEFAULT_PROMPTS
+from .prompts import DEFAULT_PROMPTS, REPLY_PREFIX
 from .proof_execution import Problem, load_statements
 from .settings import read_settings
 from .verify import HEADER, ROOT, VERIFIER_VERSION

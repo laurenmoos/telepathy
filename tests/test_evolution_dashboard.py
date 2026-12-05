@@ -93,7 +93,7 @@ def test_dashboard_distinguishes_imported_proofs_from_new_solves(tmp_path):
 
 
 def test_evolution_snapshot_shows_applied_changes_for_old_traces():
-    data = snapshot(Path(__file__).resolve().parents[1] / "telepathy/eval/evolution_demo.json")
+    data = snapshot(Path(__file__).with_name("fixtures") / "legacy_lean_evolution.json")
     proposal = data["problems"][0]["generations"][-1]["proposals"][0]
     assert "output" not in proposal
     against_a, against_b = proposal["changes"]

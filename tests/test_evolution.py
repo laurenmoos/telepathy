@@ -622,7 +622,8 @@ def test_arc_steering_records_a_solved_puzzle_without_lean(tmp_path, monkeypatch
     from types import ModuleType
 
     from telepathy.eval.evolution_dashboard import snapshot
-    from telepathy.finetune import proof_execution, rollout
+    from telepathy.finetune import rollout
+    from telepathy.tasks.lean import proof_execution
     from telepathy.tasks.arc import adapter, features
     from telepathy.tasks.lean import features as lean_features
     from telepathy.model import live

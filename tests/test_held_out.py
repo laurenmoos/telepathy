@@ -1,6 +1,6 @@
 import json
 
-from telepathy.finetune import lean_data
+from telepathy.tasks.lean import data as lean_data
 from telepathy.tasks.lean.settings import settings
 
 

@@ -126,9 +126,8 @@ The CUDA deployment used `mlx[cuda12]==0.32.5` and `mlx-lm==0.32.2` with
 NumPy and PyYAML.
 
 The dashboard shows aggregate fitness by generation across the theorem panel.
-The trace records individual proposals and Lean feedback. Use
-`python3 -m telepathy.eval.evolution_dashboard --demo --port 0` for an
-illustrative trace. For details, see the [search and trace guide](docs/funsearch-handoff.md).
+The trace records individual proposals and Lean feedback. View a saved trace with
+`python3 -m telepathy.eval.evolution_dashboard runs/evolution-lean/evolution.json`.
 
 ## Steering programs
 

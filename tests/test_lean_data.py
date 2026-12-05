@@ -2,7 +2,7 @@ import os
 
 import pytest
 
-from telepathy.finetune.lean_data import candidates, norm, record
+from telepathy.tasks.lean.data import candidates, norm, record
 
 
 @pytest.fixture(scope="module")

@@ -1,6 +1,8 @@
 """Historical Lean prompts used to identify saved runs."""
 from .task import TASK_PROMPT
 
+REPLY_PREFIX = "```lean\n"
+
 
 # Preserve the original prompt identity for existing runs and caches.
 DEFAULT_PROMPTS = {

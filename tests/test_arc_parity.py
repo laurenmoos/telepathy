@@ -1,4 +1,4 @@
-from telepathy.eval import arc_parity
+from telepathy.tasks.arc import parity
 
 
 def test_replay_preserves_the_original_batch_and_skips_cached_proposals():
@@ -13,7 +13,7 @@ def test_replay_preserves_the_original_batch_and_skips_cached_proposals():
         ],
         "individuals": {key: {"source": key} for key in ("p1", "p2", "p3")},
     }
-    assert list(arc_parity.candidate_batches(problem, 0)) == [(0, ["p2", "p1"], ["p2", "p1"])]
+    assert list(parity.candidate_batches(problem, 0)) == [(0, ["p2", "p1"], ["p2", "p1"])]
 
 
 def test_replay_reports_grid_token_and_likelihood_differences_separately():
@@ -23,7 +23,7 @@ def test_replay_reports_grid_token_and_likelihood_differences_separately():
 
     reference = scored("[[[1]]]", [4, 5, 9], 0.25)
     trial = scored("[[[1]]]", [4, 7, 9], 0.375)
-    comparison = arc_parity.compare_scores(reference, trial)
+    comparison = parity.compare_scores(reference, trial)
     assert comparison["same_grid"] is True
     assert comparison["first_token_difference"] == 1
     assert comparison["logprob_gain_delta"] == 0.125

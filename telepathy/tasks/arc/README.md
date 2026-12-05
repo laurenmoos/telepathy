@@ -84,6 +84,6 @@ The run directory contains the evolution trace and final predictions.
 To compare Metal and CUDA, replay the same trace and its saved instruction bank on the other device. Replay preserves candidate source, order, and batch size, and compares generated grids, recorded tokens, and target likelihood. The original search trace stays available as the reference.
 
 ```sh
-python -m telepathy.eval.arc_parity runs/arc-example/evolution.json arc-example.json \
+python -m telepathy.tasks.arc.parity runs/arc-example/evolution.json arc-example.json \
   --through 2 --out runs/arc-example/parity.json
 ```

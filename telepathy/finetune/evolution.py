@@ -20,7 +20,6 @@ import yaml
 
 from ..instructions.table import load_table, save_table
 from ..programs.grade import line_diff, proof_delta, proof_key
-from ..programs.tokens import SUFFIX
 from ..programs.vector import compile_program
 from ..log import log
 from ..tasks import DEFAULT_TASK, TASK_MODULES, adapter_for
@@ -545,6 +544,12 @@ def feature_version(cfg):
     return adapter_for(cfg.get("task", "lean")).feature_version(cfg)
 
 
+def reply_prefix(cfg):
+    if "reply_prefix" in cfg:
+        return cfg["reply_prefix"]
+    return adapter_for("lean").REPLY_PREFIX
+
+
 def cache_scope(model, adapter, cfg):
     import mlx.core as mx
 
@@ -580,7 +585,7 @@ def cache_scope(model, adapter, cfg):
             settings["random_instruction_seed"] = cfg["seed"]
     return dict(model=str(model), weights=weights, model_metadata=metadata, adapter=adapter,
                 evaluation=settings, fitness_version=FITNESS_VERSION,
-                feature_version=feature_version(cfg), prompt=prover_prompt + cfg.get("reply_prefix", SUFFIX),
+                feature_version=feature_version(cfg), prompt=prover_prompt + reply_prefix(cfg),
                 cap=CAP, strength_scales=list(STRENGTH_SCALES),
                 unchanged_proof_cost=cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST),
                 backend=[platform.system(), platform.machine(), str(mx.default_device()), version("mlx"), version("mlx-lm"),
@@ -691,7 +696,7 @@ def run(args, statements, cfg):
         problems, banks, verdict_caches = {}, {}, {}
         span_features = cfg.get("feature_method") in PROMPT_EXTRACTORS
         template = (cfg.get("prompts") or adapter_for("lean").DEFAULT_PROMPTS)["prover"]
-        prefix = cfg.get("reply_prefix", SUFFIX)
+        prefix = reply_prefix(cfg)
         for name, statement in statements.items():
             problem = adapter.make_problem(prover, name, statement, template, prefix,
                                            demonstration_credit=demonstration_credit)

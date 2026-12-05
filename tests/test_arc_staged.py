@@ -1,4 +1,4 @@
-from telepathy.finetune.arc_staged import (
+from telepathy.tasks.arc.staged import (
     IsolatedCopyProblem, continue_stages, is_identity_baseline, isolated_prompt, reuse_metrics, reuse_rank, stage_tasks,
 )
 from telepathy.finetune.evolution import staged_grid_fitness, survivors

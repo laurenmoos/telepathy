@@ -6,15 +6,15 @@ from itertools import zip_longest
 import json
 from pathlib import Path
 
-from ..finetune.evolution import cache_scope, checkpoint_path
-from ..finetune.rollout import run_proof
-from ..finetune.theorem_cache import atomic_trace, file_digest
-from ..instructions.table import load_table
-from ..tasks.arc.search import (
+from ...finetune.evolution import cache_scope, checkpoint_path
+from ...finetune.rollout import run_proof
+from ...finetune.theorem_cache import atomic_trace, file_digest
+from ...instructions.table import load_table
+from .search import (
     arc_budget, generate_arc_scored_rollouts, record_arc_target_score, score_arc_target,
     verify_arc_scored_rollouts,
 )
-from ..tasks.arc import task as arc
+from . import task as arc
 
 
 def candidate_batches(record, through=None):
@@ -66,7 +66,7 @@ def replay(trace_path, puzzle_path, model=None, through=None):
     bank_path = trace_path.parent / record["feature_table"]
     bank = load_table(bank_path)
 
-    from ..model.live import Live
+    from ...model.live import Live
 
     live = Live(str(checkpoint))
     live.model.freeze()

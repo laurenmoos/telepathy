@@ -1,6 +1,5 @@
 {
   "version": 1,
-  "demo": true,
   "problems": [
     {
       "id": "example_square_nonnegative",

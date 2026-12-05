@@ -7,7 +7,6 @@ from string import Formatter
 
 import yaml
 
-from ..programs.tokens import SUFFIX
 from ..tasks import DEFAULT_TASK, TASK_MODULES, adapter_for
 
 
@@ -319,7 +318,7 @@ def resolve_pipeline(path, overrides):
                 cfg["try_unused_instructions"] = True
         cfg["task"] = task
         pipeline.pop("instruction_set", None)
-    if task != "lean" or values["reply_prefix"] != SUFFIX:
+    if task != "lean" or values["reply_prefix"] != adapter.REPLY_PREFIX:
         cfg["reply_prefix"] = values["reply_prefix"]
     cfg.update({key: values[key] for key, default in OPTIONAL_SEARCH_FIELDS.items()
                 if values.get(key, default) != default})
