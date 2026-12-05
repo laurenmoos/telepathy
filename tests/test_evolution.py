@@ -368,6 +368,25 @@ def test_arc_evolution_mutates_one_write_and_crosses_both_parents_without_writer
     assert all(op.amount.reads for op in child)
 
 
+def test_arc_grid_first_ranks_match_accuracy_and_then_likelihood(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text("fitness_scoring:\n  grid_first: true\n")
+    _, _, cfg = resolve_pipeline(config, {"task": "arc", "arc_scope": "puzzle", "statement_files": ["puzzle.json"]})
+    assert cfg["puzzle_metric"] == "target_logprob_gain"
+    assert cfg["grid_first"]
+
+    def candidate(exact, accuracy, gain):
+        return {"result": {"passed": exact, "demonstration_accuracy": accuracy,
+                           "demonstration_logprob": {"gain": gain}},
+                "fitness": gain, "active_writes": [], "error": None}
+
+    entries = {"wrong": candidate(False, 0, 0.8), "partial_low": candidate(False, 0.5, 0.1),
+               "partial_high": candidate(False, 0.5, 0.2), "exact": candidate(True, 1, -0.1)}
+    assert evolution.survivors(entries, entries, 4, grid_first=True) == [
+        "exact", "partial_high", "partial_low", "wrong"]
+    assert evolution.survivors(entries, entries, 4)[0] == "wrong"
+
+
 def test_arc_instruction_mutation_changes_a_single_compiled_write():
     from telepathy.finetune.program_search import instruction_mutations
 

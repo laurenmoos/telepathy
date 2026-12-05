@@ -2,11 +2,13 @@
 
 import argparse
 from collections import defaultdict
+import hashlib
 import json
 from pathlib import Path
 from statistics import fmean, median
 
 from ..programs.grade import line_diff, proof_delta
+from ..tasks.arc.task import demonstration_fold, is_grid, load_problem, prompt_input
 from .local_dashboard import serve_page
 
 
@@ -83,12 +85,49 @@ def practice_arc_panel(trace, record, count):
     return panel
 
 
-def snapshot(path: Path) -> dict:
+def arc_examples(problem, manifest, puzzle_dir, trace_dir, evaluation):
+    name = problem["id"]
+    if Path(name).name != name:
+        return
+    try:
+        puzzle = load_problem(puzzle_dir / f"{name}.json", require_test_outputs=False)
+        fold = demonstration_fold(puzzle)
+    except (OSError, ValueError):
+        return
+    if prompt_input(fold) != problem.get("statement"):
+        return
+    problem["demonstrations"] = fold["train"]
+    problem["practice_demo"] = fold["test"][0]
+    fingerprint = hashlib.sha256(prompt_input(puzzle).encode()).hexdigest()
+    if fingerprint != manifest.get("test_inputs", {}).get(name):
+        return
+    real_test = {"examples": puzzle["test"]}
+    problem["real_test"] = real_test
+    generation = evaluation.get("generation")
+    if type(generation) is not int or generation < 0:
+        return
+    filename = f"predictions-generation-{generation}.json"
+    if evaluation.get("predictions") != filename:
+        return
+    try:
+        prediction = json.loads((trace_dir / filename).read_text(encoding="utf-8"))[name]
+        reply = prediction["steered"]["proof"]
+        answer = json.loads(reply)
+        grids = answer.get("outputs") if isinstance(answer, dict) else answer
+    except (OSError, ValueError, KeyError, TypeError):
+        return
+    if isinstance(grids, list) and len(grids) == len(puzzle["test"]) and all(map(is_grid, grids)):
+        real_test.update(generation=generation, program=prediction.get("program"), guesses=grids)
+
+
+def snapshot(path: Path, arc_demo_dir: Path | None = None) -> dict:
     try:
         trace = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(trace, dict) or trace.get("version") != 1 or not isinstance(trace.get("problems"), list):
             raise ValueError("Expected a version 1 evolution trace.")
-        if trace.get("manifest", {}).get("config", {}).get("fitness_scope") == "panel":
+        manifest = trace.get("manifest", {})
+        config = manifest.get("config", {})
+        if config.get("fitness_scope") == "panel":
             return {**trace, "status": "ready", "panel": shared_arc_panel(trace)}
         panel_generations = defaultdict(list)
         newly_cracked = defaultdict(list)
@@ -96,6 +135,10 @@ def snapshot(path: Path) -> dict:
         baselines = []
         grid_search = trace.get("manifest", {}).get("config", {}).get("arc_mode") == "grid_programs"
         for problem in trace["problems"]:
+            if arc_demo_dir and config.get("task") == "arc" and (
+                config.get("puzzle_metric") == "target_logprob_gain" or config.get("demonstration_partial_credit")
+            ):
+                arc_examples(problem, manifest, arc_demo_dir, path.parent, trace.get("test_evaluation", {}))
             individuals = problem["individuals"]
             baseline = problem.get("baseline", {}).get("passed")
             baselines.append(baseline)
@@ -160,11 +203,12 @@ def main() -> None:
     source.add_argument("trace", nargs="?", type=Path, help="Path to evolution.json")
     source.add_argument("--demo", action="store_true", help="Display illustrative data")
     parser.add_argument("--port", type=int, default=8766, help="Local port (default: 8766)")
+    parser.add_argument("--arc-demo-dir", type=Path, help="Directory containing the original ARC puzzle JSON files")
     args = parser.parse_args()
     directory = Path(__file__).parent
     path = directory / "evolution_demo.json" if args.demo else args.trace.resolve()
     page = (directory / "evolution_dashboard.html").read_text(encoding="utf-8")
-    serve_page(page, lambda: snapshot(path), args.port, "Telepathy Evolution")
+    serve_page(page, lambda: snapshot(path, args.arc_demo_dir), args.port, "Telepathy Evolution")
 
 
 if __name__ == "__main__":

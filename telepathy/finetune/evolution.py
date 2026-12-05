@@ -118,14 +118,19 @@ def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_co
     return entry
 
 
-def rank(entry):
+def rank(entry, *, grid_first=False):
     result = result_of(entry)
+    if "staged_fitness" in entry:
+        score = entry["staged_fitness"]
+        return result["passed"], score["cell_gain"], score["changed"], entry["fitness"], len(entry["active_writes"])
     if "panel" in result:
         panel = result["panel"]
         if "logprob_gain" in panel:
             return panel["logprob_gain"], len(entry["active_writes"])
         return panel["net_exact"], panel["partial_gain"], len(entry["active_writes"])
     if "demonstration_logprob" in result:
+        if grid_first:
+            return result["passed"], result["demonstration_accuracy"], entry["fitness"], len(entry["active_writes"])
         return entry["fitness"], result["passed"], result["demonstration_accuracy"], len(entry["active_writes"])
     if "demonstration_accuracy" in result:
         return result["passed"], result["demonstration_accuracy"], entry["fitness"], len(entry["active_writes"])
@@ -145,13 +150,40 @@ def state_novelty(state, references, embed):
 proof_novelty = state_novelty  # Historical name used by callers.
 
 
-def survivors(cache, keys, width):
-    return sorted((key for key in keys if not cache[key]["error"]),
-                  key=lambda key: rank(cache[key]), reverse=True)[:width]
+def staged_grid_fitness(entry, baseline):
+    result, reference = result_of(entry), result_of(baseline)
+    return {
+        "changed": bool(not entry["error"] and entry["active_writes"] and result["state"]
+                        and result["state"] != reference["state"]),
+        "cell_gain": result.get("demonstration_accuracy", 0.0) - reference.get("demonstration_accuracy", 0.0),
+    }
 
 
-def choose_partner(cache, population, starter, rng):
-    ranked = sorted((key for key in population if key != starter), key=lambda key: rank(cache[key]), reverse=True)
+def survivors(cache, keys, width, *, grid_first=False, exploration_slots=0):
+    ordered = sorted((key for key in keys if not cache[key]["error"]),
+                     key=lambda key: rank(cache[key], grid_first=grid_first), reverse=True)
+    if not exploration_slots or width < 2 or not ordered:
+        return ordered[:width]
+    # Keep the top-ranked program and reserve at most two other slots for distinct
+    # output changes that did not improve accuracy over the unsteered baseline.
+    explored = {result_of(cache[ordered[0]])["state"]}
+    reserved = set()
+    for key in ordered[1:]:
+        result = result_of(cache[key])
+        score = cache[key].get("staged_fitness", {})
+        if score.get("changed") and score["cell_gain"] == 0 and not result["passed"] and result["state"] not in explored:
+            reserved.add(key)
+            explored.add(result["state"])
+            if len(reserved) >= min(exploration_slots, width - 1):
+                break
+    ranked = [key for key in ordered if key not in reserved][:width - len(reserved)]
+    chosen = set(ranked) | reserved
+    return [key for key in ordered if key in chosen]
+
+
+def choose_partner(cache, population, starter, rng, *, grid_first=False):
+    ranked = sorted((key for key in population if key != starter),
+                    key=lambda key: rank(cache[key], grid_first=grid_first), reverse=True)
     return rng.choices(ranked, weights=[1 / (i + 1) for i in range(len(ranked))])[0] if ranked else None
 
 
@@ -283,7 +315,10 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                    diagnostic_chars=cfg.get("diagnostic_context_chars", 450),
                    feature_labels=problem.get("feature_labels"),
                    prompts=cfg.get("prompts", DEFAULT_PROMPTS))
-    if starter is None and constructs_programs:
+    if previous is None and problem.get("seed_programs"):
+        for source in problem["seed_programs"]:
+            propose(source, "edit_seed", [])
+    elif starter is None and constructs_programs:
         prompt = prompt_ids(writer, problem["statement"], bank, **context)
         requests = [("construct", [], prompt)] * (cfg["mutations"] + cfg["crossovers"])
     elif starter is None:
@@ -294,7 +329,7 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                 if len(proposals) == cfg["seed_count"]:
                     break
     else:
-        partner = choose_partner(cache, pool, starter, rng)
+        partner = choose_partner(cache, pool, starter, rng, grid_first=cfg.get("grid_first", False))
         if partner is None and constructs_programs:
             if cfg["crossovers"]:
                 prompt = prompt_ids(writer, problem["statement"], bank, **context)
@@ -406,6 +441,8 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
         entry = individual(source, row, bank, source in stable, unchanged_writes,
                            cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST),
                            novelty_reward=novelty_reward, reasoning_reward=reasoning_reward)
+        if cfg.get("staged_fitness"):
+            entry["staged_fitness"] = staged_grid_fitness(entry, baseline)
         if "proof_token_ids" in row:
             entry["proof_token_ids"] = row["proof_token_ids"]
             entry["proof_stop_token"] = row["proof_stop_token"]
@@ -424,7 +461,9 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
             proposal["changes"], _ = compare_proposal(
                 problem, proposal["parents"], child["source"], child.get("lean", child), child["active_writes"], bank)
     generation = dict(number=len(problem["generations"]), starter=starter, proposals=proposals,
-                      survivors=survivors(cache, next_pool, cfg["population"]), robustness_checks=len(probes))
+                      survivors=survivors(cache, next_pool, cfg["population"], grid_first=cfg.get("grid_first", False),
+                                          exploration_slots=cfg.get("staged_exploration_slots", 0)),
+                      robustness_checks=len(probes))
     if cfg.get("puzzle_metric") == "target_logprob_gain":
         generation["diversity"] = arc_diversity(problem, proposals)
     problem["generations"].append(generation)
@@ -1127,7 +1166,8 @@ def run(args, statements, cfg):
                     if reuse_evaluations:
                         record["individuals"] = {f"p{i:05d}": entry for i, entry in enumerate(cached["individuals"].values(), 1)}
                     if record["individuals"]:
-                        population = survivors(record["individuals"], record["individuals"], cfg["population"])
+                        population = survivors(record["individuals"], record["individuals"], cfg["population"],
+                                               grid_first=cfg.get("grid_first", False))
                         proposals = [dict(operator="archive", parents=[], status="cached", child=key) for key in population]
                         record["generations"].append(dict(number=0, starter=None, proposals=proposals, survivors=population,
                                                           baseline_rollouts=0, robustness_checks=0))
@@ -1195,6 +1235,8 @@ def main(argv=None):
     parser.add_argument("--arc-mode", choices=("activation_steering", "grid_programs"),
                         help="Choose the ARC program representation")
     parser.add_argument("--arc-scope", choices=("panel", "puzzle"), help="Share ARC instructions and fitness across puzzles")
+    parser.add_argument("--arc-staged", action="store_true", help="Train on isolated demos, select for visible reuse, then test frozen")
+    parser.add_argument("--arc-zip-edits", action="store_true", help="Seed staged ARC from paired per-cell edit activations")
     parser.add_argument("--arc-instruction-bank", choices=("extracted", "random"),
                         help="Use extracted activation directions or their matched random control")
     parser.add_argument("--print-config", action="store_true", help="Show the resolved config and exit before loading models")
@@ -1222,12 +1264,27 @@ def main(argv=None):
     parser.add_argument("--no-robustness", dest="robustness", action="store_false")
     overrides = vars(parser.parse_args(argv))
     try:
-        if {"arc_mode", "arc_scope", "arc_instruction_bank"} & overrides.keys() and overrides.get("task") != "arc":
+        if overrides.get("arc_zip_edits") and not overrides.get("arc_staged"):
+            parser.error("--arc-zip-edits requires --arc-staged")
+        if {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged"} & overrides.keys() and overrides.get("task") != "arc":
             parser.error("ARC mode, scope, and instruction bank options require --task arc")
         pipeline, run_fields, cfg = resolve_pipeline(overrides.get("config"), overrides)
+        if overrides.get("arc_staged"):
+            if (cfg.get("puzzle_metric") != "target_logprob_gain" or cfg.get("fitness_scope") == "panel"
+                    or cfg.get("arc_mode") == "grid_programs" or overrides.get("baseline_only")
+                    or cfg.get("arc_instruction_bank") == "random"):
+                parser.error("--arc-staged requires puzzle-scope ARC activation steering with extracted directions and target_logprob_gain")
+            cfg.update(staged_arc=True, grid_first=True, staged_fitness=True, staged_exploration_slots=2)
+            pipeline["fitness_scoring"]["grid_first"] = True
+            if overrides.get("arc_zip_edits"):
+                cfg["arc_zip_edits"] = True
         if overrides.get("task") == "arc":
             if overrides.get("print_config"):
                 print(yaml.safe_dump(pipeline, sort_keys=False), end="")
+            elif overrides.get("arc_staged"):
+                from .arc_staged import run_staged_arc
+
+                run_staged_arc(pipeline, run_fields, cfg)
             elif overrides.get("baseline_only"):
                 print(json.dumps(run_arc_baseline(pipeline, run_fields), indent=2))
             elif cfg.get("arc_mode") == "grid_programs":

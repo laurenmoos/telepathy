@@ -98,6 +98,8 @@ def compile_program(code, table):
         if isinstance(node, ast.Name):
             if node.id == "in_reply":
                 return Expr("in_reply", (), boolean=True)
+            if node.id == "reply_position":
+                return Expr("reply_position", ())
             if node.id in variables:
                 return variables[node.id]
         if isinstance(node, ast.ListComp) and len(node.generators) == 1:
@@ -114,14 +116,14 @@ def compile_program(code, table):
                         inputs = [vector(source) for source in sources]
                         body = scalar(node.elt, dict(zip(names, inputs)))
                         return expr("each", body, *inputs, boolean=body.boolean)
-        raise ValueError("use read, in_reply, or a length-preserving list comprehension")
+        raise ValueError("use read, in_reply, reply_position, or a length-preserving list comprehension")
 
     writes = []
     for statement in tree.body:
         if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(
                 statement.targets[0], ast.Name):
             name = statement.targets[0].id
-            if name in ("read", "write", "zip", "in_reply"):
+            if name in ("read", "write", "zip", "in_reply", "reply_position"):
                 raise ValueError("cannot redefine the steering interface")
             variables[name] = vector(statement.value)
             continue
@@ -184,6 +186,7 @@ class VectorPass:
         positions = mx.arange(start, start + length)
         self.mask = positions >= first
         self.in_reply = positions >= reply_from
+        self.reply_position = positions - (reply_from - 1)
         self.length = length
         self.reads = {}
         self.flags = []
@@ -204,6 +207,8 @@ class VectorPass:
                 result = self.reads[value.args[0]][row]
             elif value.op == "in_reply":
                 result = self.in_reply
+            elif value.op == "reply_position":
+                result = self.reply_position
             elif value.op == "each":
                 result = self.amount(value.args[0], row, cache)
             else:

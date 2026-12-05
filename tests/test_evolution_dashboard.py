@@ -1,4 +1,5 @@
 import json
+import hashlib
 from pathlib import Path
 
 from telepathy.eval.evolution_dashboard import snapshot
@@ -100,3 +101,35 @@ def test_evolution_snapshot_shows_applied_changes_for_old_traces():
     assert "+positivity" in against_a["proof_diff"]
     assert against_b["lean_verified_before"] is False
     assert against_b["lean_verified_after"] is True
+
+
+def test_dashboard_uses_the_matching_held_out_demo_target(tmp_path):
+    from telepathy.tasks.arc.task import demonstration_fold, prompt_input
+
+    puzzle = {
+        "train": [{"input": [[1]], "output": [[2]]}, {"input": [[3]], "output": [[4]]}],
+        "test": [{"input": [[5]], "output": [[6]]}],
+    }
+    puzzle_path = tmp_path / "puzzle.json"
+    puzzle_path.write_text(json.dumps(puzzle))
+    predictions = "predictions-generation-18.json"
+    (tmp_path / predictions).write_text(json.dumps({
+        "puzzle": {"program": "p1", "steered": {"proof": '{"outputs": [[[7]]]}'}}}))
+    trace_path = tmp_path / "evolution.json"
+    trace_path.write_text(json.dumps({
+        "version": 1,
+        "manifest": {"config": {"task": "arc", "puzzle_metric": "target_logprob_gain"},
+                     "test_inputs": {"puzzle": hashlib.sha256(prompt_input(puzzle).encode()).hexdigest()}},
+        "test_evaluation": {"generation": 18, "predictions": predictions},
+        "problems": [{"id": "puzzle", "statement": prompt_input(demonstration_fold(puzzle)),
+                      "individuals": {}, "generations": []}],
+    }))
+
+    record = snapshot(trace_path, tmp_path)["problems"][0]
+    assert record["demonstrations"] == [{"input": [[1]], "output": [[2]]}]
+    assert record["practice_demo"] == {"input": [[3]], "output": [[4]]}
+    assert record["real_test"] == {"examples": [{"input": [[5]], "output": [[6]]}],
+                                   "generation": 18, "program": "p1", "guesses": [[[7]]]}
+    puzzle["train"][-1]["input"] = [[7]]
+    puzzle_path.write_text(json.dumps(puzzle))
+    assert "practice_demo" not in snapshot(trace_path, tmp_path)["problems"][0]

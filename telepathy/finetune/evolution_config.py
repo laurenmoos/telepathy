@@ -256,6 +256,11 @@ def resolve_pipeline(path, overrides):
             values["fitness_scope"] = pipeline["fitness_scoring"]["fitness_scope"] = scope
         if values["instruction_scope"] != values["fitness_scope"] or values["fitness_scope"] not in {"panel", "puzzle"}:
             raise ValueError("ARC instruction extraction and fitness must both use panel scope or both use puzzle scope")
+        if values["grid_first"] and (
+            values["arc_mode"] != "activation_steering" or values["fitness_scope"] != "puzzle"
+            or values["puzzle_metric"] != "target_logprob_gain"
+        ):
+            raise ValueError("grid_first requires puzzle-scope ARC activation steering with target_logprob_gain")
         if values["fitness_scope"] == "panel" and values["demonstration_partial_credit"]:
             raise ValueError("Use puzzle scope for held-back demonstration partial credit")
         if values["arc_instruction_bank"] not in {"extracted", "random"}:
@@ -315,6 +320,8 @@ def resolve_pipeline(path, overrides):
         else:
             if values["puzzle_metric"] == "target_logprob_gain":
                 cfg["puzzle_metric"] = values["puzzle_metric"]
+            if values["grid_first"]:
+                cfg["grid_first"] = True
             if values["try_unused_instructions"]:
                 cfg["try_unused_instructions"] = True
         cfg["task"] = task

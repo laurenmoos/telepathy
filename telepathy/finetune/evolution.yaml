@@ -216,6 +216,7 @@ tasks:
       # Higher likelihood wins. Generated exact match and cell accuracy break ties.
       # Set grid_matches to use the grid-based scoring instead.
       puzzle_metric: target_logprob_gain
+      grid_first: false
       # These bonuses and penalties apply only to grid-based scoring.
       state_novelty_weight: 0.25
       reasoning_diversity_weight: 1.0

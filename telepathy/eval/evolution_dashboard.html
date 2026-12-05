@@ -31,11 +31,38 @@
     .axis-label { fill: #232d2a; font-weight: 650; }
     figcaption { padding: 0 14px 12px; color: #54645c; font-size: 13px; }
     section { margin-top: 22px; }
-    .scroll { overflow-x: auto; }
-    table { border-collapse: collapse; width: 100%; font-size: 14px; }
-    th, td { padding: 8px; text-align: left; vertical-align: top; border-bottom: 1px solid #d9ded5; }
-    th { font-weight: 650; }
-    tbody th, td:nth-child(2), td:nth-child(3) { white-space: nowrap; }
+    #program-diversity-chart .series { stroke: #395f91; }
+    #program-diversity-chart .point { fill: #395f91; }
+    .demo-pair { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr); gap: 8px; }
+    .demo-example { margin: 12px 0; }
+    .demo-example h3 { margin: 0 0 5px; font-size: 14px; }
+    .stage { margin: 14px 0; padding: 16px; border: 1px solid #d9ded5; border-radius: 10px; background: #fffefa; }
+    .stage h3 { margin: 0; }
+    .stage p { margin: 4px 0 10px; font-size: 14px; }
+    .stage-header { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .stage-steps { display: grid; grid-template-columns: repeat(auto-fit, minmax(125px, 1fr)); gap: 8px; padding: 0; list-style: none; }
+    .stage-steps a { display: grid; gap: 4px; height: 100%; padding: 8px; box-sizing: border-box; border: 1px solid #d9ded5;
+      border-radius: 7px; text-decoration: none; color: inherit; font-size: 13px; }
+    .stage-steps a[aria-current="step"] { border-color: #246750; background: #e9f3ec; }
+    .stage-status { width: fit-content; padding: 1px 7px; border-radius: 10px; background: #eeeee7; color: #54645c; font-size: 12px; }
+    .stage-status.complete, .stage-status.active { background: #e3efe7; color: #246750; }
+    .stage-status.blocked { background: #f8ebd2; color: #735413; }
+    .demo-progress { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 6px; }
+    .demo-progress p { margin: 0; }
+    .demo-progress svg { width: 155px; max-width: 100%; }
+    .stage table { border-collapse: collapse; width: 100%; font-size: 13px; }
+    .stage th, .stage td { text-align: left; padding: 4px 6px; border-bottom: 1px solid #e4e8df; }
+    .stage td:first-child { overflow-wrap: anywhere; }
+    .stage summary { cursor: pointer; font-size: 14px; }
+    .stage details { overflow-x: auto; }
+    @media (max-width: 540px) {
+      .demo-pair { grid-auto-flow: row; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .stage { padding: 10px; }
+    }
+    .demo-pair figure { padding: 12px; }
+    .demo-pair figcaption { padding: 0 0 8px; color: #232d2a; font-weight: 650; }
+    .demo-pair svg { max-width: 100%; height: auto; }
+    .demo-pair p { margin: 0; }
     dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin: 0; }
     dt { font-size: 13px; color: #54645c; }
     dd { margin: 0; overflow-wrap: anywhere; }
@@ -45,34 +72,43 @@
 <main>
   <p id="demo" class="demo" hidden>Illustrative data</p>
   <p id="notice" role="status">Loading trace…</p>
+  <section id="demo-output" aria-labelledby="demo-output-title" hidden>
+    <h2 id="demo-output-title">Demonstrations and guesses</h2>
+    <div id="demo-comparisons"></div>
+  </section>
+  <section id="grid-fitness" aria-labelledby="grid-fitness-title" hidden>
+    <h2 id="grid-fitness-title">Grid fitness over generations</h2>
+    <figure>
+      <svg id="grid-fitness-chart" viewBox="0 0 640 220" role="img" aria-labelledby="grid-fitness-title grid-fitness-values"></svg>
+      <figcaption id="grid-fitness-caption">Cell accuracy of the selected leader on the practice grid, averaged across puzzles.
+        Hover over a point for the exact-match count.</figcaption>
+    </figure>
+  </section>
   <figure id="fitness" hidden>
     <svg id="chart" viewBox="0 0 640 300" role="img" aria-labelledby="chart-title chart-values"></svg>
     <figcaption id="coverage" hidden>Some generations include only part of the problem panel.</figcaption>
   </figure>
+  <section id="grid-diversity" aria-labelledby="grid-diversity-title" hidden>
+    <h2 id="grid-diversity-title">First-seen grids per generation</h2>
+    <figure>
+      <svg id="grid-diversity-chart" viewBox="0 0 640 220" role="img" aria-labelledby="grid-diversity-title grid-diversity-values"></svg>
+      <figcaption>Each point counts valid grids first seen in that generation, summed across puzzles.
+        If a program changes its parent’s grid to one seen earlier in the run, it adds zero.</figcaption>
+    </figure>
+  </section>
+  <section id="program-diversity" aria-labelledby="program-diversity-title" hidden>
+    <h2 id="program-diversity-title">Behavioral diversity of surviving programs</h2>
+    <figure>
+      <svg id="program-diversity-chart" viewBox="0 0 640 220" role="img" aria-labelledby="program-diversity-title program-diversity-values"></svg>
+      <figcaption>Percentage of survivor pairs that produce different grids.
+        Only survivors that produce valid grids are included.</figcaption>
+    </figure>
+  </section>
   <section id="milestones" aria-labelledby="milestones-title" hidden>
     <h2 id="milestones-title">Theorem coverage and first solves</h2>
     <p id="baseline" hidden></p>
     <p id="final-test" hidden></p>
     <p id="previously-cracked" hidden></p>
-    <div class="scroll">
-      <table aria-labelledby="milestones-title">
-        <thead><tr>
-          <th scope="col">Generation</th><th id="finished-label" scope="col">Theorems finished</th>
-          <th id="solved-label" scope="col">Verified with steering</th><th id="first-solves-label" scope="col">Newly cracked</th>
-        </tr></thead>
-        <tbody id="generation-results"></tbody>
-      </table>
-    </div>
-  </section>
-  <section id="diversity" aria-labelledby="diversity-title" hidden>
-    <h2 id="diversity-title">Search diversity</h2>
-    <div class="scroll">
-      <table aria-labelledby="diversity-title">
-        <thead><tr><th>Task</th><th>Generation</th><th>New programs</th><th>Duplicate proposals</th>
-          <th>New grids</th><th>Total grids</th><th>Alerts</th></tr></thead>
-        <tbody id="diversity-results"></tbody>
-      </table>
-    </div>
   </section>
   <section id="run-settings" aria-labelledby="settings-title" hidden>
     <h2 id="settings-title">Run configuration</h2>
@@ -92,7 +128,290 @@
     return node;
   }
 
-  function plot(points, total, sharedSearch, practiceFitness, puzzleLikelihood) {
+  function demoGrid(label, grid, fallback) {
+    const panel = document.createElement("figure");
+    const caption = document.createElement("figcaption");
+    caption.textContent = label;
+    panel.append(caption);
+    if (!grid) {
+      const message = document.createElement("p");
+      message.textContent = fallback;
+      panel.append(message);
+      return panel;
+    }
+    const colors = ["#000000", "#0074d9", "#ff4136", "#2ecc40", "#ffdc00",
+      "#aaaaaa", "#f012be", "#ff851b", "#7fdbff", "#870c25"];
+    const width = grid[0].length, height = grid.length;
+    const image = svg("svg", {viewBox: "0 0 " + width + " " + height, width: width * 30,
+      role: "img", "aria-label": label + ": " + grid.map(row => row.join(" ")).join("; ")});
+    grid.forEach((row, y) => row.forEach((cell, x) => image.append(svg("rect",
+      {x, y, width: 1, height: 1, fill: colors[cell], stroke: "#ffffff66", "stroke-width": 0.025}))));
+    panel.append(image);
+    return panel;
+  }
+
+  function renderDemoOutputs(trace) {
+    if (trace.manifest?.config?.staged_arc) {
+      renderStagedOutputs(trace);
+      return;
+    }
+    const config = trace.manifest?.config || {};
+    const comparisons = [];
+    if (config.task === "arc" && config.fitness_scope !== "panel"
+        && (config.puzzle_metric === "target_logprob_gain" || config.demonstration_partial_credit)) {
+      for (const problem of trace.problems || []) {
+        const latest = problem.generations.at(-1);
+        const leader = latest?.survivors?.[0];
+        const result = problem.individuals?.[leader]?.result;
+        if (!result) continue;
+        const guess = result.state ? JSON.parse(result.state)[0] : null;
+        const summary = document.createElement("p");
+        const accuracy = Number.isFinite(result.demonstration_accuracy)
+          ? " · " + percent.format(result.demonstration_accuracy) + " cell match" : "";
+        summary.textContent = problem.id + " · Practice guess from " + leader + " at generation " + latest.number + accuracy;
+        comparisons.push(summary);
+        for (const [index, demo] of (problem.demonstrations || []).entries()) {
+          comparisons.push(demoExample("Shown demonstration " + (index + 1), [
+            ["Input", demo.input], ["Output", demo.output],
+          ]));
+        }
+        const practice = problem.practice_demo;
+        comparisons.push(demoExample("Held-out demonstration (practice)", [
+          ["Input", practice?.input, "Puzzle input unavailable."],
+          ["Expected output", practice?.output, "Target unavailable."],
+          ["Practice guess", guess, "No valid grid."],
+        ]));
+        const real = problem.real_test;
+        if (real?.program) {
+          const source = document.createElement("p");
+          source.textContent = "Real test guess from " + real.program + " at generation " + real.generation;
+          comparisons.push(source);
+        }
+        for (const [index, example] of (real?.examples || []).entries()) {
+          comparisons.push(demoExample("Real test" + (real.examples.length > 1 ? " " + (index + 1) : ""), [
+            ["Input", example.input],
+            ["Expected output", example.output, "Target unavailable."],
+            ["Real test guess", real.guesses?.[index], "No valid saved guess."],
+          ]));
+        }
+      }
+    }
+    byId("demo-output").hidden = !comparisons.length;
+    byId("demo-comparisons").replaceChildren(...comparisons);
+  }
+
+  function demoExample(title, cells) {
+    const example = document.createElement("div");
+    example.className = "demo-example";
+    const heading = document.createElement("h3");
+    heading.textContent = title;
+    const pair = document.createElement("div");
+    pair.className = "demo-pair";
+    pair.append(...cells.map(args => demoGrid(...args)));
+    example.append(heading, pair);
+    return example;
+  }
+
+  function renderStagedOutputs(trace) {
+    const records = new Map((trace.problems || []).map(problem => [problem.id, problem]));
+    const blocks = [];
+    const text = (tag, value) => {
+      const element = document.createElement(tag);
+      element.textContent = value;
+      return element;
+    };
+    const titles = ["Isolated demo training", "Visible demo reuse", "Held-out demo transfer", "Final test evaluation"];
+    const statusLabels = {complete: "Complete", active: "In progress", blocked: "Budget reached",
+                          failed: "Control failed", waiting: "Waiting"};
+    const signedCells = value => (value > 0 ? "+" : "") + format.format(value * 100) + " pp";
+    function badge(status) {
+      const chip = text("span", statusLabels[status]);
+      chip.className = "stage-status " + status;
+      return chip;
+    }
+    function stage(prefix, index, status, detail) {
+      const block = document.createElement("section");
+      block.className = "stage";
+      block.id = prefix + "-" + (index + 1);
+      const header = document.createElement("div");
+      header.className = "stage-header";
+      header.append(text("h3", (index + 1) + ". " + titles[index]), badge(status));
+      block.append(header, text("p", detail));
+      blocks.push(block);
+      return block;
+    }
+    function gridScore(guess, target) {
+      if (!guess || !target) return "";
+      if (guess.length !== target.length || guess.some((row, i) => row.length !== target[i].length)) {
+        return " · wrong dimensions";
+      }
+      const total = target.reduce((sum, row) => sum + row.length, 0);
+      const hits = target.reduce((sum, row, y) => sum + row.filter((cell, x) => cell === guess[y][x]).length, 0);
+      return " · " + hits + "/" + total + " cells" + (hits === total ? " (exact)" : "");
+    }
+    function showComparison(block, label, comparison) {
+      for (const [i, pair] of comparison.examples.entries()) {
+        const baseline = comparison.baseline.grids[i], guess = comparison.steered.grids[i];
+        block.append(demoExample(label + (comparison.examples.length > 1 ? " " + (i + 1) : ""), [
+          ["Input", pair.input],
+          ["Target", pair.output],
+          ["Unsteered" + gridScore(baseline, pair.output), baseline, "No valid grid."],
+          ["Steered" + gridScore(guess, pair.output), guess, "No valid grid."],
+        ]));
+      }
+    }
+    function showHistory(record) {
+      const points = (record?.generations || []).flatMap(generation => {
+        const leader = record.individuals[generation.survivors[0]]?.result;
+        return Number.isFinite(leader?.demonstration_accuracy)
+          ? [{number: generation.number, accuracy: leader.demonstration_accuracy,
+              gain: leader.demonstration_logprob?.gain}] : [];
+      });
+      if (!points.length) return null;
+      const first = points[0].number, last = points.at(-1).number;
+      const x = point => first === last ? 76 : 8 + (point.number - first) / (last - first) * 136;
+      const y = point => 36 - point.accuracy * 28;
+      const label = point => "Generation " + point.number + ", " + percent.format(point.accuracy) + " cells"
+        + (Number.isFinite(point.gain) ? ", likelihood gain " + format.format(point.gain) + " nats/token" : "");
+      const chart = svg("svg", {viewBox: "0 0 152 44", role: "img", "aria-label": "Grid accuracy over generations. "
+        + points.map(label).join(". ")});
+      for (const tick of [8, 22, 36]) chart.append(svg("line", {x1: 4, x2: 148, y1: tick, y2: tick, class: "gridline"}));
+      chart.append(svg("polyline", {class: "series", points: points.map(point => [x(point), y(point)].join(",")).join(" ")}));
+      for (const point of points) {
+        const dot = svg("circle", {cx: x(point), cy: y(point), r: 3, class: "point"});
+        dot.append(svg("title", {}, label(point)));
+        chart.append(dot);
+      }
+      return chart;
+    }
+    function showCandidates(block, reuse) {
+      const details = document.createElement("details");
+      const table = document.createElement("table");
+      const header = document.createElement("tr");
+      const relative = reuse.score != null;
+      const labels = relative
+        ? ["Candidate", "Helped", "Hurt", "Exact", "Mean cell change", "Likelihood gain"]
+        : ["Candidate", "Exact", "Cells", "Likelihood gain"];
+      for (const label of labels) {
+        const cell = text("th", label);
+        cell.scope = "col";
+        header.append(cell);
+      }
+      const head = document.createElement("thead"), body = document.createElement("tbody");
+      head.append(header);
+      const candidates = [...reuse.candidates].sort((a, b) =>
+        (relative ? b.helped - a.helped || a.hurt - b.hurt || b.exact - a.exact || b.cell_gain - a.cell_gain
+          : b.exact - a.exact || b.cell_accuracy - a.cell_accuracy)
+          || (b.logprob_gain ?? -Infinity) - (a.logprob_gain ?? -Infinity));
+      for (const candidate of candidates) {
+        const row = document.createElement("tr");
+        row.append(text("td", candidate.program + (candidate.program === reuse.program ? " (selected)" : "")));
+        if (relative) row.append(text("td", candidate.helped), text("td", candidate.hurt));
+        row.append(text("td", candidate.exact + "/" + reuse.comparisons.length),
+          text("td", relative ? signedCells(candidate.cell_gain / reuse.comparisons.length) : percent.format(candidate.cell_accuracy)),
+          text("td", candidate.logprob_gain == null ? "Unavailable" : format.format(candidate.logprob_gain)));
+        body.append(row);
+      }
+      table.append(head, body);
+      details.append(text("summary", "Compare " + candidates.length + " candidate programs"), table);
+      block.append(details);
+    }
+    for (const [index, [name, state]] of Object.entries(trace.staged_arc || {}).entries()) {
+      const prefix = "staged-" + index;
+      const isolated = state.isolated.map(demo => {
+        const record = records.get(demo.record);
+        const gen = record?.generations.at(-1);
+        const leader = gen?.survivors?.[0];
+        const solved = gen?.survivors.some(id => record.individuals[id].result.passed
+          && record.individuals[id].active_writes.length);
+        return {demo, record, gen, leader, solved, entry: record?.individuals?.[leader], baseline: record?.baseline?.result};
+      });
+      const solved = isolated.filter(entry => entry.solved).length;
+      const reused = state.visible_reuse, heldOut = state.held_out_transfer, final = state.final_evaluation;
+      const isolatedComplete = solved === state.visible_demo_count;
+      const statuses = [
+        isolatedComplete ? "complete" : state.identity_control_failed ? "failed"
+          : state.waiting_for_isolated_solves ? "blocked" : "active",
+        reused ? "complete" : isolatedComplete ? "active" : "waiting",
+        heldOut ? "complete" : reused ? "active" : "waiting",
+        final ? "complete" : heldOut ? "active" : "waiting",
+      ];
+      const steps = document.createElement("ol");
+      steps.className = "stage-steps";
+      statuses.forEach((status, i) => {
+        const item = document.createElement("li"), link = document.createElement("a");
+        link.setAttribute("href", "#" + prefix + "-" + (i + 1));
+        if (["active", "blocked", "failed"].includes(status)) link.setAttribute("aria-current", "step");
+        link.append(text("strong", (i + 1) + ". " + titles[i]), badge(status));
+        item.append(link);
+        steps.append(item);
+      });
+      const current = statuses.findIndex(status => ["active", "blocked", "failed"].includes(status));
+      blocks.push(text("p", name + " · " + (current === -1 ? "All four stages recorded" : titles[current])), steps);
+      const first = stage(prefix, 0, statuses[0],
+        solved + " of " + state.visible_demo_count + " visible demos solved. "
+        + (Number.isInteger(state.generation_budget) ? "Up to generation " + state.generation_budget + " per demo. " : "")
+        + (state.identity_control_failed ? "Unsteered Qwen failed to copy demo " + state.identity_control_failed + "."
+          : trace.manifest?.isolated_prompt ? "Both versions see the input grid alone. Verify that unsteered Qwen copies it, then advance once each steered guess matches its target."
+            : "Each program sees one input grid. Advance after each demo has an exact guess from a steering program."));
+      for (const {demo, record, gen, leader, entry, baseline} of isolated) {
+        const result = entry?.result;
+        const guess = result?.state ? JSON.parse(result.state)[0] : null;
+        const baseGuess = baseline?.state ? JSON.parse(baseline.state)[0] : null;
+        const progress = document.createElement("div");
+        progress.className = "demo-progress";
+        const gain = result?.demonstration_logprob?.gain;
+        progress.append(text("p", result ? "Generation " + gen.number + " · " + leader
+          + (Number.isFinite(gain) ? " · likelihood gain " + format.format(gain) + " nats/token" : "")
+          : "Waiting for a candidate program."));
+        if (entry?.staged_fitness) {
+          const measured = Object.values(record.individuals).filter(candidate => !candidate.error && candidate.staged_fitness);
+          const changed = measured.filter(candidate => candidate.staged_fitness.changed).length;
+          const improved = measured.filter(candidate => candidate.staged_fitness.cell_gain > 0).length;
+          first.append(text("p", "Demo " + demo.demo + ": " + changed + " of " + measured.length
+            + " programs changed the guess · " + improved + " improved it · leader "
+            + signedCells(entry.staged_fitness.cell_gain) + " vs unsteered."));
+        }
+        const chart = showHistory(record);
+        if (chart) progress.append(chart);
+        const example = demoExample("Demo " + demo.demo, [
+          ["Input", demo.input],
+          ["Target", demo.output],
+          [(record?.baseline_identity ? "Unsteered copy" : "Unsteered") + gridScore(baseGuess, demo.output), baseGuess, "No valid grid."],
+          ["Steered" + gridScore(guess, demo.output), guess, "No valid grid yet."],
+        ]);
+        example.insertBefore(progress, example.lastChild);
+        first.append(example);
+      }
+      const progress = state.visible_progress;
+      const second = stage(prefix, 1, statuses[1], reused
+        ? reused.program + " selected · " + reused.comparisons.filter(row => row.steered.exact).length + " of "
+          + reused.comparisons.length + " exact with steering · "
+          + reused.comparisons.filter(row => row.baseline.exact).length + " exact unsteered"
+          + (reused.score ? " · helped " + reused.score.helped + " demos · hurt " + reused.score.hurt : "")
+        : isolatedComplete ? (progress
+          ? progress.completed + " of " + progress.total + " visible demos evaluated across " + progress.candidates + " programs."
+          : "Evaluating the same candidate programs across the visible demos.")
+          : "Waiting for every isolated demo to be solved. The program that solves the most visible demos advances.");
+      if (reused) {
+        showCandidates(second, reused);
+        reused.comparisons.forEach((row, i) => showComparison(second, "Visible demo " + (i + 1) + " (target hidden during prediction)", row));
+      }
+      [heldOut, final].forEach((result, i) => {
+        const block = stage(prefix, i + 2, statuses[i + 2], result
+          ? "Frozen program " + result.program + " · " + (result.steered.exact ? "Exact match" :
+            percent.format(result.steered.cell_accuracy) + " cells") + " with steering · "
+            + percent.format(result.baseline.cell_accuracy) + " cells unsteered"
+          : statuses[i + 2] === "active" ? "Running the frozen program." : "Waiting for the preceding stage.");
+        if (result) showComparison(block, i === 0 ? "Invisible demo" : "Original ARC test", result);
+      });
+    }
+    byId("demo-output-title").textContent = "Staged ARC search";
+    byId("demo-output").hidden = !blocks.length;
+    byId("demo-comparisons").replaceChildren(...blocks);
+  }
+
+  function plot(points, total, sharedSearch, practiceFitness, puzzleLikelihood, gridFirst) {
     const left = 66, right = 614, top = 41, bottom = 244;
     const first = points[0].number, last = points.at(-1).number;
     const scores = points.map(p => p.mean_best);
@@ -102,6 +421,7 @@
     const x = n => first === last ? (left + right) / 2 : left + (n - first) / (last - first) * (right - left);
     const y = value => bottom - (value - low) / (high - low) * (bottom - top);
     const metric = practiceFitness ? "Mean practice grid log probability per token"
+      : gridFirst ? "Selected leader’s target log-probability gain (nats/token)"
       : puzzleLikelihood ? "Mean best target log-probability gain (nats/token)"
       : sharedSearch ? "Mean cell accuracy of the leading program" : "Aggregate fitness";
     const description = p => "Generation " + p.number + ", "
@@ -134,27 +454,16 @@
     byId("chart").replaceChildren(...nodes);
   }
 
-  function renderMilestones(panel, isArc, demonstrationCredit, gridSearch, sharedSearch, practiceFitness) {
-    const generations = panel?.generations || [];
+  function renderMilestones(panel, isArc, demonstrationCredit, gridSearch) {
     const demonstrations = demonstrationCredit || gridSearch;
-    byId("milestones").hidden = !generations.length && !panel?.baseline_checked;
-    byId("milestones-title").textContent = practiceFitness ? "Held-out practice guesses"
-      : sharedSearch ? "Shared program on the search puzzles" : gridSearch ? "Fit on all demonstrations"
-      : demonstrationCredit ? "Held-back demonstrations" : isArc ? "ARC puzzles solved" : "Theorem coverage and first solves";
-    byId("finished-label").textContent = practiceFitness ? "Practice puzzles scored" : isArc ? "Puzzles evaluated" : "Theorems finished";
-    byId("solved-label").textContent = practiceFitness ? "Dimensions correct"
-      : sharedSearch ? "Solved by leading program" : demonstrations ? "Exact demo matches"
-      : isArc ? "Solved with steering" : "Verified with steering";
-    byId("first-solves-label").textContent = practiceFitness ? "Cells correct"
-      : sharedSearch ? "New solves over baseline" : demonstrations ? "New demo matches"
-      : isArc ? "Newly solved" : "Newly cracked";
+    byId("milestones-title").textContent = "Run results";
     const baseline = byId("baseline");
     const practiceBaseline = panel?.practice_baseline;
     baseline.hidden = !panel?.baseline_checked && !practiceBaseline;
     baseline.textContent = practiceBaseline ? "Unsteered practice gave " + percent.format(practiceBaseline.cell_accuracy)
       + " correct cells and " + practiceBaseline.dimensions + " of " + practiceBaseline.total + " correct dimensions."
       : panel?.baseline_checked
-      ? (demonstrationCredit ? "Unsteered demo baseline: " : "Unsteered baseline: ")
+      ? (demonstrations ? "Unsteered demo baseline: " : "Unsteered baseline: ")
         + panel.baseline_verified + " / " + panel.baseline_checked
         + (isArc ? " solved" : " verified") : "";
     const finalTest = panel?.test_evaluation;
@@ -170,52 +479,88 @@
     byId("previously-cracked").hidden = !previous.length;
     byId("previously-cracked").textContent = (isArc ? "Previously solved (cached): " : "Previously verified (cached): ")
       + previous.join(", ");
-    const rows = generations.map(generation => {
-      const row = document.createElement("tr");
-      const label = document.createElement("th");
-      label.scope = "row";
-      label.textContent = generation.number === 0 && !isArc ? "0 · Initial trials" : generation.number;
-      row.append(label);
-      const cracked = generation.newly_cracked || [];
-      const practice = generation.practice;
-      const values = practiceFitness ? [
-        generation.completed + " / " + panel.theorems,
-        practice ? practice.dimensions + " / " + practice.total : "—",
-        practice ? percent.format(practice.cell_accuracy) : "—",
-      ] : [
-        generation.completed + " / " + panel.theorems,
-        generation.verified + " / " + generation.completed,
-        cracked.length ? cracked.join(", ") : "—",
-      ];
-      for (const value of values) {
-        const cell = document.createElement("td");
-        cell.textContent = value;
-        row.append(cell);
-      }
-      return row;
-    });
-    byId("generation-results").replaceChildren(...rows);
+    byId("milestones").hidden = baseline.hidden && !finalTest && !previous.length;
   }
 
-  function renderDiversity(problems = []) {
-    const rows = problems.flatMap(problem => [...problem.generations].reverse().flatMap(generation => {
-      const diversity = generation.diversity;
-      if (!diversity) return [];
-      const alerts = diversity.alerts.map(alert => {
-        const kind = alert === "no_new_programs" ? "programs" : "grids";
-        return "No new " + kind + " for " + diversity["rounds_without_new_" + kind] + " rounds";
-      });
-      const row = document.createElement("tr");
-      for (const value of [problem.id, generation.number, diversity.new_programs, diversity.duplicate_proposals,
-                           diversity.new_distinct_grids, diversity.total_distinct_grids, alerts.join(". ") || "—"]) {
-        const cell = document.createElement("td");
-        cell.textContent = value;
-        row.append(cell);
+  function renderDiversity(problems) {
+    const totals = new Map();
+    const behavior = new Map();
+    for (const problem of problems) {
+      const state = id => {
+        const program = problem.individuals?.[id];
+        return !program?.error && program?.result?.state;
+      };
+      for (const generation of problem.generations) {
+        const count = generation.diversity?.new_distinct_grids;
+        if (Number.isFinite(count)) {
+          const point = totals.get(generation.number) || {count: 0, reported: 0};
+          point.count += count;
+          point.reported += 1;
+          totals.set(generation.number, point);
+        }
+        const survivors = generation.survivors || [];
+        const valid = survivors.map(state).filter(Boolean);
+        const stats = behavior.get(generation.number) || {different: 0, pairs: 0, valid: 0, total: 0};
+        stats.valid += valid.length;
+        stats.total += survivors.length;
+        stats.pairs += valid.length * (valid.length - 1) / 2;
+        for (const [i, grid] of valid.entries()) {
+          stats.different += valid.slice(i + 1).filter(other => other !== grid).length;
+        }
+        behavior.set(generation.number, stats);
       }
-      return [row];
+    }
+    const grids = [...totals].map(([number, {count, reported}]) => ({
+      number, count, label: count + " new grids" + (reported < problems.length
+        ? " (" + reported + " of " + problems.length + " puzzles reporting)" : ""),
     }));
-    byId("diversity").hidden = !rows.length;
-    byId("diversity-results").replaceChildren(...rows);
+    const programPoints = [...behavior].filter(([, stats]) => stats.pairs).map(([number, stats]) => {
+      const count = 100 * stats.different / stats.pairs;
+      const label = format.format(count) + "% (" + stats.different + " of " + stats.pairs + " pairs differ; "
+        + stats.valid + " of " + stats.total + " survivors produced valid grids)";
+      return {number, count, label};
+    });
+    plotDiversity("grid-diversity", grids);
+    plotDiversity("program-diversity", programPoints, "%");
+  }
+
+  function plotDiversity(id, points, unit = "") {
+    points.sort((a, b) => a.number - b.number);
+    byId(id).hidden = !points.length;
+    const chart = byId(id + "-chart");
+    chart.replaceChildren();
+    if (!points.length) return;
+
+    const left = 56, right = 614, top = 29, bottom = 167;
+    const first = points[0].number, last = points.at(-1).number;
+    const spacing = (right - left) / (last - first + 1);
+    const step = unit ? 25 : Math.max(1, Math.ceil(Math.max(...points.map(p => p.count)) / 4));
+    const y = count => bottom - count / (4 * step) * (bottom - top);
+    const x = number => left + (number - first + 0.5) * spacing;
+    const describe = point => "Generation " + point.number + ": " + point.label;
+    chart.append(svg("desc", {id: id + "-values"}, points.map(describe).join(". ")));
+    for (let tick = 0; tick <= 4; tick++) {
+      const count = tick * step, at = y(count);
+      chart.append(svg("line", {x1: left, x2: right, y1: at, y2: at, class: "gridline"}),
+        svg("text", {x: left - 10, y: at + 4, "text-anchor": "end"}, format.format(count) + unit));
+    }
+    const path = points.map(({number, count}, index) =>
+      (points[index - 1]?.number === number - 1 ? "L" : "M") + x(number) + "," + y(count));
+    chart.append(svg("path", {class: "series", d: path.join(" ")}));
+    const labelEvery = Math.max(1, Math.ceil((last - first + 1) / 9));
+    points.forEach((point, index) => {
+      const {number, count} = point;
+      const center = x(number);
+      const label = describe(point);
+      const dot = svg("circle", {cx: center, cy: y(count), r: 4,
+        class: "point", tabindex: 0, "aria-label": label});
+      dot.append(svg("title", {}, label));
+      chart.append(dot);
+      if (index === points.length - 1 || (number - first) % labelEvery === 0 && last - number >= labelEvery) {
+        chart.append(svg("text", {x: center, y: bottom + 20, "text-anchor": "middle"}, number));
+      }
+    });
+    chart.append(svg("text", {x: (left + right) / 2, y: 211, "text-anchor": "middle"}, "Generation"));
   }
 
   function renderSettings(manifest = {}, panel, isArc) {
@@ -238,7 +583,8 @@
       ["Prover adapter", gridSearch ? null : checkpoints.prover_adapter === null ? "Base model" : checkpoints.prover_adapter],
       ["Writer adapter", gridSearch ? null : checkpoints.writer_adapter === null ? "Base model" : checkpoints.writer_adapter],
       [sharedSearch ? "Shared instructions" : "Extracted instructions per problem",
-       gridSearch ? null : sharedSearch ? panel?.instruction_count : instructionLimit],
+       gridSearch ? null : config.arc_zip_edits ? "Paired per-cell directions at layers " + config.layers.join(", ")
+         : sharedSearch ? panel?.instruction_count : instructionLimit],
       ["Initial trials per problem", isArc ? null : pipeline.instruction_set?.instruction_count ?? config.seed_count],
       ["Survivor cap per problem", config.population],
       ["Mutations / crossovers", config.mutations != null && config.crossovers != null
@@ -246,7 +592,9 @@
       ["Conditional crossovers", gridSearch ? null : config.conditional_crossovers],
       [gridSearch ? "Direct Qwen / program token budget" : "Solver / writer token budget", config.proof_tokens != null && config.program_tokens != null
         ? config.proof_tokens + " / " + config.program_tokens : null],
-      ["Fitness", puzzleLikelihood ? "Target log-probability gain over unsteered Qwen" : null],
+      ["Fitness", config.staged_fitness ? "Exact match, cell improvement, then a changed grid. Reuse ranks by helped and hurt demos."
+        : config.grid_first ? "Exact grid match, then cell accuracy, then target log-probability gain"
+        : puzzleLikelihood ? "Target log-probability gain over unsteered Qwen" : null],
       ["Unsolved state novelty cap", gridSearch || sharedSearch || puzzleLikelihood ? null : config.novelty_weight],
       [isArc ? "New reasoning rule bonus on solved puzzles" : "New verified route bonus",
        gridSearch || sharedSearch || puzzleLikelihood ? null : config.reasoning_diversity_weight],
@@ -262,26 +610,58 @@
     }));
   }
 
+  function gridFirstFitness(problems) {
+    const byGeneration = new Map();
+    for (const problem of problems) {
+      for (const generation of problem.generations) {
+        const result = problem.individuals?.[generation.survivors?.[0]]?.result;
+        const gain = result?.demonstration_logprob?.gain;
+        if (!Number.isFinite(result?.demonstration_accuracy) || !Number.isFinite(gain)) continue;
+        const stats = byGeneration.get(generation.number) || {accuracy: 0, exact: 0, gain: 0, scored: 0};
+        stats.accuracy += result.demonstration_accuracy;
+        stats.exact += Number(result.passed === true);
+        stats.gain += gain;
+        stats.scored++;
+        byGeneration.set(generation.number, stats);
+      }
+    }
+    return [...byGeneration].sort(([a], [b]) => a - b).map(([number, stats]) => ({
+      number, scored: stats.scored, accuracy: stats.accuracy / stats.scored,
+      exact: stats.exact, mean_best: stats.gain / stats.scored,
+    }));
+  }
+
   function render(trace) {
     const panel = trace.panel;
     const isArc = trace.manifest?.config?.task === "arc";
     const gridSearch = trace.manifest?.config?.arc_mode === "grid_programs";
     const practiceFitness = trace.manifest?.config?.panel_metric === "practice_logprob";
     const puzzleLikelihood = trace.manifest?.config?.puzzle_metric === "target_logprob_gain";
+    const gridFirst = trace.manifest?.config?.grid_first === true;
+    const staged = trace.manifest?.config?.staged_arc === true;
     document.title = gridSearch ? "ARC grid programs · Puzzle results"
       : isArc ? "ARC evolution · Puzzle results" : "Telepathy Evolution · Aggregate fitness";
-    const points = (panel?.generations || []).filter(({mean_best}) => Number.isFinite(mean_best));
+    const points = gridFirst ? gridFirstFitness(trace.problems || [])
+      : (panel?.generations || []).filter(({mean_best}) => Number.isFinite(mean_best));
     byId("demo").hidden = !trace.demo;
     byId("fitness").hidden = !points.length;
     byId("notice").hidden = Boolean(points.length);
     byId("notice").textContent = trace.message || "No fitness scores yet.";
-    renderMilestones(panel, isArc, puzzleLikelihood || trace.manifest?.config?.demonstration_partial_credit === true, gridSearch,
-      trace.manifest?.config?.fitness_scope === "panel", practiceFitness);
+    byId("grid-fitness-title").textContent = staged ? "Stage 1 grid fitness over generations" : "Grid fitness over generations";
+    byId("grid-fitness-caption").textContent = staged
+      ? "Average cell accuracy across the isolated demos that reached each generation. See each demo’s own trend above."
+      : "Cell accuracy of the selected leader on the practice grid, averaged across puzzles. Hover over a point for the exact-match count.";
+    renderDemoOutputs(trace);
+    renderMilestones(panel, isArc, puzzleLikelihood || trace.manifest?.config?.demonstration_partial_credit === true, gridSearch);
     renderSettings(trace.manifest, panel, isArc);
-    renderDiversity(trace.problems);
+    renderDiversity(trace.problems || []);
+    plotDiversity("grid-fitness", gridFirst ? points.map(point => ({
+      number: point.number, count: 100 * point.accuracy,
+      label: percent.format(point.accuracy) + " cell match (" + point.exact + " of " + point.scored + " exact grids)",
+    })) : [], "%");
     if (points.length) {
       byId("coverage").hidden = !points.some(p => p.scored < panel.theorems);
-      plot(points, panel.theorems, trace.manifest?.config?.fitness_scope === "panel", practiceFitness, puzzleLikelihood);
+      plot(points, panel.theorems, trace.manifest?.config?.fitness_scope === "panel", practiceFitness, puzzleLikelihood, gridFirst);
     }
   }
 
