@@ -10,6 +10,7 @@ import hashlib
 from importlib.metadata import version
 from itertools import zip_longest
 import json
+import math
 from pathlib import Path
 import platform
 import random
@@ -31,7 +32,8 @@ from ..tasks.arc import task as arc
 from ..tasks.arc.panel import practice_puzzles, summarize as summarize_arc_panel, summarize_logprob
 from .evolution_config import DEFAULT_PROMPTS, resolve_pipeline
 from .program_search import (
-    DIFF_PREFIX, apply_source_diff, changed_lines, conditional_candidates, submitted_program, validate_submission,
+    DIFF_PREFIX, apply_source_diff, changed_lines, conditional_candidates, instruction_mutations,
+    submitted_program, validate_submission,
 )
 from .proof_execution import CAP, Problem, load_statements, run_proof
 from .rollout import generate_rollouts, score_target_tokens
@@ -44,6 +46,7 @@ PROOF_WRAPPERS = {"have", "let", "show", "exact", "refine", "refine'"}
 SEARCH_VERSION = 7
 FITNESS_VERSION = 4
 UNCHANGED_PROOF_COST = 0.05
+ARC_DIVERSITY_ALERT_ROUNDS = 3
 
 
 def initial_problem(name, statement, table_path, baseline):
@@ -54,7 +57,10 @@ def initial_problem(name, statement, table_path, baseline):
 def fitness_components(row, writes):
     if row["error"]:
         return {"execution_error": -1.0}
-    panel = row.get("result", {}).get("panel")
+    result = row.get("result", {})
+    if "demonstration_logprob" in result:
+        return {"target_logprob_gain": result["demonstration_logprob"]["gain"]}
+    panel = result.get("panel")
     if panel is not None:
         if "logprob_gain" in panel:
             return {"logprob_gain": panel["logprob_gain"]}
@@ -88,18 +94,22 @@ def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_co
     writes = compile_program(source, bank)
     components = fitness_components(row, writes)
     generic = "result" in row
-    if unchanged_writes and unchanged_proof_cost and "panel" not in row.get("result", {}):
-        components["unchanged_state" if generic else "unchanged_proof"] = -unchanged_proof_cost * unchanged_writes
-    if robust:
-        components["strength_robustness"] = 0.25
-    if novelty_reward:
-        components["state_novelty" if generic else "proof_novelty"] = novelty_reward
-    if reasoning_reward:
-        components["reasoning_diversity"] = reasoning_reward
+    if "demonstration_logprob" not in row.get("result", {}):
+        if unchanged_writes and unchanged_proof_cost and "panel" not in row.get("result", {}):
+            components["unchanged_state" if generic else "unchanged_proof"] = -unchanged_proof_cost * unchanged_writes
+        if robust:
+            components["strength_robustness"] = 0.25
+        if novelty_reward:
+            components["state_novelty" if generic else "proof_novelty"] = novelty_reward
+        if reasoning_reward:
+            components["reasoning_diversity"] = reasoning_reward
     active = set(row["write_lines"])
     result = result_of(row)
     entry = dict(source=source, fitness=sum(components.values()), components=components, error=row["error"],
                  active_writes=sorted(active), active_features=sorted({op.name for op in writes if op.line in active}))
+    if "activation_coverage" in row:
+        entry["activation_coverage"] = row["activation_coverage"]
+        entry["compiled_write_count"] = len(writes)
     if generic:
         entry["result"] = result
     else:
@@ -115,6 +125,10 @@ def rank(entry):
         if "logprob_gain" in panel:
             return panel["logprob_gain"], len(entry["active_writes"])
         return panel["net_exact"], panel["partial_gain"], len(entry["active_writes"])
+    if "demonstration_logprob" in result:
+        return entry["fitness"], result["passed"], result["demonstration_accuracy"], len(entry["active_writes"])
+    if "demonstration_accuracy" in result:
+        return result["passed"], result["demonstration_accuracy"], entry["fitness"], len(entry["active_writes"])
     return (result["passed"], entry["fitness"], len(entry["active_writes"]))
 
 
@@ -215,6 +229,25 @@ def compare_proposal(problem, parents, source, candidate, active_lines, bank):
     return changes, unchanged_writes
 
 
+def arc_diversity(problem, proposals):
+    entries = problem["individuals"]
+    new_ids = {proposal["child"] for proposal in proposals if proposal["status"] == "evaluated"}
+    grids = {key: entry["result"]["state"] for key, entry in entries.items()
+             if not entry["error"] and entry["result"]["state"]}
+    current = {grids[key] for key in new_ids & grids.keys()}
+    earlier = {grid for key, grid in grids.items() if key not in new_ids}
+    new_grids = current - earlier
+    previous = problem["generations"][-1].get("diversity", {}) if problem["generations"] else {}
+    program_streak = 0 if new_ids else previous.get("rounds_without_new_programs", 0) + 1
+    grid_streak = 0 if new_grids else previous.get("rounds_without_new_grids", 0) + 1
+    alerts = [f"no_new_{kind}" for kind, streak in (("programs", program_streak), ("grids", grid_streak))
+              if streak >= ARC_DIVERSITY_ALERT_ROUNDS]
+    return dict(new_programs=len(new_ids), distinct_grids=len(current), new_distinct_grids=len(new_grids),
+                total_distinct_grids=len(earlier | current), rounds_without_new_programs=program_streak,
+                rounds_without_new_grids=grid_streak, alerts=alerts,
+                duplicate_proposals=sum(proposal["status"] == "cached" for proposal in proposals))
+
+
 def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
     """Build one generation, yielding complete evaluation batches to the runner."""
     cache = problem["individuals"]
@@ -245,6 +278,7 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
 
     requests = []
     constructs_programs = cfg.get("task") == "arc"
+    task_operators = cfg.get("puzzle_metric") == "target_logprob_gain"
     context = dict(proof_chars=cfg.get("proof_context_chars", 600),
                    diagnostic_chars=cfg.get("diagnostic_context_chars", 450),
                    feature_labels=problem.get("feature_labels"),
@@ -271,12 +305,18 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                 if source is not None and source not in by_source:
                     propose(source, "instruction_trial", [])
                     break
-        if cfg["mutations"]:
+        if cfg["mutations"] and task_operators:
+            children = list(instruction_mutations(cache[starter]["source"], bank, by_source, rng, cfg["mutations"]))
+            for source in children:
+                propose(source, "mutation", [starter])
+            for _ in range(cfg["mutations"] - len(children)):
+                propose(None, "mutation", [starter], "No unused valid single-instruction mutation")
+        elif cfg["mutations"]:
             mutation = prompt_ids(writer, problem["statement"], bank, cache[starter], **context)
             requests += [("mutation", [starter], mutation)] * cfg["mutations"]
         if partner is not None and cfg["crossovers"]:
             remaining = cfg["crossovers"]
-            limit = min(cfg.get("conditional_crossovers", 0), remaining)
+            limit = remaining if task_operators else min(cfg.get("conditional_crossovers", 0), remaining)
             if limit:
                 candidates = conditional_candidates(cache[starter]["source"], cache[partner]["source"],
                                                     bank, by_source, rng, limit)
@@ -284,7 +324,10 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                     propose(source, "crossover", [starter, partner])
                     proposals[-1]["mode"] = "conditional"
                     remaining -= 1
-            if remaining:
+            if remaining and task_operators:
+                for _ in range(remaining):
+                    propose(None, "crossover", [starter, partner], "No unused valid conditional crossover")
+            elif remaining:
                 crossover = prompt_ids(writer, problem["statement"], bank, cache[starter], cache[partner], **context)
                 requests += [("crossover", [starter, partner], crossover)] * remaining
     batch_size = cfg.get("batch_size", 1)
@@ -315,6 +358,18 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                 proposals[-1]["writer_reply"] = reply
             if token_ids:
                 proposals[-1]["token_ids"] = token_ids[0]
+
+    if cfg.get("try_unused_instructions"):
+        wasted_slots = [i for i, event in enumerate(proposals, 1) if event["status"] in {"invalid", "cached"}]
+        if wasted_slots:
+            tried = {op.name for source in by_source for op in compile_program(source, bank)}
+            strengths = [(name, 1.0) for name in bank if name not in tried]
+            strengths += [(name, strength) for strength in (-1.0, 0.5, -0.5, 1.0) for name in bank]
+            trials = (f"write({name!r}, {strength})" for name, strength in dict.fromkeys(strengths))
+            fresh = (source for source in trials if source not in by_source)
+            for index, source in zip(wasted_slots, fresh):
+                propose(source, "instruction_trial", [])
+                proposals[-1]["replaces_proposal"] = index
 
     rows = (yield list(pending), None) if pending else []
     evaluated = list(zip(pending.items(), rows, strict=True))
@@ -370,6 +425,8 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                 problem, proposal["parents"], child["source"], child.get("lean", child), child["active_writes"], bank)
     generation = dict(number=len(problem["generations"]), starter=starter, proposals=proposals,
                       survivors=survivors(cache, next_pool, cfg["population"]), robustness_checks=len(probes))
+    if cfg.get("puzzle_metric") == "target_logprob_gain":
+        generation["diversity"] = arc_diversity(problem, proposals)
     problem["generations"].append(generation)
     return generation
 
@@ -609,10 +666,18 @@ def cache_scope(model, adapter, cfg):
     settings["reasoning_diversity_weight"] = cfg.get("reasoning_diversity_weight", 0.0)
     if cfg.get("task") == "arc":
         settings["program_construction"] = "generation_budget"
+        if cfg.get("fitness_scope") != "panel":
+            settings["activation_coverage_version"] = 1
         if "tokens_per_test_grid" in cfg:
             settings["tokens_per_test_grid"] = cfg["tokens_per_test_grid"]
         if cfg.get("demonstration_partial_credit"):
             settings["demonstration_partial_credit"] = True
+            settings["demonstration_fitness_version"] = 2
+        if cfg.get("puzzle_metric"):
+            settings["puzzle_metric"] = cfg["puzzle_metric"]
+            settings["puzzle_operator_version"] = 1
+        if cfg.get("arc_instruction_bank") == "random":
+            settings["random_instruction_seed"] = cfg["seed"]
     return dict(model=str(model), weights=weights, model_metadata=metadata, adapter=adapter,
                 evaluation=settings, fitness_version=FITNESS_VERSION,
                 feature_version=feature_version(cfg), prompt=prover_prompt + cfg.get("reply_prefix", SUFFIX),
@@ -636,8 +701,13 @@ def materialize_span_table(root, prover, problem, cfg, evaluator, destination):
     scope = {key: evaluator[key] for key in ("model", "weights", "model_metadata", "adapter",
                                              "feature_version", "backend", "prompt")}
     scope.update(layers=cfg["layers"], max_spans=cfg["max_spans"])
+    options = {}
     if cfg["feature_method"] == "grid_role_contrasts":
         discover = discover_grid_roles
+        if cfg.get("arc_instruction_bank") == "random":
+            scope["random_instruction_seed"] = cfg["seed"]
+            digest = hashlib.sha256(f"{cfg['seed']}:{problem.statement}".encode()).digest()
+            options["control_rng"] = np.random.default_rng(int.from_bytes(digest, "big"))
         cache = TheoremCache(root / "grid-role-features", problem.statement, scope)
     else:
         scope["lean"] = evaluator["lean"]
@@ -645,7 +715,7 @@ def materialize_span_table(root, prover, problem, cfg, evaluator, destination):
         cache = TheoremCache(root / "span-features", problem.thm, scope)
 
     def build(path):
-        bank, labels = discover(prover, problem, cfg["layers"], cfg["max_spans"])
+        bank, labels = discover(prover, problem, cfg["layers"], cfg["max_spans"], **options)
         if len(bank) < 2:
             raise ValueError(f"The prover produced fewer than two usable features for {problem.name}")
         save_table(bank, path, labels=labels)
@@ -658,7 +728,7 @@ def arc_budget(puzzle, cfg):
 
 
 def arc_prediction(row):
-    return {key: row[key] for key in ("proof", "error", "proof_tokens") if key in row}
+    return {key: row[key] for key in ("proof", "error", "proof_tokens", "activation_coverage") if key in row}
 
 
 def evaluate_arc_test(prover, puzzles, saved, banks, cfg, out, generation):
@@ -672,15 +742,17 @@ def evaluate_arc_test(prover, puzzles, saved, banks, cfg, out, generation):
         prefix = cfg["reply_prefix"]
         for name, puzzle in puzzles.items():
             record = saved[name]
-            survivor = next((key for key in record["generations"][generation]["survivors"]
-                             if record["individuals"][key]["active_writes"]), None)
+            survivors = record["generations"][generation]["survivors"]
+            survivor = next((key for key in survivors if cfg.get("puzzle_metric") == "target_logprob_gain"
+                             or record["individuals"][key]["active_writes"]), None)
             source = record["individuals"][survivor]["source"] if survivor else None
             inputs = {"train": puzzle["train"], "test": [{"input": pair["input"]} for pair in puzzle["test"]]}
             problem = arc.SteeringProblem(prover, name, inputs, template, prefix)
             budget = arc_budget(inputs, cfg)
-            baseline = run_proof(prover, problem, {}, None, budget)
-            steered = (run_proof(prover, problem, banks[name], source, budget, require_write=False)
-                       if source else baseline)
+            codes = [None, source] if source else [None]
+            rows = generate_rollouts(prover, problem, codes, banks[name], budget, cfg["batch_size"],
+                                     vectorized=True, measure_activations=True)
+            baseline, steered = rows[0], rows[-1]
             predictions[name] = dict(program=survivor, token_budget=budget,
                                      baseline=arc_prediction(baseline), steered=arc_prediction(steered))
         atomic_trace(path, predictions)
@@ -723,14 +795,49 @@ def evaluate_shared_arc_test(prover, puzzles, bank, record, cfg, out, generation
     return score_arc_predictions(puzzles, predictions, path, generation)
 
 
-def score_arc_practice(live, problems, codes, bank, cfg, scales=None, baseline=None):
-    batches = {}
+def score_arc_target(live, problem, codes, bank, cfg, scales=None):
     prefix = live.tok.encode('{"outputs":[\n', add_special_tokens=False)
-    for name, problem in problems.items():
-        grid = problem.puzzle["test"][0]["output"]
-        target = live.tok.encode(json.dumps(grid, separators=(",", ":")), add_special_tokens=False)
-        batches[name] = score_target_tokens(live, problem.ids + prefix, target, codes, bank,
-                                            problem.first, len(problem.ids), cfg["batch_size"], scales)
+    grid = problem.puzzle["test"][0]["output"]
+    target = live.tok.encode(json.dumps(grid, separators=(",", ":")), add_special_tokens=False)
+    return score_target_tokens(live, problem.ids + prefix, target, codes, bank,
+                               problem.first, len(problem.ids), cfg["batch_size"], scales)
+
+
+def record_arc_target_score(row, score, baseline=None):
+    mean = score["logprob"]
+    failure = score["error"] or (None if math.isfinite(mean) else "Non-finite grid token score")
+    if failure:
+        row.update(error=failure, passed=False)
+        row["result"].update(passed=False, diagnostic=failure)
+        return
+    baseline = mean if baseline is None else baseline
+    gain = mean - baseline
+    result = row["result"]
+    result["demonstration_logprob"] = dict(mean=mean, baseline=baseline, gain=gain)
+    result["diagnostic"] += f"; target log probability {gain:+.4f} nats/token vs unsteered"
+
+
+def generate_arc_scored_rollouts(prover, problem, codes, bank, cfg, scales=None):
+    rows = generate_rollouts(prover, problem, codes, bank, arc_budget(problem.puzzle, cfg), cfg["batch_size"],
+                             vectorized=True, steering_scales=scales,
+                             record_tokens=cfg.get("record_tokens", False), measure_activations=True)
+    scores = score_arc_target(prover, problem, codes, bank, cfg, scales)
+    for row, score in zip(rows, scores, strict=True):
+        row["target_score"] = score
+    return rows
+
+
+def verify_arc_scored_rollouts(problem, rows, baseline):
+    verified = problem.verify(rows)
+    for row in verified:
+        score = row.pop("target_score")
+        if not row["error"]:
+            record_arc_target_score(row, score, baseline)
+    return verified
+
+
+def score_arc_practice(live, problems, codes, bank, cfg, scales=None, baseline=None):
+    batches = {name: score_arc_target(live, problem, codes, bank, cfg, scales) for name, problem in problems.items()}
     results = []
     for batch in zip(*batches.values(), strict=True):
         result, error = summarize_logprob(dict(zip(batches, batch, strict=True)), baseline)
@@ -816,7 +923,7 @@ def run_arc_panel(pipeline, fields, cfg):
         budgets = {name: arc_budget(puzzle, cfg) for name, puzzle in puzzles.items()}
         if record is None:
             if not destination.exists():
-                extraction = problems.values() if not practice_metric else [
+                extraction = [
                     arc.SteeringProblem(live, name, {"train": puzzle["train"], "test": []}, prompt, prefix)
                     for name, puzzle in puzzles.items()
                 ]
@@ -899,7 +1006,8 @@ def run(args, statements, cfg):
     path = out / "evolution.json"
     model = checkpoint_path(args.model, getattr(args, "revision", None))
     is_arc = cfg.get("task") == "arc"
-    demonstration_credit = is_arc and cfg.get("demonstration_partial_credit", False)
+    target_fitness = is_arc and cfg.get("puzzle_metric") == "target_logprob_gain"
+    demonstration_credit = is_arc and (target_fitness or cfg.get("demonstration_partial_credit", False))
     test_puzzles = statements if demonstration_credit else None
     if test_puzzles is not None:
         statements = {name: arc.demonstration_fold(puzzle) for name, puzzle in test_puzzles.items()}
@@ -957,7 +1065,7 @@ def run(args, statements, cfg):
         from ..model.live import Live
 
         prover = Live(str(model), str(args.prover_adapter) if args.prover_adapter else None)
-        embed = lru_cache(maxsize=512)(prover.embed_text) if cfg.get("novelty_weight", 0.0) else None
+        embed = lru_cache(maxsize=512)(prover.embed_text) if cfg.get("novelty_weight", 0.0) and not target_fitness else None
         writer = prover if manifest["prover"] == manifest["writer"] else Live(
             str(model), str(args.writer_adapter) if args.writer_adapter else None)
         for live in dict.fromkeys((prover, writer)):
@@ -986,11 +1094,18 @@ def run(args, statements, cfg):
                     feature_cache_hit = cached is not None
                     if cached is None:
                         if span_features:
+                            extraction_problem = problem
+                            if is_arc:
+                                extraction_problem = arc.SteeringProblem(
+                                    prover, name, {"train": statement["train"], "test": []}, template, prefix)
                             feature_cache_hit = materialize_span_table(
-                                args.cache_dir, prover, problem, cfg, scope, destination)
+                                args.cache_dir, prover, extraction_problem, cfg, scope, destination)
                         budget = arc_budget(statement, cfg) if is_arc else cfg["proof_tokens"]
                         baseline = run_proof(prover, problem, {}, None, budget, capture_tokens=True)
                         problem.verify([baseline])
+                        if target_fitness and not baseline["error"]:
+                            score, = score_arc_target(prover, problem, [None], {}, cfg)
+                            record_arc_target_score(baseline, score)
                         if baseline["error"]:
                             raise RuntimeError(baseline["error"])
                         if not span_features:
@@ -1038,14 +1153,28 @@ def run(args, statements, cfg):
                                            if p["status"] == "evaluated")
                 log(f"{name} generation {number}: {len(generation['survivors'])} survivors, "
                     f"{len(record['individuals'])} cached programs · {path}")
+                if diversity := generation.get("diversity"):
+                    log(f"{name} generation {number} diversity: {diversity['new_programs']} new programs, "
+                        f"{diversity['duplicate_proposals']} duplicate proposals, "
+                        f"{diversity['new_distinct_grids']} new grids, {diversity['total_distinct_grids']} distinct overall")
+                    for alert in diversity["alerts"]:
+                        kind = alert.removeprefix("no_new_")
+                        log(f"WARNING: {name} generation {number}: no new {kind} for "
+                            f"{diversity[f'rounds_without_new_{kind}']} generations")
 
         def generate(name, codes, scales):
+            problem, bank = problems[name], banks[name]
+            if target_fitness:
+                return generate_arc_scored_rollouts(prover, problem, codes, bank, cfg, scales)
             budget = arc_budget(statements[name], cfg) if is_arc else cfg["proof_tokens"]
-            return generate_rollouts(prover, problems[name], codes, banks[name], budget,
-                                     cfg["batch_size"], vectorized=True, steering_scales=scales,
-                                     record_tokens=cfg.get("record_tokens", False))
+            return generate_rollouts(prover, problem, codes, bank, budget, cfg["batch_size"],
+                                     vectorized=True, steering_scales=scales,
+                                     record_tokens=cfg.get("record_tokens", False), measure_activations=is_arc)
 
         def verify(name, rows):
+            if target_fitness:
+                baseline = saved[name]["baseline"]["result"]["demonstration_logprob"]["mean"]
+                return verify_arc_scored_rollouts(problems[name], rows, baseline)
             return problems[name].verify(rows, verdict_cache=verdict_caches[name])
 
         for _ in schedule([(name, work_for(name)) for name in statements], generate, verify, args.verify_workers):
@@ -1066,6 +1195,8 @@ def main(argv=None):
     parser.add_argument("--arc-mode", choices=("activation_steering", "grid_programs"),
                         help="Choose the ARC program representation")
     parser.add_argument("--arc-scope", choices=("panel", "puzzle"), help="Share ARC instructions and fitness across puzzles")
+    parser.add_argument("--arc-instruction-bank", choices=("extracted", "random"),
+                        help="Use extracted activation directions or their matched random control")
     parser.add_argument("--print-config", action="store_true", help="Show the resolved config and exit before loading models")
     parser.add_argument("--problem-file", "--statement-file", dest="statement_files", action="append",
                         help="Lean theorem file or labeled ARC JSON puzzle; may be repeated")
@@ -1091,8 +1222,8 @@ def main(argv=None):
     parser.add_argument("--no-robustness", dest="robustness", action="store_false")
     overrides = vars(parser.parse_args(argv))
     try:
-        if {"arc_mode", "arc_scope"} & overrides.keys() and overrides.get("task") != "arc":
-            parser.error("--arc-mode and --arc-scope require --task arc")
+        if {"arc_mode", "arc_scope", "arc_instruction_bank"} & overrides.keys() and overrides.get("task") != "arc":
+            parser.error("ARC mode, scope, and instruction bank options require --task arc")
         pipeline, run_fields, cfg = resolve_pipeline(overrides.get("config"), overrides)
         if overrides.get("task") == "arc":
             if overrides.get("print_config"):
@@ -1104,7 +1235,9 @@ def main(argv=None):
             elif cfg.get("fitness_scope") == "panel":
                 run_arc_panel(pipeline, run_fields, cfg)
             else:
-                run(argparse.Namespace(**run_fields, pipeline=pipeline), load_arc_problems(pipeline), cfg)
+                puzzles = load_arc_problems(pipeline, require_test_outputs=not (
+                    cfg.get("puzzle_metric") == "target_logprob_gain" or cfg.get("demonstration_partial_credit")))
+                run(argparse.Namespace(**run_fields, pipeline=pipeline), puzzles, cfg)
             return
         if overrides.get("baseline_only"):
             parser.error("--baseline-only is currently available for --task arc")

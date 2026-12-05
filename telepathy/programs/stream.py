@@ -181,7 +181,8 @@ def score(live, ids, target, code, table, first, per_token=False, positions=None
 
 
 def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None,
-                  temperature=0.0, audits=None, capture_tokens=False, vectorized=False, steering_scales=None):
+                  temperature=0.0, audits=None, capture_tokens=False, vectorized=False, steering_scales=None,
+                  measure_activations=False):
     """Generate proofs for the same prompt using independent steering programs on batched GPU passes."""
     import mlx.core as mx
     from mlx_lm.models.cache import KVCache, make_prompt_cache
@@ -190,6 +191,8 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
     width = len(codes)
     if steering_scales is not None and not vectorized:
         raise ValueError("steering scales require vectorized programs")
+    if measure_activations and not vectorized:
+        raise ValueError("activation coverage requires vectorized programs")
     if not width:
         return []
     audits = audits if audits is not None else [None] * width
@@ -201,7 +204,7 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
     cache = make_prompt_cache(live.model)
     if vectorized:
         from .vector import VectorBatch
-        vector = VectorBatch(codes, table, cap, steering_scales)
+        vector = VectorBatch(codes, table, cap, steering_scales, measure_activations=measure_activations)
     pending = None
     # Keep stochastic batches intact so dropping rows cannot change RNG draws.
     compact = sample is None and bool(cache) and all(type(layer) is KVCache for layer in cache)
@@ -229,7 +232,7 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
 
     def finish_vector_pass(output):
         if pending is not None:
-            results = pending.finish(output, [audits[i] for i in lanes])
+            results = pending.finish(output, [audits[i] for i in lanes], [active[i] for i in lanes])
             for i, (applied, error) in zip(lanes, results, strict=True):
                 stats[i]["applied"] |= applied
                 if error:

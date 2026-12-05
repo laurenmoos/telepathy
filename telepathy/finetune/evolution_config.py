@@ -58,7 +58,7 @@ TASK_COMPONENTS = {
     "checkpoints": ("checkpoints", {}),
     "problem_selection": ("theorem_selection", {"files": "statement_files", "mode": "arc_mode"}),
     "prompts": ("prompts", {}),
-    "instruction_extraction": ("instruction_extraction", {"scope": "instruction_scope"}),
+    "instruction_extraction": ("instruction_extraction", {"scope": "instruction_scope", "bank": "arc_instruction_bank"}),
     "feature_cache": ("feature_cache", {}),
     "solver_generation": ("steered_proof_generation", {"tokens": "proof_tokens"}),
     "verification": ("lean_verification", {}),
@@ -85,6 +85,7 @@ OPTIONAL_SEARCH_FIELDS = {
     "unchanged_proof_cost": 0.05,
     "reuse_evaluations": True,
     "demonstration_partial_credit": False,
+    "arc_instruction_bank": "extracted",
     "tokens_per_test_grid": 0,
 }
 RUN_FIELDS = (
@@ -242,6 +243,8 @@ def resolve_pipeline(path, overrides):
             raise ValueError("tokens_per_test_grid must be nonnegative")
         if values["panel_metric"] not in {"practice_logprob", "grid_matches"}:
             raise ValueError("ARC panel_metric must be practice_logprob or grid_matches")
+        if values["puzzle_metric"] not in {"target_logprob_gain", "grid_matches"}:
+            raise ValueError("ARC puzzle_metric must be target_logprob_gain or grid_matches")
         scope = overrides.get("arc_scope")
         if values["demonstration_partial_credit"] and scope is None and not (
             "instruction_scope" in custom.get("instruction_extraction", {}) or
@@ -255,6 +258,13 @@ def resolve_pipeline(path, overrides):
             raise ValueError("ARC instruction extraction and fitness must both use panel scope or both use puzzle scope")
         if values["fitness_scope"] == "panel" and values["demonstration_partial_credit"]:
             raise ValueError("Use puzzle scope for held-back demonstration partial credit")
+        if values["arc_instruction_bank"] not in {"extracted", "random"}:
+            raise ValueError("ARC instruction_extraction.bank must be extracted or random")
+        if values["arc_instruction_bank"] == "random" and (
+            values["arc_mode"] != "activation_steering" or values["fitness_scope"] != "puzzle"
+            or not (values["demonstration_partial_credit"] or values["puzzle_metric"] == "target_logprob_gain")
+        ):
+            raise ValueError("The random instruction bank requires per-task activation steering with a held-out demonstration")
         if values["evaluation_files"] and (values["arc_mode"] != "activation_steering" or values["fitness_scope"] != "panel"):
             raise ValueError("ARC evaluation_files require panel-wide activation steering")
     if (task == "arc" and values["arc_mode"] == "grid_programs" and "out" not in overrides
@@ -302,6 +312,11 @@ def resolve_pipeline(path, overrides):
             if values["panel_metric"] == "practice_logprob":
                 cfg["panel_metric"] = "practice_logprob"
             cfg["prompts"]["panel_context"] = panel_context
+        else:
+            if values["puzzle_metric"] == "target_logprob_gain":
+                cfg["puzzle_metric"] = values["puzzle_metric"]
+            if values["try_unused_instructions"]:
+                cfg["try_unused_instructions"] = True
         cfg["task"] = task
         pipeline.pop("instruction_set")
     if task != "lean" or values["reply_prefix"] != SUFFIX:

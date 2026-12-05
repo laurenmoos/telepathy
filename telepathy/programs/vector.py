@@ -146,7 +146,7 @@ def compile_program(code, table):
 class VectorBatch:
     """Compile one program per proof, then pack their writes into a matrix multiply."""
 
-    def __init__(self, codes, table, cap, scales=None):
+    def __init__(self, codes, table, cap, scales=None, *, measure_activations=False):
         import mlx.core as mx
 
         self.programs = [compile_program(code or "", table) for code in codes]
@@ -154,6 +154,7 @@ class VectorBatch:
         if len(self.scales) != len(codes):
             raise ValueError("expected one steering strength per program")
         self.cap = cap
+        self.measure_activations = measure_activations
         read_names = {name for program in self.programs for write in program for name in write.amount.reads}
         write_names = {write.name for program in self.programs for write in program}
         self.read_matrices = {}
@@ -186,6 +187,8 @@ class VectorPass:
         self.length = length
         self.reads = {}
         self.flags = []
+        self.coverage = []
+        self.eligible = max(0, start + length - max(start, first))
         self.operations = {
             "add": operator.add, "sub": operator.sub, "mul": operator.mul, "neg": operator.neg,
             "gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le,
@@ -219,6 +222,7 @@ class VectorPass:
             return h
         names, directions = self.batch.write_matrices[layer]
         rows = []
+        targets = []
         for row, lane in enumerate(self.lanes):
             amounts, cached = {}, {}
             invalid = mx.array(False)
@@ -230,6 +234,8 @@ class VectorPass:
                 invalid = invalid | mx.any(~mx.isfinite(raw))
                 self.flags.append((row, op.line, mx.any(raw != 0)))
                 amounts[op.name] = amounts.get(op.name, 0) + raw
+            if amounts:
+                targets.append(row)
             zero = mx.zeros(self.length)
             packed = mx.stack([amounts.get(name, zero) for name in names], axis=-1)
             if self.batch.cap is not None:
@@ -238,9 +244,15 @@ class VectorPass:
             self.flags.append((row, -1, invalid))
         delta = mx.stack(rows) @ directions
         self.flags.extend((row, 0, mx.any(delta[row] != 0)) for row in range(len(rows)))
-        return h + delta.astype(h.dtype)
+        updated = h + delta.astype(h.dtype)
+        if self.batch.measure_activations and targets and self.eligible:
+            changed = (updated != h) & self.mask[:, None]
+            counts = mx.stack((mx.sum(mx.any(changed, axis=-1), axis=1),
+                               mx.sum(changed, axis=(1, 2))), axis=1)
+            self.coverage.append((layer, targets, h.shape[-1], counts))
+        return updated
 
-    def finish(self, logits, audits):
+    def finish(self, logits, audits, active_rows=None):
         """Record executed write sites without tracing Python lines."""
         import mlx.core as mx
 
@@ -248,7 +260,7 @@ class VectorPass:
         if not self.flags:
             return statuses
         measured = mx.stack([flag for _, _, flag in self.flags])
-        mx.eval(logits, measured)
+        mx.eval(logits, measured, *(counts for _, _, _, counts in self.coverage))
         for (row, line, _), active in zip(self.flags, measured.tolist(), strict=True):
             if not active:
                 continue
@@ -259,4 +271,17 @@ class VectorPass:
                 statuses[row] = True, error
             elif audits[row] is not None:
                 audits[row].setdefault("writes", set()).add(line)
+        for layer, targets, width, counts in self.coverage:
+            values = counts.tolist()
+            for row in targets:
+                audit = audits[row]
+                if audit is None or (active_rows is not None and not active_rows[row]):
+                    continue
+                changed_vectors, changed_values = values[row]
+                totals = audit.setdefault("activation_counts", {}).setdefault(
+                    layer, dict(eligible_vectors=0, changed_vectors=0, eligible_values=0, changed_values=0))
+                totals["eligible_vectors"] += self.eligible
+                totals["changed_vectors"] += changed_vectors
+                totals["eligible_values"] += self.eligible * width
+                totals["changed_values"] += changed_values
         return statuses

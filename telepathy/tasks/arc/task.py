@@ -29,9 +29,13 @@ def load_problem(path, *, require_test_outputs=True):
 
 
 def prompt_input(problem):
+    def size(grid):
+        return [len(grid), len(grid[0])]
+
     return json.dumps({
-        "train": [{"input": pair["input"], "output": pair["output"]} for pair in problem["train"]],
-        "test": [{"input": pair["input"]} for pair in problem["test"]],
+        "train": [{"input": pair["input"], "input_size": size(pair["input"]),
+                   "output": pair["output"], "output_size": size(pair["output"])} for pair in problem["train"]],
+        "test": [{"input": pair["input"], "input_size": size(pair["input"])} for pair in problem["test"]],
     }, separators=(",", ":"))
 
 
@@ -44,7 +48,7 @@ def demonstration_fold(problem):
     """Use the last visible example as a prediction target during program search."""
     examples = problem["train"]
     if len(examples) < 2:
-        raise ValueError("Demonstration partial credit requires at least two examples per puzzle")
+        raise ValueError("Holding out a demonstration requires at least two demonstrations per puzzle")
     return {"train": examples[:-1], "test": examples[-1:]}
 
 

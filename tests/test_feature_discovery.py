@@ -120,6 +120,31 @@ def test_arc_contrasts_use_prompt_roles_without_test_answers(monkeypatch):
     assert prompt_input(changed_answer) == statement
 
 
+def test_arc_random_instruction_control_matches_layout_and_recalibrates(monkeypatch):
+    import numpy as np
+    from telepathy.instructions import features
+
+    hidden = np.array([[0., 0., 0.], [2., 0., 0.], [0., 3., 0.], [0., 0., 4.]])
+
+    def samples(*args):
+        for layer in (6, 12):
+            yield layer, hidden, [("Usable", np.array([1., 0., 0.])), ("Degenerate", np.zeros(3))]
+
+    monkeypatch.setattr(features, "grid_role_samples", samples)
+    real, labels = features.discover_grid_roles(None, None, [6, 12], 2)
+    control, control_labels = features.discover_grid_roles(
+        None, None, [6, 12], 2, control_rng=np.random.default_rng(9))
+    repeat, _ = features.discover_grid_roles(None, None, [6, 12], 2, control_rng=np.random.default_rng(9))
+    assert list(real) == list(control)
+    assert labels == control_labels
+    for name, (layer, direction, center, spread) in control.items():
+        assert layer == real[name][0]
+        assert not np.allclose(direction, real[name][1])
+        np.testing.assert_array_equal(direction, repeat[name][1])
+        np.testing.assert_allclose(np.linalg.norm(direction), 1.0)
+        np.testing.assert_allclose([center, spread], [(hidden @ direction).mean(), (hidden @ direction).std()])
+
+
 def test_arc_panel_pools_original_contrasts_with_equal_puzzle_weights(monkeypatch):
     import numpy as np
     from telepathy.instructions import features

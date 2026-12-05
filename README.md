@@ -46,25 +46,24 @@ telepathy/run.sh steering --config telepathy/finetune/evolution.yaml --print-con
 telepathy/run.sh steering --config telepathy/finetune/evolution.yaml
 ```
 
+See [one steering program per ARC task](telepathy/tasks/arc/README.md) for a
+worked example of the grids Qwen sees on each pass.
+
 For ARC, list labeled puzzle JSONs under `tasks.arc.problem_selection.files`
 or pass `--problem-file` once per puzzle. Both modes require an exact match
-for every test grid. ARC-AGI extracts features by contrasting the mean
-activations of visible grid roles in one solver prompt pass. Demonstration
-outputs are contrasted with their paired inputs, and test inputs with
-demonstration inputs. The expected test outputs never enter this pass.
+for every test grid. ARC-AGI extracts features by contrasting mean
+activations of visible grid roles. The activation pass contains only the
+retained demonstration pairs.
 The writer uses those labeled instructions to construct programs in generation
 0, using the normal mutation-plus-crossover proposal budget. Once programs
 survive, the writer can mutate them and the GA can recombine them.
 
 ARC activation steering defaults to panel scope. It pools the grid-role
 contrasts across the configured search puzzles once and saves one instruction
-bank. For each puzzle used for fitness, the last practice answer is excluded
+bank. For each puzzle used for fitness, the last demonstration output is excluded
 from those instructions and the solver prompt. The GA ranks programs by the
 mean per-token log probability of that answer, relative to unsteered Qwen.
-Each generation logs an actual guess, dimensions, and cell accuracy on a
-separate practice puzzle. List practice logging puzzles in
-`tasks.arc.problem_selection.practice_log_files`, or leave it empty to
-reserve the last search file. List separate test puzzles in
+List separate test puzzles in
 `tasks.arc.problem_selection.evaluation_files` to run
 the frozen winner and an unsteered baseline after the search. Test outputs
 may be omitted from those evaluation files.
@@ -72,11 +71,13 @@ ARC reserves `tasks.arc.solver_generation.tokens_per_test_grid` output
 tokens for each expected test grid, with `tokens` as the minimum per reply.
 The budget uses the number of test inputs and works with unlabeled puzzles.
 
-Set `fitness_scoring.demonstration_partial_credit: true` to search against
-one held-back demonstration per puzzle. Correctly shaped guesses earn the
-fraction of cells matched. The run saves one final prediction from the
-selected program and one unsteered prediction before scoring the original
-test outputs by exact match.
+Use `--arc-scope puzzle` to evolve a program per task with the last
+demonstration held out. Feature extraction sees only the retained
+demonstrations. The search prompt adds the held-out input and includes
+dimensions for visible grids. Fitness is the gain over unsteered Qwen in
+mean log probability per token of the correct held-out grid. After search,
+the runner saves predictions from the selected program and from unsteered
+Qwen before scoring the original test outputs by exact match.
 
 ```sh
 telepathy/run.sh steering --task arc --print-config

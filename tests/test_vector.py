@@ -53,9 +53,14 @@ def test_vectorized_generation_matches_the_interpreter_including_fired_writes():
     old_audits, new_audits = [{}, {}], [{}, {}]
     old = generate_many(live, [1, 2, 3], codes, table, 1, 4, audits=old_audits, capture_tokens=True)
     new = generate_many(live, [1, 2, 3], codes, table, 1, 4, audits=new_audits,
-                        capture_tokens=True, vectorized=True)
+                        capture_tokens=True, vectorized=True, measure_activations=True)
     assert new == old
     assert [audit.get("writes") for audit in new_audits] == [audit.get("writes") for audit in old_audits]
+    assert [set(audit["activation_counts"]) for audit in new_audits] == [{0}, {1}]
+    for audit in new_audits:
+        counts, = audit["activation_counts"].values()
+        assert 0 < counts["changed_vectors"] <= counts["eligible_vectors"]
+        assert 0 < counts["changed_values"] <= counts["eligible_values"]
 
 
 def test_conditional_crossover_selects_the_correct_parent_at_each_token():

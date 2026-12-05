@@ -64,6 +64,16 @@
       </table>
     </div>
   </section>
+  <section id="diversity" aria-labelledby="diversity-title" hidden>
+    <h2 id="diversity-title">Search diversity</h2>
+    <div class="scroll">
+      <table aria-labelledby="diversity-title">
+        <thead><tr><th>Task</th><th>Generation</th><th>New programs</th><th>Duplicate proposals</th>
+          <th>New grids</th><th>Total grids</th><th>Alerts</th></tr></thead>
+        <tbody id="diversity-results"></tbody>
+      </table>
+    </div>
+  </section>
   <section id="run-settings" aria-labelledby="settings-title" hidden>
     <h2 id="settings-title">Run configuration</h2>
     <dl id="settings"></dl>
@@ -82,7 +92,7 @@
     return node;
   }
 
-  function plot(points, total, sharedSearch, practiceFitness) {
+  function plot(points, total, sharedSearch, practiceFitness, puzzleLikelihood) {
     const left = 66, right = 614, top = 41, bottom = 244;
     const first = points[0].number, last = points.at(-1).number;
     const scores = points.map(p => p.mean_best);
@@ -92,10 +102,10 @@
     const x = n => first === last ? (left + right) / 2 : left + (n - first) / (last - first) * (right - left);
     const y = value => bottom - (value - low) / (high - low) * (bottom - top);
     const metric = practiceFitness ? "Mean practice grid log probability per token"
+      : puzzleLikelihood ? "Mean best target log-probability gain (nats/token)"
       : sharedSearch ? "Mean cell accuracy of the leading program" : "Aggregate fitness";
     const description = p => "Generation " + p.number + ", "
-      + (practiceFitness ? "mean practice log probability " : sharedSearch ? "mean cell accuracy " : "mean best fitness ")
-      + format.format(p.mean_best)
+      + metric.toLowerCase() + " " + format.format(p.mean_best)
       + (p.scored < total ? ", " + p.scored + " of " + total + " problems scored" : "");
     const nodes = [
       svg("title", {id: "chart-title"}, metric + " over generations"),
@@ -187,12 +197,34 @@
     byId("generation-results").replaceChildren(...rows);
   }
 
+  function renderDiversity(problems = []) {
+    const rows = problems.flatMap(problem => [...problem.generations].reverse().flatMap(generation => {
+      const diversity = generation.diversity;
+      if (!diversity) return [];
+      const alerts = diversity.alerts.map(alert => {
+        const kind = alert === "no_new_programs" ? "programs" : "grids";
+        return "No new " + kind + " for " + diversity["rounds_without_new_" + kind] + " rounds";
+      });
+      const row = document.createElement("tr");
+      for (const value of [problem.id, generation.number, diversity.new_programs, diversity.duplicate_proposals,
+                           diversity.new_distinct_grids, diversity.total_distinct_grids, alerts.join(". ") || "—"]) {
+        const cell = document.createElement("td");
+        cell.textContent = value;
+        row.append(cell);
+      }
+      return [row];
+    }));
+    byId("diversity").hidden = !rows.length;
+    byId("diversity-results").replaceChildren(...rows);
+  }
+
   function renderSettings(manifest = {}, panel, isArc) {
     const pipeline = manifest.pipeline || {};
     const checkpoints = pipeline.checkpoints || {};
     const config = {...pipeline.survivor_selection, ...pipeline.fitness_scoring, ...pipeline.crossover, ...manifest.config};
     const gridSearch = config.arc_mode === "grid_programs";
     const sharedSearch = config.fitness_scope === "panel";
+    const puzzleLikelihood = manifest.config?.puzzle_metric === "target_logprob_gain";
     const extraction = pipeline.instruction_extraction || {};
     const perLayer = extraction.max_spans ?? extraction.features_per_layer ?? config.max_spans ?? config.features_per_layer;
     const layerCount = (extraction.layers ?? config.layers)?.length;
@@ -214,9 +246,10 @@
       ["Conditional crossovers", gridSearch ? null : config.conditional_crossovers],
       [gridSearch ? "Direct Qwen / program token budget" : "Solver / writer token budget", config.proof_tokens != null && config.program_tokens != null
         ? config.proof_tokens + " / " + config.program_tokens : null],
-      ["Unsolved state novelty cap", gridSearch || sharedSearch ? null : config.novelty_weight],
+      ["Fitness", puzzleLikelihood ? "Target log-probability gain over unsteered Qwen" : null],
+      ["Unsolved state novelty cap", gridSearch || sharedSearch || puzzleLikelihood ? null : config.novelty_weight],
       [isArc ? "New reasoning rule bonus on solved puzzles" : "New verified route bonus",
-       gridSearch || sharedSearch ? null : config.reasoning_diversity_weight],
+       gridSearch || sharedSearch || puzzleLikelihood ? null : config.reasoning_diversity_weight],
     ].filter(([, value]) => value != null);
     byId("run-settings").hidden = !entries.length;
     byId("settings").replaceChildren(...entries.map(([label, value]) => {
@@ -234,6 +267,7 @@
     const isArc = trace.manifest?.config?.task === "arc";
     const gridSearch = trace.manifest?.config?.arc_mode === "grid_programs";
     const practiceFitness = trace.manifest?.config?.panel_metric === "practice_logprob";
+    const puzzleLikelihood = trace.manifest?.config?.puzzle_metric === "target_logprob_gain";
     document.title = gridSearch ? "ARC grid programs · Puzzle results"
       : isArc ? "ARC evolution · Puzzle results" : "Telepathy Evolution · Aggregate fitness";
     const points = (panel?.generations || []).filter(({mean_best}) => Number.isFinite(mean_best));
@@ -241,12 +275,13 @@
     byId("fitness").hidden = !points.length;
     byId("notice").hidden = Boolean(points.length);
     byId("notice").textContent = trace.message || "No fitness scores yet.";
-    renderMilestones(panel, isArc, trace.manifest?.config?.demonstration_partial_credit === true, gridSearch,
+    renderMilestones(panel, isArc, puzzleLikelihood || trace.manifest?.config?.demonstration_partial_credit === true, gridSearch,
       trace.manifest?.config?.fitness_scope === "panel", practiceFitness);
     renderSettings(trace.manifest, panel, isArc);
+    renderDiversity(trace.problems);
     if (points.length) {
       byId("coverage").hidden = !points.some(p => p.scored < panel.theorems);
-      plot(points, panel.theorems, trace.manifest?.config?.fitness_scope === "panel", practiceFitness);
+      plot(points, panel.theorems, trace.manifest?.config?.fitness_scope === "panel", practiceFitness, puzzleLikelihood);
     }
   }
 

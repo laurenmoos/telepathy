@@ -4,7 +4,7 @@ import ast
 from collections import Counter
 import re
 
-from ..programs.vector import Expr, compile_program
+from ..programs.vector import Expr, call, compile_program
 
 
 DIFF_PREFIX = "<<<<<<< SEARCH\n"
@@ -66,7 +66,7 @@ def conditional_candidates(parent_a, parent_b, bank, existing, rng, limit):
     """Try distinct gate directions and thresholds that both parents can read."""
     earliest_write = min(bank[op.name][0] for parent in (parent_a, parent_b)
                          for op in compile_program(parent, bank))
-    options = [(feature, threshold, reverse) for feature, entry in bank.items() if entry[0] <= earliest_write
+    options = [(feature, threshold, reverse) for feature in sorted(bank) if bank[feature][0] <= earliest_write
                for threshold in (0.0, -0.75, 0.75) for reverse in (False, True)]
     rng.shuffle(options)
     for feature, threshold, reverse in options:
@@ -75,6 +75,40 @@ def conditional_candidates(parent_a, parent_b, bank, existing, rng, limit):
             yield source
             limit -= 1
             if limit == 0:
+                return
+
+
+def instruction_mutations(parent, bank, existing, rng, limit):
+    """Replace one read/write instruction or scale one write in a compiled parent."""
+    tree = ast.parse(parent)
+    writes = {op.line: op for op in compile_program(parent, bank)}
+    edits = []
+    for node in ast.walk(tree):
+        is_write = call(node, "write", 2)
+        if not is_write and not call(node, "read", 1):
+            continue
+        edits.extend((node, 0, ast.Constant(name)) for name in sorted(bank) if name != node.args[0].value)
+        if is_write:
+            amount = writes[node.lineno].amount
+            original = ast.unparse(node.args[1])
+            for gain in (-1.0, 0.5, 1.5):
+                if amount.boolean:
+                    value = f"[{gain!r} if enabled else 0 for enabled in {original}]"
+                elif amount.op in {"read", "each", "in_reply"}:
+                    value = f"[{gain!r} * amount for amount in {original}]"
+                else:
+                    value = f"{gain!r} * ({original})"
+                edits.append((node, 1, ast.parse(value, mode="eval").body))
+    rng.shuffle(edits)
+    for node, index, replacement in edits:
+        original = node.args[index]
+        node.args[index] = replacement
+        source = submitted_program(ast.unparse(tree), bank)
+        node.args[index] = original
+        if source and source not in existing and changed_lines(parent, source, bank):
+            yield source
+            limit -= 1
+            if not limit:
                 return
 
 

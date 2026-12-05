@@ -1,0 +1,147 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="680" height="268" viewBox="0 0 680 268" role="img" aria-labelledby="title desc">
+  <title id="title">ARC-AGI task 0d3d703e</title>
+  <desc id="desc">Four demonstration pairs and one test pair. Each grid repeats the same row three times. Inputs and outputs are 312 to 456, 238 to 649, 586 to 192, 942 to 836, and 813 to 954.</desc>
+  <rect width="680" height="268" rx="12" fill="#f1f5f9"/>
+  <g font-family="system-ui, sans-serif" text-anchor="middle" fill="#172033">
+    <g transform="translate(16 12)">
+      <rect width="200" height="116" rx="8" fill="#fff" stroke="#cbd5e1"/>
+      <text x="100" y="22" font-size="15" font-weight="600">Demonstration 1</text>
+      <g stroke="#334155" stroke-width="1" shape-rendering="crispEdges">
+        <rect x="23" y="33" width="18" height="18" fill="#2ECC40"/>
+        <rect x="41" y="33" width="18" height="18" fill="#0074D9"/>
+        <rect x="59" y="33" width="18" height="18" fill="#FF4136"/>
+        <rect x="23" y="51" width="18" height="18" fill="#2ECC40"/>
+        <rect x="41" y="51" width="18" height="18" fill="#0074D9"/>
+        <rect x="59" y="51" width="18" height="18" fill="#FF4136"/>
+        <rect x="23" y="69" width="18" height="18" fill="#2ECC40"/>
+        <rect x="41" y="69" width="18" height="18" fill="#0074D9"/>
+        <rect x="59" y="69" width="18" height="18" fill="#FF4136"/>
+        <rect x="123" y="33" width="18" height="18" fill="#FFDC00"/>
+        <rect x="141" y="33" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="159" y="33" width="18" height="18" fill="#F012BE"/>
+        <rect x="123" y="51" width="18" height="18" fill="#FFDC00"/>
+        <rect x="141" y="51" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="159" y="51" width="18" height="18" fill="#F012BE"/>
+        <rect x="123" y="69" width="18" height="18" fill="#FFDC00"/>
+        <rect x="141" y="69" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="159" y="69" width="18" height="18" fill="#F012BE"/>
+      </g>
+      <path d="M23 51h54m-54 18h54M41 33v54m18-54v54M123 51h54m-54 18h54M141 33v54m18-54v54" fill="none" stroke="#172033" stroke-opacity=".65"/>
+      <path d="M90 60h20m-5-5 5 5-5 5" fill="none" stroke="#475569" stroke-width="2"/>
+      <text x="50" y="105" font-size="12">Input</text>
+      <text x="150" y="105" font-size="12">Output</text>
+    </g>
+    <g transform="translate(240 12)">
+      <rect width="200" height="116" rx="8" fill="#fff" stroke="#cbd5e1"/>
+      <text x="100" y="22" font-size="15" font-weight="600">Demonstration 2</text>
+      <g stroke="#334155" stroke-width="1" shape-rendering="crispEdges">
+        <rect x="23" y="33" width="18" height="18" fill="#FF4136"/>
+        <rect x="41" y="33" width="18" height="18" fill="#2ECC40"/>
+        <rect x="59" y="33" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="23" y="51" width="18" height="18" fill="#FF4136"/>
+        <rect x="41" y="51" width="18" height="18" fill="#2ECC40"/>
+        <rect x="59" y="51" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="23" y="69" width="18" height="18" fill="#FF4136"/>
+        <rect x="41" y="69" width="18" height="18" fill="#2ECC40"/>
+        <rect x="59" y="69" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="123" y="33" width="18" height="18" fill="#F012BE"/>
+        <rect x="141" y="33" width="18" height="18" fill="#FFDC00"/>
+        <rect x="159" y="33" width="18" height="18" fill="#870C25"/>
+        <rect x="123" y="51" width="18" height="18" fill="#F012BE"/>
+        <rect x="141" y="51" width="18" height="18" fill="#FFDC00"/>
+        <rect x="159" y="51" width="18" height="18" fill="#870C25"/>
+        <rect x="123" y="69" width="18" height="18" fill="#F012BE"/>
+        <rect x="141" y="69" width="18" height="18" fill="#FFDC00"/>
+        <rect x="159" y="69" width="18" height="18" fill="#870C25"/>
+      </g>
+      <path d="M23 51h54m-54 18h54M41 33v54m18-54v54M123 51h54m-54 18h54M141 33v54m18-54v54" fill="none" stroke="#172033" stroke-opacity=".65"/>
+      <path d="M90 60h20m-5-5 5 5-5 5" fill="none" stroke="#475569" stroke-width="2"/>
+      <text x="50" y="105" font-size="12">Input</text>
+      <text x="150" y="105" font-size="12">Output</text>
+    </g>
+    <g transform="translate(464 12)">
+      <rect width="200" height="116" rx="8" fill="#fff" stroke="#cbd5e1"/>
+      <text x="100" y="22" font-size="15" font-weight="600">Demonstration 3</text>
+      <g stroke="#334155" stroke-width="1" shape-rendering="crispEdges">
+        <rect x="23" y="33" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="41" y="33" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="59" y="33" width="18" height="18" fill="#F012BE"/>
+        <rect x="23" y="51" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="41" y="51" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="59" y="51" width="18" height="18" fill="#F012BE"/>
+        <rect x="23" y="69" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="41" y="69" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="59" y="69" width="18" height="18" fill="#F012BE"/>
+        <rect x="123" y="33" width="18" height="18" fill="#0074D9"/>
+        <rect x="141" y="33" width="18" height="18" fill="#870C25"/>
+        <rect x="159" y="33" width="18" height="18" fill="#FF4136"/>
+        <rect x="123" y="51" width="18" height="18" fill="#0074D9"/>
+        <rect x="141" y="51" width="18" height="18" fill="#870C25"/>
+        <rect x="159" y="51" width="18" height="18" fill="#FF4136"/>
+        <rect x="123" y="69" width="18" height="18" fill="#0074D9"/>
+        <rect x="141" y="69" width="18" height="18" fill="#870C25"/>
+        <rect x="159" y="69" width="18" height="18" fill="#FF4136"/>
+      </g>
+      <path d="M23 51h54m-54 18h54M41 33v54m18-54v54M123 51h54m-54 18h54M141 33v54m18-54v54" fill="none" stroke="#172033" stroke-opacity=".65"/>
+      <path d="M90 60h20m-5-5 5 5-5 5" fill="none" stroke="#475569" stroke-width="2"/>
+      <text x="50" y="105" font-size="12">Input</text>
+      <text x="150" y="105" font-size="12">Output</text>
+    </g>
+    <g transform="translate(128 140)">
+      <rect width="200" height="116" rx="8" fill="#fff" stroke="#cbd5e1"/>
+      <text x="100" y="22" font-size="15" font-weight="600">Demonstration 4</text>
+      <g stroke="#334155" stroke-width="1" shape-rendering="crispEdges">
+        <rect x="23" y="33" width="18" height="18" fill="#870C25"/>
+        <rect x="41" y="33" width="18" height="18" fill="#FFDC00"/>
+        <rect x="59" y="33" width="18" height="18" fill="#FF4136"/>
+        <rect x="23" y="51" width="18" height="18" fill="#870C25"/>
+        <rect x="41" y="51" width="18" height="18" fill="#FFDC00"/>
+        <rect x="59" y="51" width="18" height="18" fill="#FF4136"/>
+        <rect x="23" y="69" width="18" height="18" fill="#870C25"/>
+        <rect x="41" y="69" width="18" height="18" fill="#FFDC00"/>
+        <rect x="59" y="69" width="18" height="18" fill="#FF4136"/>
+        <rect x="123" y="33" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="141" y="33" width="18" height="18" fill="#2ECC40"/>
+        <rect x="159" y="33" width="18" height="18" fill="#F012BE"/>
+        <rect x="123" y="51" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="141" y="51" width="18" height="18" fill="#2ECC40"/>
+        <rect x="159" y="51" width="18" height="18" fill="#F012BE"/>
+        <rect x="123" y="69" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="141" y="69" width="18" height="18" fill="#2ECC40"/>
+        <rect x="159" y="69" width="18" height="18" fill="#F012BE"/>
+      </g>
+      <path d="M23 51h54m-54 18h54M41 33v54m18-54v54M123 51h54m-54 18h54M141 33v54m18-54v54" fill="none" stroke="#172033" stroke-opacity=".65"/>
+      <path d="M90 60h20m-5-5 5 5-5 5" fill="none" stroke="#475569" stroke-width="2"/>
+      <text x="50" y="105" font-size="12">Input</text>
+      <text x="150" y="105" font-size="12">Output</text>
+    </g>
+    <g transform="translate(352 140)">
+      <rect width="200" height="116" rx="8" fill="#fff" stroke="#cbd5e1"/>
+      <text x="100" y="22" font-size="15" font-weight="600">Test</text>
+      <g stroke="#334155" stroke-width="1" shape-rendering="crispEdges">
+        <rect x="23" y="33" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="41" y="33" width="18" height="18" fill="#0074D9"/>
+        <rect x="59" y="33" width="18" height="18" fill="#2ECC40"/>
+        <rect x="23" y="51" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="41" y="51" width="18" height="18" fill="#0074D9"/>
+        <rect x="59" y="51" width="18" height="18" fill="#2ECC40"/>
+        <rect x="23" y="69" width="18" height="18" fill="#7FDBFF"/>
+        <rect x="41" y="69" width="18" height="18" fill="#0074D9"/>
+        <rect x="59" y="69" width="18" height="18" fill="#2ECC40"/>
+        <rect x="123" y="33" width="18" height="18" fill="#870C25"/>
+        <rect x="141" y="33" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="159" y="33" width="18" height="18" fill="#FFDC00"/>
+        <rect x="123" y="51" width="18" height="18" fill="#870C25"/>
+        <rect x="141" y="51" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="159" y="51" width="18" height="18" fill="#FFDC00"/>
+        <rect x="123" y="69" width="18" height="18" fill="#870C25"/>
+        <rect x="141" y="69" width="18" height="18" fill="#AAAAAA"/>
+        <rect x="159" y="69" width="18" height="18" fill="#FFDC00"/>
+      </g>
+      <path d="M23 51h54m-54 18h54M41 33v54m18-54v54M123 51h54m-54 18h54M141 33v54m18-54v54" fill="none" stroke="#172033" stroke-opacity=".65"/>
+      <path d="M90 60h20m-5-5 5 5-5 5" fill="none" stroke="#475569" stroke-width="2"/>
+      <text x="50" y="105" font-size="12">Input</text>
+      <text x="150" y="105" font-size="12">Output</text>
+    </g>
+  </g>
+</svg>

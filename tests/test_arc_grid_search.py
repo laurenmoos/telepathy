@@ -91,7 +91,7 @@ def test_cli_saves_grids_before_scoring_and_accepts_unlabeled_tests(tmp_path, mo
 
         def generate_batch(self, prompts, tokens, temperature):
             if temperature == 0:
-                assert '"test":[{"input":[[1,7]]}]' in prompts[0]
+                assert '"test":[{"input":[[1,7]],"input_size":[1,2]}]' in prompts[0]
                 return [('[[[1,7]]]', 8)]
             assert all("[[1,7]]" not in prompt for prompt in prompts)
             return [('[["recolor",1,2]]', 12) for _ in prompts]

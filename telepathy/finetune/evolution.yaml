@@ -141,11 +141,13 @@ tasks:
         {parents}
         {instruction}
       prover: |-
-        Infer the grid transformation from the training input/output pairs and apply it
-        to each test input. Return only a JSON object with an "outputs" array of
-        output grids in test order, and a "rule" string summarizing the shared
-        transformation in one short sentence.
+        Infer the grid transformation from the demonstration pairs in "train".
+        Apply it to each input grid in "test". Return only a JSON object with an
+        "outputs" array containing exactly one output grid per entry in "test",
+        in the same order, and a "rule" string summarizing the transformation
+        in one short sentence. The "train" entries are examples only.
         Each grid is a rectangular array of rows with integer colors from 0 to 9.
+        Grid sizes are given as [rows, columns].
 
         {statement}
       feedback: |-
@@ -184,6 +186,8 @@ tasks:
       crossover: *crossover
     instruction_extraction:
       implementation: grid_role_contrasts
+      bank: extracted
+      try_unused_instructions: true
       scope: panel
       layers: [6, 12, 18, 24]
       max_spans: 4
@@ -205,6 +209,14 @@ tasks:
     fitness_scoring:
       scope: panel
       panel_metric: practice_logprob
+      # With puzzle scope, hold out the last demonstration for the task's own program.
+      # Fitness is steered minus unsteered mean log P(correct output token), in nats per token.
+      # Condition both scores on the retained demonstrations, the held-out input, the same
+      # JSON prefix, and the preceding correct output tokens. The original test stays separate.
+      # Higher likelihood wins. Generated exact match and cell accuracy break ties.
+      # Set grid_matches to use the grid-based scoring instead.
+      puzzle_metric: target_logprob_gain
+      # These bonuses and penalties apply only to grid-based scoring.
       state_novelty_weight: 0.25
       reasoning_diversity_weight: 1.0
       unchanged_solution_cost: 0.05
@@ -223,9 +235,12 @@ parent_selection:
 writer_context:
   temperature: 0.55
 mutation:
+  # Per-task ARC likelihood search edits one read/write instruction or one write strength.
   mutations: 3
 crossover:
+  # Per-task ARC likelihood search combines both parents under complementary activation gates.
   crossovers: 5
+  # Caps conditional candidates in the other search modes.
   conditional_crossovers: 3
 program_validation:
   implementation: compile_steering_program

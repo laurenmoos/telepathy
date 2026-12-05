@@ -11,13 +11,15 @@ def rollout_codes(prover, problem, codes, bank, limit, batch, verdict_cache=None
 
 
 def generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized=False,
-                      steering_scales=None, record_tokens=False):
+                      steering_scales=None, record_tokens=False, measure_activations=False):
     """Run GPU waves and preserve row order for batch verification."""
     rows = []
     for offset in range(0, len(codes), batch):
         wave = codes[offset:offset + batch]
         audits = [{} for _ in wave]
         options = {"vectorized": True} if vectorized else {}
+        if measure_activations:
+            options["measure_activations"] = True
         if steering_scales is not None:
             options["steering_scales"] = steering_scales[offset:offset + batch]
         outputs = generate_many(prover, problem.ids, wave, bank, problem.first, limit, cap=CAP, audits=audits,
@@ -25,11 +27,24 @@ def generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized=Fal
         for code, audit, (proof, errors, stats) in zip(wave, audits, outputs):
             row = rollout_row(problem, code, code, proof, errors, stats, require_write=False)
             row["write_lines"] = sorted(audit.get("writes", []))
+            if "activation_counts" in audit:
+                row["activation_coverage"] = activation_coverage(audit["activation_counts"])
             if record_tokens:
                 row["proof_token_ids"] = stats["token_ids"]
                 row["proof_stop_token"] = stats.get("stop_token")
             rows.append(row)
     return rows
+
+
+def activation_coverage(counts_by_layer):
+    def summarize(counts):
+        return dict(counts, changed_vector_pct=100 * counts["changed_vectors"] / counts["eligible_vectors"],
+                    changed_value_pct=100 * counts["changed_values"] / counts["eligible_values"])
+
+    layers = {str(layer): summarize(counts) for layer, counts in counts_by_layer.items()}
+    totals = {field: sum(counts[field] for counts in counts_by_layer.values())
+              for field in ("eligible_vectors", "changed_vectors", "eligible_values", "changed_values")}
+    return dict(summarize(totals), layers=layers)
 
 
 def score_target_tokens(prover, prompt, target, codes, bank, first, reply_from, batch, scales=None):

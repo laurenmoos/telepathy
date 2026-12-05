@@ -25,8 +25,8 @@ def test_arc_panel_shares_one_bank_and_one_population_then_freezes_the_winner(tm
 
     def discover(_, problems, layers, count):
         collected.append([problem.name for problem in problems])
+        assert all(not json.loads(problem.statement)["test"] for problem in problems)
         if practice_metric:
-            assert all(not problem.puzzle["test"] for problem in problems)
             assert all("[[9]]" not in problem.statement for problem in problems)
         return bank, {"a": "First role", "b": "Second role"}
 

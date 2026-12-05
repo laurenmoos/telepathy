@@ -11,7 +11,7 @@ from .read import gather
 
 FEATURE_VERSION = 2
 SPAN_FEATURE_VERSION = 5
-GRID_ROLE_FEATURE_VERSION = 1
+GRID_ROLE_FEATURE_VERSION = 3
 
 
 def fit_directions(states, layer, count):
@@ -130,18 +130,16 @@ def grid_role_samples(prover, problem, layers, max_spans):
         means = {role: np.stack([hidden[[slot_index[i] for i in grid]].mean(axis=0) for grid in grids])
                  for role, grids in groups.items() if grids}
         pairs = means["output"] - means["input"]
-        contrasts = [("Practice answers vs their starting grids", pairs.mean(axis=0))]
+        contrasts = [("Demonstration outputs vs paired inputs", pairs.mean(axis=0))]
         if "test" in means:
-            contrasts[0] = ("Demonstration outputs vs paired inputs", pairs.mean(axis=0))
             contrasts.append(("Test inputs vs demonstration inputs", means["test"].mean(axis=0) - means["input"].mean(axis=0)))
         if len(pairs) > 1:
-            label = ("Demonstration {} output vs its input" if "test" in means
-                     else "Practice pair {} answer vs its starting grid")
-            contrasts.extend((label.format(i), delta) for i, delta in enumerate(pairs, 1))
+            contrasts.extend((f"Demonstration {i} output vs its input", delta)
+                             for i, delta in enumerate(pairs, 1))
         yield layer, hidden, contrasts[:max_spans]
 
 
-def discover_grid_roles(prover, problem, layers, max_spans):
+def discover_grid_roles(prover, problem, layers, max_spans, *, control_rng=None):
     """Contrast activation means over visible ARC grids, weighting each grid equally."""
     by_layer, labels = [], {}
     for layer, hidden, contrasts in grid_role_samples(prover, problem, layers, max_spans):
@@ -150,6 +148,13 @@ def discover_grid_roles(prover, problem, layers, max_spans):
             feature = contrast_feature(hidden, delta, layer)
             if feature is None:
                 continue
+            if control_rng is not None:
+                for _ in range(32):
+                    feature = contrast_feature(hidden, control_rng.standard_normal(delta.shape), layer)
+                    if feature is not None:
+                        break
+                if feature is None:
+                    raise ValueError(f"Could not calibrate a random instruction at layer {layer}")
             name = f"feature_{layer:02d}_{index:02d}@{layer}"
             vectors[name] = feature
             labels[name] = label
