@@ -64,6 +64,14 @@ prefers unseen grids. Exploitation starts from the best programs anywhere in
 that island's archive and ranks by exact grid equality first. Genotype logging
 counts distinct programs and write-target sets without affecting selection.
 
+ARC fitness is a minimum description length score. It is the gain in target
+log probability over the whole grid, in nats, minus a cost for each `read` and
+`write` call in the program. Each call costs ln of the bank size, the nats needed
+to name one instruction. An instruction that raises the target by less than its
+cost lowers the score. Selection still ranks exact grids and cell accuracy first.
+Later we may try other size measures, such as cyclomatic complexity or an
+estimate of Kolmogorov complexity.
+
 ```sh
 telepathy/run.sh arc --print-config
 telepathy/run.sh arc --problem-file puzzle.json

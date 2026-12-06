@@ -31,7 +31,9 @@ def record_arc_target_score(row, score, baseline=None):
     baseline = mean if baseline is None else baseline
     gain = mean - baseline
     result = row["result"]
-    result["demonstration_logprob"] = dict(mean=mean, baseline=baseline, gain=gain)
+    # gain is per target token; total_gain is the whole grid's gain, the unit the instruction cost uses.
+    tokens = score["tokens"]
+    result["demonstration_logprob"] = dict(mean=mean, baseline=baseline, gain=gain, tokens=tokens, total_gain=gain * tokens)
     result["diagnostic"] += f"; target log probability {gain:+.4f} nats/token vs unsteered"
 
 

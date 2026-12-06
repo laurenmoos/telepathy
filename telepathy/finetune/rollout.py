@@ -121,6 +121,6 @@ def score_target_tokens(prover, prompt, target, codes, bank, first, reply_from, 
         means = (chosen - mx.logsumexp(logits, axis=-1)).mean(axis=-1)
         audits = [{} for _ in wave]
         effects = hook.finish(means, audits)
-        rows.extend(dict(logprob=value, write_lines=sorted(audit.get("writes", [])), error=error)
+        rows.extend(dict(logprob=value, tokens=len(target), write_lines=sorted(audit.get("writes", [])), error=error)
                     for value, (_, error), audit in zip(means.tolist()[:count], effects[:count], audits[:count], strict=True))
     return rows

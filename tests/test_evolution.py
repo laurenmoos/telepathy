@@ -405,7 +405,7 @@ def test_arc_diversity_counts_failed_candidates_as_no_growth():
 def test_arc_evolution_mutates_one_write_and_crosses_both_parents_without_writer():
     bank = {"a": (1,), "b": (1,)}
     result = dict(passed=False, output="", state="", route="", diagnostic="",
-                  demonstration_accuracy=0.0, demonstration_logprob={"gain": 0.0})
+                  demonstration_accuracy=0.0, demonstration_logprob={"gain": 0.0, "total_gain": 0.0})
     row = dict(result=result, passed=False, write_lines=[1], error=None)
     problem = initial_problem("puzzle", "puzzle input", "instructions.npz", row)
     parents = ["write('a', 1.0)", "write('b', 1.0)"]
@@ -722,3 +722,15 @@ def test_config_rejects_unknown_settings(tmp_path, capsys):
     with pytest.raises(SystemExit):
         evolution.main(["--config", str(config)])
     assert "mutation.mutatons" in capsys.readouterr().err
+
+
+def test_every_read_and_write_pays_the_instruction_cost():
+    from telepathy.finetune.evolution import instruction_cost, instruction_count
+
+    gated = ("gate = [value > 0 for value in read('a@6')]\n"
+             "write('b@6', [1.0 if flag else 0 for flag in gate])\n"
+             "write('c@6', [0 if flag else 1.0 for flag in gate])")
+    assert instruction_count(gated) == 3
+    # A function body's writes count once, however many calls use it.
+    assert instruction_count("def f(x):\n    write('a@6', x)\nf(1.0)\nf(2.0)") == 1
+    assert instruction_cost({name: None for name in range(216)}) == pytest.approx(5.375, abs=1e-3)

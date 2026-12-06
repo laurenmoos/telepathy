@@ -1,6 +1,7 @@
 """Evolve cached steering programs with a frozen writer and solver."""
 
 import argparse
+import ast
 from collections import deque
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
@@ -10,6 +11,7 @@ import hashlib
 from importlib.metadata import version
 from itertools import zip_longest
 import json
+import math
 from pathlib import Path
 import platform
 import random
@@ -35,9 +37,26 @@ from .program_cache import ProgramCache, atomic_trace, file_digest
 STRENGTH_SCALES = (0.8, 1.2)
 PROOF_WRAPPERS = {"have", "let", "show", "exact", "refine", "refine'"}
 SEARCH_VERSION = 7
-FITNESS_VERSION = 4
+FITNESS_VERSION = 5
 UNCHANGED_PROOF_COST = 0.05
 ARC_DIVERSITY_ALERT_ROUNDS = 3
+
+
+def instruction_count(source):
+    """Count the read and write calls written in a program. A call inside a function body counts once."""
+    tree = ast.parse(source)
+    return sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"read", "write"}
+               for node in ast.walk(tree))
+
+
+def instruction_cost(bank):
+    """Nats to name one instruction from the bank: each read or write must raise the target by this much.
+
+    This is a minimum description length score with every instruction coded equally.
+    Later we may try other size measures here, such as cyclomatic complexity or an
+    estimate of Kolmogorov complexity (for example, the compressed length of the source).
+    """
+    return math.log(max(2, len(bank)))
 
 
 def initial_problem(name, statement, table_path, baseline):
@@ -50,7 +69,7 @@ def fitness_components(row, writes):
         return {"execution_error": -1.0}
     result = row.get("result", {})
     if "demonstration_logprob" in result:
-        return {"target_logprob_gain": result["demonstration_logprob"]["gain"]}
+        return {"target_logprob_gain": result["demonstration_logprob"]["total_gain"]}
     panel = result.get("panel")
     if panel is not None:
         if "logprob_gain" in panel:
@@ -85,6 +104,8 @@ def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_co
     writes = compile_program(source, bank)
     components = fitness_components(row, writes)
     generic = "result" in row
+    if "target_logprob_gain" in components:
+        components["instruction_cost"] = -instruction_cost(bank) * instruction_count(source)
     if "demonstration_logprob" not in row.get("result", {}):
         if unchanged_writes and unchanged_proof_cost and "panel" not in row.get("result", {}):
             components["unchanged_state" if generic else "unchanged_proof"] = -unchanged_proof_cost * unchanged_writes
@@ -113,7 +134,8 @@ def rank(entry, *, grid_first=False):
     result = result_of(entry)
     if "staged_fitness" in entry:
         score = entry["staged_fitness"]
-        return result["passed"], score["cell_gain"], score["changed"], entry["fitness"], len(entry["active_writes"])
+        # On a full tie, the program with fewer active writes wins: size must pay for itself.
+        return result["passed"], score["cell_gain"], score["changed"], entry["fitness"], -len(entry["active_writes"])
     if "panel" in result:
         panel = result["panel"]
         if "logprob_gain" in panel:
@@ -121,8 +143,8 @@ def rank(entry, *, grid_first=False):
         return panel["net_exact"], panel["partial_gain"], len(entry["active_writes"])
     if "demonstration_logprob" in result:
         if grid_first:
-            return result["passed"], result["demonstration_accuracy"], entry["fitness"], len(entry["active_writes"])
-        return entry["fitness"], result["passed"], result["demonstration_accuracy"], len(entry["active_writes"])
+            return result["passed"], result["demonstration_accuracy"], entry["fitness"], -len(entry["active_writes"])
+        return entry["fitness"], result["passed"], result["demonstration_accuracy"], -len(entry["active_writes"])
     if "demonstration_accuracy" in result:
         return result["passed"], result["demonstration_accuracy"], entry["fitness"], len(entry["active_writes"])
     return (result["passed"], entry["fitness"], len(entry["active_writes"]))
