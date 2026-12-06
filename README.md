@@ -84,8 +84,12 @@ such as "(row *, col *, input 3) → 4".
 `tasks.arc.regret` is the backward pass. After each breeding round, the best
 program's wrong cells become needs, generalized the same way against the target.
 Regret proposes the best program plus an instruction or function whose named
-effect matches a need. If nothing matches, it can derive a direction toward the
-needed color by averaging the extraction contrasts of demo cells with that output.
+effect matches a need. If nothing matches, `derive: probe` reads a direction from
+one batched forward pass of the target grid and the grid the model wrote: the state
+difference at the wrong cells points from what it wrote to what it should write.
+Probes are cached by stage and written grid and saved beside the direction table.
+`derive: target_color` instead averages the extraction contrasts of demo cells with
+the needed output color, with no model call.
 Regret's proposals replace mutations, so a round makes the same number of
 evaluations. Code for both is in `telepathy/tasks/arc/regret.py`.
 

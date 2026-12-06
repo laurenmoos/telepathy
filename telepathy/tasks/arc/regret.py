@@ -154,6 +154,16 @@ def ranked_matches(need_claims, named):
     return sorted(found, key=lambda item: (-item[3], -len(item[2].cover), str(item[1])))
 
 
+def target_color_names(missing, bank, rng, layers):
+    """For each need, a derived target-color direction at a random layer, if one exists."""
+    derived = {}
+    for need in missing:
+        name = f"to_color_{need.output}@{rng.choice(layers)}"
+        if name in bank:
+            derived[need] = (name, "derived")
+    return derived
+
+
 def target_color_directions(bank, visible_demos):
     """For each layer and output color, average the contrasts of demo cells with that output.
 
@@ -180,13 +190,12 @@ def target_color_directions(bank, visible_demos):
     return derived, labels
 
 
-def children(best_source, best_key, missing, found, bank, rng, limit, *, derive, strengths, layers, colors,
-             write_once, known):
+def children(best_source, best_key, found, derived, bank, rng, limit, *, strengths, colors, write_once, known):
     """Child programs: the best program plus one write or call aimed at a need.
 
-    Matched instructions and functions come first, best coverage first. With `derive`, needs
-    that nothing matched get a derived target-color direction at a random layer and strength.
-    A child that does not compile, overlaps another write under write-once, or was already
+    Matched instructions and functions come first, best coverage first. Then each need in
+    `derived` (need -> direction name and a note for the log) gets that direction at a random strength. A child
+    that does not compile, overlaps another write under write-once, or was already
     evaluated is skipped.
     """
     from .functions import call_statements, conditioned, function_definitions, restrict, versioned
@@ -212,17 +221,9 @@ def children(best_source, best_key, missing, found, bank, rng, limit, *, derive,
         return f"{next(iter(function_definitions(key)))} ({covered} cells)"
 
     plans = [(need, key, label(key, covered)) for need, key, _, covered in found]
-    if derive:
-        matched = {need for need, *_ in found}
-        for need in missing:
-            if need in matched:
-                continue
-            for _ in range(2):
-                name = f"to_color_{need.output}@{rng.choice(layers)}"
-                if name in bank:
-                    key = (name, rng.choice(strengths))
-                    plans.append((need, key, f"{name} at {key[1]} (derived)"))
-                    break
+    for need, (name, note) in derived.items():
+        key = (name, rng.choice(strengths))
+        plans.append((need, key, f"{name} at {key[1]} ({note})"))
     result, seen = [], set(known)
     for need, key, via in plans:
         if len(result) == limit:
@@ -238,3 +239,78 @@ def children(best_source, best_key, missing, found, bank, rng, limit, *, derive,
         result.append(dict(source=source, parents=[best_key],
                            details=dict(need=describe(need), via=via)))
     return result
+
+
+def digit_positions(tok, grid):
+    """Token ids for a compact JSON grid, and the token index of each cell's digit, row by row."""
+    text = json.dumps(grid, separators=(",", ":"))
+    encoded = tok(text, return_offsets_mapping=True, add_special_tokens=False)
+    offsets = {tuple(span): i for i, span in enumerate(encoded["offset_mapping"])}
+    positions = [offsets.get(match.span()) for match in re.finditer(r"[0-9]", text)]
+    return list(encoded["input_ids"]), positions
+
+
+def probe(prover, prompt_ids, target, written, missing, layers):
+    """Read a direction for each need from one batched forward pass. No generation.
+
+    Two replies go through the model together: the target grid, and the grid the best
+    program wrote. They differ only at the wrong cells. At each wrong cell's digit token,
+    the target state minus the written state points from what the model wrote toward what
+    it should write. A need's direction is the mean over the cells it covers, at the layer
+    where those cells agree most. Agreement is the mean cosine between each cell's
+    difference and the mean: near 1, the need is one shared direction; near 0, the cells
+    only share a color, not a direction.
+
+    Returns {need: (layer, unit direction, norm, agreement)}. Empty when the grids differ
+    in shape or a digit is not its own token.
+    """
+    import mlx.core as mx
+
+    from ...model.forward import forward_batch
+
+    if not missing or [len(row) for row in written or []] != [len(row) for row in target]:
+        return {}
+    target_ids, target_positions = digit_positions(prover.tok, target)
+    written_ids, written_positions = digit_positions(prover.tok, written)
+    if len(target_ids) != len(written_ids) or target_positions != written_positions or None in target_positions:
+        return {}
+    width = len(target[0])
+    wanted = sorted({row * width + col for need in missing for row, col, *_ in need.cover})
+    index = {cell: i for i, cell in enumerate(wanted)}
+    positions = [len(prompt_ids) + target_positions[cell] for cell in wanted]
+    end = max(positions) + 1
+    sequences = [(list(prompt_ids) + ids)[:end] for ids in (target_ids, written_ids)]
+    states, chosen = {}, set(layers)
+
+    def record(layer, h):
+        if layer in chosen:
+            states[layer] = np.array(h[:, mx.array(positions)].astype(mx.float32))
+        return h
+
+    forward_batch(prover.model, sequences, record, positions=[end - 1, end - 1])
+    directions = {}
+    for need in missing:
+        rows = [index[row * width + col] for row, col, *_ in need.cover]
+        best = None
+        for layer in layers:
+            deltas = states[layer][0, rows] - states[layer][1, rows]
+            mean = deltas.mean(axis=0)
+            norm = float(np.linalg.norm(mean))
+            if not np.isfinite(norm) or norm <= 1e-6:
+                continue
+            unit = mean / norm
+            lengths = np.linalg.norm(deltas, axis=1)
+            agreement = float(np.mean(deltas @ unit / np.maximum(lengths, 1e-6)))
+            if best is None or agreement >= best[3]:
+                best = (layer, unit.astype(np.float32), norm, agreement)
+        if best is not None:
+            directions[need] = best
+    return directions
+
+
+def probe_name(stage, need, layer):
+    def field(value):
+        return "x" if value is None else str(value)
+
+    return (f"probe_{stage}_r{field(need.row)}_c{field(need.col)}_i{field(need.input)}"
+            f"_to_{need.output}@{layer}")

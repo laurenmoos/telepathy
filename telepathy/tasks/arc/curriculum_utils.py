@@ -290,6 +290,13 @@ class PuzzleStages:
             derived, labels = regret.target_color_directions(self.bank, tasks["held_out"]["train"])
             self.bank.update(derived)
             self.labels.update(labels)
+        # Probed directions live beside the table, so a resumed run can compile programs that use them.
+        self.probe_path = path.parent / f"{name}-probe-directions.npz"
+        self.probes, self.probe_labels, self.probe_cache = {}, {}, {}
+        if self.probe_path.exists():
+            self.probes, self.probe_labels = load_table(self.probe_path, with_labels=True)
+            self.bank.update(self.probes)
+            self.labels.update(self.probe_labels)
         self.visible_folds = tasks["visible"]
         scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
                      functions_version=3)
@@ -389,10 +396,17 @@ class PuzzleStages:
         missing = regret.needs(pair["input"], pair["output"], regret.grid_of(entries[best]["result"]["state"]),
                                generalizing=general)
         strengths = [value for value in cfg["initial_strengths"] if value > 0] or [1.0]
-        derive = settings.get("derive") == "target_color"
+        found = regret.ranked_matches(missing, named)
+        unmatched = [need for need in missing if need not in {item[0] for item in found}]
+        derive = settings.get("derive", "none")
+        if derive == "target_color":
+            derived = regret.target_color_names(unmatched, self.bank, rng, cfg["layers"])
+        elif derive == "probe":
+            derived = self.probed(problem, regret.grid_of(entries[best]["result"]["state"]), unmatched)
+        else:
+            derived = {}
         children = regret.children(
-            entries[best]["source"], best, missing, regret.ranked_matches(missing, named), self.bank, rng, limit,
-            derive=derive, strengths=strengths, layers=cfg["layers"],
+            entries[best]["source"], best, found, derived, self.bank, rng, limit, strengths=strengths,
             colors=[-1, *sorted({cell for row in pair["input"] for cell in row})],
             write_once=cfg.get("ban_overlapping_writes", False),
             known={entry["source"] for entry in entries.values()},
@@ -406,6 +420,30 @@ class PuzzleStages:
             self.report(f"{title} · gen {len(record['generations'])} · Regret", {"text": (
                 f"{wrong} wrong cells · needs {' | '.join(map(regret.describe, missing[:3]))} · proposed {proposed}")})
         return children
+
+    def probed(self, problem, written, missing):
+        """Directions for the needs, from one batched forward pass. Cached by stage and written grid."""
+        stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
+        key = (stage, json.dumps(written))
+        if key not in self.probe_cache:
+            pair = problem.puzzle["test"][0]
+            # The held-out reply starts with the same prefix the target scorer uses.
+            prefix = ([] if "/demo-" in problem.name
+                      else self.prover.tok.encode('{"outputs":[\n', add_special_tokens=False))
+            directions = self.profile.call("regret_probe", regret.probe, self.prover, list(problem.ids) + prefix,
+                                           pair["output"], written, missing, self.cfg["layers"])
+            found = {}
+            for need, (layer, unit, norm, agreement) in directions.items():
+                name = regret.probe_name(stage, need, layer)
+                self.probes[name] = (layer, unit, 0.0, norm)
+                self.probe_labels[name] = f"Probed for {regret.describe(need)}; cells agree {agreement:.2f}"
+                found[need] = (name, f"probed, agreement {agreement:.2f}")
+            if directions:
+                self.bank.update(self.probes)
+                self.labels.update(self.probe_labels)
+                save_table(self.probes, self.probe_path, labels=self.probe_labels)
+            self.probe_cache[key] = found
+        return {need: value for need, value in self.probe_cache[key].items() if need in missing}
 
     def stop_early(self, title, record):
         """Stop a search once enough optimize rounds in a row bring no gain in best cells."""

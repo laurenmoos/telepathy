@@ -50,8 +50,8 @@ def configure(resolved_config, cfg, options):
     regret = dict(resolved_config.get("regret", {}))
     if set(regret.get("search", ())) - {"instructions", "functions"}:
         raise ValueError("regret.search may list only instructions and functions")
-    if regret.get("derive", "none") not in ("target_color", "none"):
-        raise ValueError("regret.derive must be target_color or none")
+    if regret.get("derive", "none") not in ("probe", "target_color", "none"):
+        raise ValueError("regret.derive must be probe, target_color, or none")
     if type(regret.get("proposals_per_round", 0)) is not int or regret.get("proposals_per_round", 0) < 0:
         raise ValueError("regret.proposals_per_round must be a nonnegative integer")
     cfg.update(introspection=introspection, parsimony=parsimony, annotation=annotation, regret=regret)

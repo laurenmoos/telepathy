@@ -36,15 +36,16 @@ def test_regret_proposes_a_matching_instruction_then_a_derived_direction():
     named = {("a@0", 2.0): [regret.Claim(None, None, 3, 4, frozenset({(0, 0, 3, 4)}))]}
     found = regret.ranked_matches(missing, named)
     assert [(key, covered) for _, key, _, covered in found] == [(("a@0", 2.0), 1)]
-    children = regret.children("write('a@0', 0.5)", "p1", missing, found, bank, Random(0), 2, derive=True,
-                               strengths=[1.0], layers=[0], colors=[-1, 1, 3], write_once=False, known=set())
+    unmatched = [need for need in missing if need not in {item[0] for item in found}]
+    derived = regret.target_color_names(unmatched, bank, Random(0), [0])
+    children = regret.children("write('a@0', 0.5)", "p1", found, derived, bank, Random(0), 2,
+                               strengths=[1.0], colors=[-1, 1, 3], write_once=False, known=set())
     assert [child["details"]["via"] for child in children] == ["a@0 at 2.0 (1 cells)", "to_color_5@0 at 1.0 (derived)"]
     assert "[color == 3 for color in input_color]" in children[0]["source"]
     assert all(child["parents"] == ["p1"] for child in children)
     # A child that was already evaluated is not proposed again.
-    again = regret.children("write('a@0', 0.5)", "p1", missing, found, bank, Random(0), 2, derive=False,
-                            strengths=[1.0], layers=[0], colors=[-1], write_once=False,
-                            known={children[0]["source"]})
+    again = regret.children("write('a@0', 0.5)", "p1", found, {}, bank, Random(0), 2,
+                            strengths=[1.0], colors=[-1], write_once=False, known={children[0]["source"]})
     assert again == []
 
 
@@ -62,3 +63,36 @@ def test_target_color_directions_average_the_contrasts_of_cells_with_that_output
     layer, direction, _, norm = derived["to_color_4@6"]
     assert layer == 6 and np.allclose(direction, [0.70710677, 0.70710677]) and np.isclose(norm, 2 ** 0.5)
     assert labels["to_color_4@6"] == "Mean contrast over 2 demo cell(s) whose output is 4"
+
+
+def test_probe_reads_one_direction_per_need_from_one_batched_pass():
+    import pytest
+    mx = pytest.importorskip("mlx.core")
+    pytest.importorskip("mlx_lm")
+    from types import SimpleNamespace
+
+    def tok(text, **_):
+        return {"input_ids": [ord(char) for char in text], "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+    calls = []
+
+    def embed(ids):
+        calls.append(ids.shape)
+        return mx.eye(128)[ids]
+
+    def identity(h, *_):
+        return h
+
+    model = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed, layers=[identity, identity], norm=identity),
+                            lm_head=identity)
+    prover = SimpleNamespace(tok=tok, model=model)
+    missing = regret.needs([[1, 2]], [[5, 6]], [[5, 7]])
+    directions = regret.probe(prover, [ord("x")] * 3, [[5, 6]], [[5, 7]], missing, [0, 1])
+    # Both replies went through the model in one call.
+    assert len(calls) == 1 and calls[0][0] == 2
+    (layer, unit, norm, agreement), = directions.values()
+    expected = np.zeros(128)
+    expected[ord("6")], expected[ord("7")] = 1, -1
+    assert np.allclose(unit * norm, expected) and np.isclose(agreement, 1.0)
+    # Grids of different shapes cannot be compared cell by cell.
+    assert regret.probe(prover, [1], [[5, 6]], [[5]], missing, [0]) == {}
