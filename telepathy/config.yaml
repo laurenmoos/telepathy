@@ -44,15 +44,13 @@ tasks:
       generalize: least_general        # or none
     # The backward pass. After each breeding round, the best program's wrong cells become
     # needs. Regret proposes the best program plus a write or call whose named effect matches
-    # a need. A need that nothing matches gets a derived direction:
-    #   probe: one batched forward pass of the target grid and the written grid. The state
-    #     difference at the wrong cells points from what the model wrote to what it should.
-    #     Cached by stage and written grid, so an unchanged best program costs no call.
-    #   target_color: the mean extraction contrast of demo cells with the needed color. No call.
+    # a need. A need that nothing matches gets a direction toward its color, with no call:
+    #   write_color: the seeded "write c" direction (needs write_directions above).
+    #   target_color: the mean extraction contrast of demo cells with the needed color.
     # Its proposals replace mutations, so the number of evaluations per round does not change.
     regret:
       search: [instructions, functions]
-      derive: probe                    # or target_color, or none
+      derive: write_color              # or target_color, or none
       proposals_per_round: 2
     instruction_extraction:
       implementation: demonstration_contrasts
@@ -64,6 +62,9 @@ tasks:
       # Also keep one direction per color change in a demo. These are not bound to a
       # cell, so a condition on input_color decides where they are written.
       color_directions: true
+      # Also keep one "write c" direction per output digit: the mean state just before the
+      # model writes c, minus before other digits, read from the same seeding passes.
+      write_directions: true
       initial_strengths: [0.5, 1.0, 2.0, -1.0]
 
 # How the shared search proposes and selects candidates.

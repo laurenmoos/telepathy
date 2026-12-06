@@ -11,8 +11,8 @@ allows, and the evidence decides that, not the task.
 
 Regret is the backward pass. The wrong cells of the best program become needs, the needs
 are generalized the same way against the target grid, and regret looks for instructions
-and functions whose named effects match a need. If none match, it derives a direction
-toward the needed color from the extraction contrasts. Nothing here calls the model.
+and functions whose named effects match a need. If none match, it uses a direction toward
+the needed color from seeding. Nothing here calls the model.
 """
 
 from collections import namedtuple
@@ -154,11 +154,14 @@ def ranked_matches(need_claims, named):
     return sorted(found, key=lambda item: (-item[3], -len(item[2].cover), str(item[1])))
 
 
-def target_color_names(missing, bank, rng, layers):
-    """For each need, a derived target-color direction at a random layer, if one exists."""
+def color_names(missing, bank, rng, layers, stem):
+    """For each need, a direction toward its color at a random layer, if the bank has one.
+
+    `stem` is "write" for the seeded write-color directions or "to_color" for target-color ones.
+    """
     derived = {}
     for need in missing:
-        name = f"to_color_{need.output}@{rng.choice(layers)}"
+        name = f"{stem}_{need.output}@{rng.choice(layers)}"
         if name in bank:
             derived[need] = (name, "derived")
     return derived
@@ -236,81 +239,32 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
         if source in seen or (write_once and overlapping_writes(writes, bank, colors) is not None):
             continue
         seen.add(source)
-        result.append(dict(source=source, parents=[best_key],
-                           details=dict(need=describe(need), via=via)))
+        details = dict(need=describe(need), need_cells=sorted(map(list, need.cover)), via=via)
+        if isinstance(key, tuple):
+            details["instruction"] = list(key)
+        result.append(dict(source=source, parents=[best_key], details=details))
     return result
 
 
-def digit_positions(tok, grid):
-    """Token ids for a compact JSON grid, and the token index of each cell's digit, row by row."""
-    text = json.dumps(grid, separators=(",", ":"))
-    encoded = tok(text, return_offsets_mapping=True, add_special_tokens=False)
-    offsets = {tuple(span): i for i, span in enumerate(encoded["offset_mapping"])}
-    positions = [offsets.get(match.span()) for match in re.finditer(r"[0-9]", text)]
-    return list(encoded["input_ids"]), positions
+def hindsight(input_grid, child_grid, parent_grid, need_cells, *, generalizing=True):
+    """What a regret child actually did, next to what it was meant to do.
 
-
-def probe(prover, prompt_ids, target, written, missing, layers):
-    """Read a direction for each need from one batched forward pass. No generation.
-
-    Two replies go through the model together: the target grid, and the grid the best
-    program wrote. They differ only at the wrong cells. At each wrong cell's digit token,
-    the target state minus the written state points from what the model wrote toward what
-    it should write. A need's direction is the mean over the cells it covers, at the layer
-    where those cells agree most. Agreement is the mean cosine between each cell's
-    difference and the mean: near 1, the need is one shared direction; near 0, the cells
-    only share a color, not a direction.
-
-    Returns {need: (layer, unit direction, norm, agreement)}. Empty when the grids differ
-    in shape or a digit is not its own token.
+    The achieved label is what the child changed relative to its parent, generalized like
+    any effect name. It is true whatever the intent was (hindsight relabeling). The verdict
+    says whether the child wrote the needed color on all, some, or none of the needed cells.
     """
-    import mlx.core as mx
-
-    from ...model.forward import forward_batch
-
-    if not missing or [len(row) for row in written or []] != [len(row) for row in target]:
-        return {}
-    target_ids, target_positions = digit_positions(prover.tok, target)
-    written_ids, written_positions = digit_positions(prover.tok, written)
-    if len(target_ids) != len(written_ids) or target_positions != written_positions or None in target_positions:
-        return {}
-    width = len(target[0])
-    wanted = sorted({row * width + col for need in missing for row, col, *_ in need.cover})
-    index = {cell: i for i, cell in enumerate(wanted)}
-    positions = [len(prompt_ids) + target_positions[cell] for cell in wanted]
-    end = max(positions) + 1
-    sequences = [(list(prompt_ids) + ids)[:end] for ids in (target_ids, written_ids)]
-    states, chosen = {}, set(layers)
-
-    def record(layer, h):
-        if layer in chosen:
-            states[layer] = np.array(h[:, mx.array(positions)].astype(mx.float32))
-        return h
-
-    forward_batch(prover.model, sequences, record, positions=[end - 1, end - 1])
-    directions = {}
-    for need in missing:
-        rows = [index[row * width + col] for row, col, *_ in need.cover]
-        best = None
-        for layer in layers:
-            deltas = states[layer][0, rows] - states[layer][1, rows]
-            mean = deltas.mean(axis=0)
-            norm = float(np.linalg.norm(mean))
-            if not np.isfinite(norm) or norm <= 1e-6:
-                continue
-            unit = mean / norm
-            lengths = np.linalg.norm(deltas, axis=1)
-            agreement = float(np.mean(deltas @ unit / np.maximum(lengths, 1e-6)))
-            if best is None or agreement >= best[3]:
-                best = (layer, unit.astype(np.float32), norm, agreement)
-        if best is not None:
-            directions[need] = best
-    return directions
+    achieved = generalize(changed(input_grid, child_grid, parent_grid), cells(input_grid, child_grid),
+                          enabled=generalizing)
+    written = {(r, c): value for r, c, _, value in cells(input_grid, child_grid)}
+    hits = sum(written.get((r, c)) == output for r, c, _, output in need_cells)
+    verdict = "confirmed" if hits == len(need_cells) else "partly" if hits else "relabeled"
+    return achieved, verdict
 
 
-def probe_name(stage, need, layer):
-    def field(value):
-        return "x" if value is None else str(value)
+def claim_json(claim):
+    return [claim.row, claim.col, claim.input, claim.output, sorted(map(list, claim.cover))]
 
-    return (f"probe_{stage}_r{field(need.row)}_c{field(need.col)}_i{field(need.input)}"
-            f"_to_{need.output}@{layer}")
+
+def claim_from_json(value):
+    row, col, input_color, output, cover = value
+    return Claim(row, col, input_color, output, frozenset(map(tuple, cover)))

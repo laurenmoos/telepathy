@@ -290,13 +290,6 @@ class PuzzleStages:
             derived, labels = regret.target_color_directions(self.bank, tasks["held_out"]["train"])
             self.bank.update(derived)
             self.labels.update(labels)
-        # Probed directions live beside the table, so a resumed run can compile programs that use them.
-        self.probe_path = path.parent / f"{name}-probe-directions.npz"
-        self.probes, self.probe_labels, self.probe_cache = {}, {}, {}
-        if self.probe_path.exists():
-            self.probes, self.probe_labels = load_table(self.probe_path, with_labels=True)
-            self.bank.update(self.probes)
-            self.labels.update(self.probe_labels)
         self.visible_folds = tasks["visible"]
         scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
                      functions_version=3)
@@ -309,6 +302,7 @@ class PuzzleStages:
             "instruction_extraction", extract_cell_instructions, self.prover, visible_demos, self.cfg["layers"],
             self.cfg["max_cells_per_demo"], self.template,
             color_directions=self.cfg.get("color_directions", False),
+            write_directions=self.cfg.get("write_directions", False),
         )
         if len(bank) < 2:
             raise ValueError(f"{self.name}: too few usable directions in the visible demos")
@@ -375,6 +369,12 @@ class PuzzleStages:
         if "instructions" in search and settings.get("instructions", "observed_effects") == "observed_effects":
             tasks = {item["record"]: {"test": [dict(input=item["input"], output=item["output"])]} for item in learned}
             named.update(regret.instruction_effects(self.records, tasks, generalizing=general))
+            for record in self.records.values():
+                for generation in record["generations"]:
+                    for event in generation["proposals"]:
+                        if event.get("operator") == "regret" and "instruction" in event and event.get("achieved"):
+                            key = (event["instruction"][0], float(event["instruction"][1]))
+                            named.setdefault(key, []).extend(map(regret.claim_from_json, event["achieved_claims"]))
         migrated = self.state.get(CurriculumStage.MIGRATE, {})
         if (generalizing and "functions" in search and "unsteered" in migrated
                 and settings.get("functions", "observed_effects") == "observed_effects"):
@@ -399,12 +399,8 @@ class PuzzleStages:
         found = regret.ranked_matches(missing, named)
         unmatched = [need for need in missing if need not in {item[0] for item in found}]
         derive = settings.get("derive", "none")
-        if derive == "target_color":
-            derived = regret.target_color_names(unmatched, self.bank, rng, cfg["layers"])
-        elif derive == "probe":
-            derived = self.probed(problem, regret.grid_of(entries[best]["result"]["state"]), unmatched)
-        else:
-            derived = {}
+        stems = {"write_color": "write", "target_color": "to_color"}
+        derived = regret.color_names(unmatched, self.bank, rng, cfg["layers"], stems[derive]) if derive in stems else {}
         children = regret.children(
             entries[best]["source"], best, found, derived, self.bank, rng, limit, strengths=strengths,
             colors=[-1, *sorted({cell for row in pair["input"] for cell in row})],
@@ -412,38 +408,43 @@ class PuzzleStages:
             known={entry["source"] for entry in entries.values()},
         )
         if missing:
-            stage = problem.name.rsplit("/", 1)[-1]
-            title = ("Held-out · demo " + str(len(problem.puzzle["train"]) + 1) if stage == "held-out"
-                     else "Learn · demo " + stage.removeprefix("demo-"))
+            title = self.stage_title(problem)
             wrong = len(set().union(*(need.cover for need in missing)))
             proposed = "; ".join(child["details"]["via"] for child in children) or "nothing matched"
             self.report(f"{title} · gen {len(record['generations'])} · Regret", {"text": (
                 f"{wrong} wrong cells · needs {' | '.join(map(regret.describe, missing[:3]))} · proposed {proposed}")})
         return children
 
-    def probed(self, problem, written, missing):
-        """Directions for the needs, from one batched forward pass. Cached by stage and written grid."""
-        stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
-        key = (stage, json.dumps(written))
-        if key not in self.probe_cache:
-            pair = problem.puzzle["test"][0]
-            # The held-out reply starts with the same prefix the target scorer uses.
-            prefix = ([] if "/demo-" in problem.name
-                      else self.prover.tok.encode('{"outputs":[\n', add_special_tokens=False))
-            directions = self.profile.call("regret_probe", regret.probe, self.prover, list(problem.ids) + prefix,
-                                           pair["output"], written, missing, self.cfg["layers"])
-            found = {}
-            for need, (layer, unit, norm, agreement) in directions.items():
-                name = regret.probe_name(stage, need, layer)
-                self.probes[name] = (layer, unit, 0.0, norm)
-                self.probe_labels[name] = f"Probed for {regret.describe(need)}; cells agree {agreement:.2f}"
-                found[need] = (name, f"probed, agreement {agreement:.2f}")
-            if directions:
-                self.bank.update(self.probes)
-                self.labels.update(self.probe_labels)
-                save_table(self.probes, self.probe_path, labels=self.probe_labels)
-            self.probe_cache[key] = found
-        return {need: value for need, value in self.probe_cache[key].items() if need in missing}
+    def label_regret(self, problem, record, generation):
+        """Give each evaluated regret child its achieved label and a verdict, and log them."""
+        entries = record["individuals"]
+        general = self.cfg.get("annotation", {}).get("generalize", "least_general") == "least_general"
+        lines = []
+        for event in generation["proposals"]:
+            if event.get("operator") != "regret" or event.get("child") not in entries:
+                continue
+            input_grid = problem.puzzle["test"][0]["input"]
+            child, parent = entries[event["child"]], entries.get(event["parents"][0])
+            if child["error"] or parent is None:
+                continue
+            achieved, verdict = regret.hindsight(
+                input_grid, regret.grid_of(child["result"]["state"]), regret.grid_of(parent["result"]["state"]),
+                [tuple(cell) for cell in event["need_cells"]], generalizing=general)
+            event["achieved"] = [regret.describe(claim) for claim in achieved]
+            event["achieved_claims"] = [regret.claim_json(claim) for claim in achieved]
+            event["verdict"] = verdict
+            did = " | ".join(event["achieved"][:2]) or "nothing"
+            lines.append(f"{event['via']}: meant {event['need']} · did {did} · {verdict}")
+        if lines:
+            self.save()
+            self.report(f"{self.stage_title(problem)} · gen {generation['number']} · Regret labels",
+                        {"text": " ‖ ".join(lines)})
+
+    def stage_title(self, problem):
+        stage = problem.name.rsplit("/", 1)[-1]
+        if stage == "held-out":
+            return f"Held-out · demo {len(problem.puzzle['train']) + 1}"
+        return "Learn · demo " + stage.removeprefix("demo-")
 
     def stop_early(self, title, record):
         """Stop a search once enough optimize rounds in a row bring no gain in best cells."""
@@ -524,6 +525,7 @@ class PuzzleStages:
             cfg["mutations"] = max(0, cfg["mutations"] - len(children))
         generation = self.profile.call("generation", ga.advance, record, self.bank, self.writer, evaluate, cfg, rng,
                                        **options)
+        self.label_regret(problem, record, generation)
         if generalizing:
             proposals = [event for event in generation["proposals"] if event["status"] in {"evaluated", "cached"}]
             self.cache_functions(entries[event["child"]]["source"] for event in proposals)

@@ -37,7 +37,7 @@ def test_regret_proposes_a_matching_instruction_then_a_derived_direction():
     found = regret.ranked_matches(missing, named)
     assert [(key, covered) for _, key, _, covered in found] == [(("a@0", 2.0), 1)]
     unmatched = [need for need in missing if need not in {item[0] for item in found}]
-    derived = regret.target_color_names(unmatched, bank, Random(0), [0])
+    derived = regret.color_names(unmatched, bank, Random(0), [0], "to_color")
     children = regret.children("write('a@0', 0.5)", "p1", found, derived, bank, Random(0), 2,
                                strengths=[1.0], colors=[-1, 1, 3], write_once=False, known=set())
     assert [child["details"]["via"] for child in children] == ["a@0 at 2.0 (1 cells)", "to_color_5@0 at 1.0 (derived)"]
@@ -65,34 +65,27 @@ def test_target_color_directions_average_the_contrasts_of_cells_with_that_output
     assert labels["to_color_4@6"] == "Mean contrast over 2 demo cell(s) whose output is 4"
 
 
-def test_probe_reads_one_direction_per_need_from_one_batched_pass():
-    import pytest
-    mx = pytest.importorskip("mlx.core")
-    pytest.importorskip("mlx_lm")
-    from types import SimpleNamespace
+def test_hindsight_keeps_what_a_child_did_even_when_it_missed():
+    need_cells = [(0, 1, 1, 5), (1, 1, 1, 5)]
+    parent = [[4, 1], [4, 1]]
+    # Meant to write 5 in column 2; wrote 9 there instead.
+    achieved, verdict = regret.hindsight([[3, 1], [3, 1]], [[4, 9], [4, 9]], parent, need_cells)
+    assert verdict == "relabeled"
+    assert [regret.describe(claim) for claim in achieved] == ["(row *, col 2, input 1) → 9 · 2 cells"]
+    assert regret.hindsight([[3, 1], [3, 1]], [[4, 5], [4, 9]], parent, need_cells)[1] == "partly"
+    assert regret.hindsight([[3, 1], [3, 1]], [[4, 5], [4, 5]], parent, need_cells)[1] == "confirmed"
+    # Labels survive a round trip through the JSON trace.
+    assert regret.claim_from_json(regret.claim_json(achieved[0])) == achieved[0]
 
-    def tok(text, **_):
-        return {"input_ids": [ord(char) for char in text], "offset_mapping": [(i, i + 1) for i in range(len(text))]}
 
-    calls = []
+def test_write_directions_compare_states_before_one_digit_with_states_before_others():
+    from telepathy.tasks.arc.bound_instructions import add_write_directions
 
-    def embed(ids):
-        calls.append(ids.shape)
-        return mx.eye(128)[ids]
-
-    def identity(h, *_):
-        return h
-
-    model = SimpleNamespace(model=SimpleNamespace(embed_tokens=embed, layers=[identity, identity], norm=identity),
-                            lm_head=identity)
-    prover = SimpleNamespace(tok=tok, model=model)
-    missing = regret.needs([[1, 2]], [[5, 6]], [[5, 7]])
-    directions = regret.probe(prover, [ord("x")] * 3, [[5, 6]], [[5, 7]], missing, [0, 1])
-    # Both replies went through the model in one call.
-    assert len(calls) == 1 and calls[0][0] == 2
-    (layer, unit, norm, agreement), = directions.values()
-    expected = np.zeros(128)
-    expected[ord("6")], expected[ord("7")] = 1, -1
-    assert np.allclose(unit * norm, expected) and np.isclose(agreement, 1.0)
-    # Grids of different shapes cannot be compared cell by cell.
-    assert regret.probe(prover, [1], [[5, 6]], [[5]], missing, [0]) == {}
+    before_5 = np.array([1.0, 0.0], dtype=np.float32)
+    before_7 = np.array([0.0, 1.0], dtype=np.float32)
+    bank, labels = {}, {}
+    add_write_directions(bank, labels, {6: [(5, before_5), (5, before_5), (7, before_7)]})
+    layer, direction, _, norm = bank["write_5@6"]
+    assert layer == 6 and np.allclose(direction * norm, [1.0, -1.0])
+    assert np.allclose(bank["write_7@6"][1] * bank["write_7@6"][3], [-1.0, 1.0])
+    assert labels["write_5@6"].startswith("Before writing 5, minus before other digits, over 2 and 1")

@@ -332,6 +332,8 @@ def resolve_pipeline(path, overrides):
             cfg["try_unused_instructions"] = True
         if values["color_directions"]:
             cfg["color_directions"] = True
+        if values.get("write_directions"):
+            cfg["write_directions"] = True
         pipeline.pop("instruction_set", None)
     if task != "lean" or values["reply_prefix"] != adapter.REPLY_PREFIX:
         cfg["reply_prefix"] = values["reply_prefix"]

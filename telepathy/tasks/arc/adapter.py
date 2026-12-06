@@ -10,8 +10,8 @@ from ...finetune.evolution import PARSIMONY_MEASURES
 NAME = "arc"
 
 
-def feature_version(_cfg):
-    return 6
+def feature_version(cfg):
+    return 7 if cfg.get("write_directions") else 6
 
 
 def evaluator_identity():
@@ -50,8 +50,10 @@ def configure(resolved_config, cfg, options):
     regret = dict(resolved_config.get("regret", {}))
     if set(regret.get("search", ())) - {"instructions", "functions"}:
         raise ValueError("regret.search may list only instructions and functions")
-    if regret.get("derive", "none") not in ("probe", "target_color", "none"):
-        raise ValueError("regret.derive must be probe, target_color, or none")
+    if regret.get("derive", "none") not in ("write_color", "target_color", "none"):
+        raise ValueError("regret.derive must be write_color, target_color, or none")
+    if regret.get("derive") == "write_color" and not cfg.get("write_directions"):
+        raise ValueError("regret.derive: write_color needs instruction_extraction.write_directions: true")
     if type(regret.get("proposals_per_round", 0)) is not int or regret.get("proposals_per_round", 0) < 0:
         raise ValueError("regret.proposals_per_round must be a nonnegative integer")
     cfg.update(introspection=introspection, parsimony=parsimony, annotation=annotation, regret=regret)

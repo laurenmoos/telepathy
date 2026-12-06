@@ -49,9 +49,15 @@ def next_output_cell(text, *, bare, include_grid=False):
     return None
 
 
-def extract_cell_instructions(prover, visible_demos, layers, max_cells, template, *, color_directions=True):
-    """Compare real demonstrations with identity demonstrations using the normal solver prompt."""
+def extract_cell_instructions(prover, visible_demos, layers, max_cells, template, *, color_directions=True,
+                              write_directions=False):
+    """Compare real demonstrations with identity demonstrations using the normal solver prompt.
+
+    With `write_directions`, also add one "write c" direction per output digit and layer from
+    the same passes: see add_write_directions.
+    """
     bank, labels = {}, {}
+    decisions = {layer: [] for layer in layers}
     for demo, pair in enumerate(visible_demos, 1):
         peers = visible_demos[:demo - 1] + visible_demos[demo:] or [pair]
         identity = [dict(input=item["input"], output=item["input"]) for item in peers]
@@ -83,7 +89,37 @@ def extract_cell_instructions(prover, visible_demos, layers, max_cells, template
         if color_directions:
             add_color_directions(bank, labels, demo, pair, [cell for cell, _ in cells],
                                  {layer: states[1][layer] - states[0][layer] for layer in layers})
+        for layer in layers:
+            decisions[layer] += [(target[row][col], state) for ((row, col), _), state in zip(cells, states[1][layer],
+                                                                                               strict=True)]
+    if write_directions:
+        add_write_directions(bank, labels, decisions)
     return bank, labels
+
+
+def add_write_directions(bank, labels, decisions):
+    """One "write c" direction per output digit c and layer, pooled over every visible demo.
+
+    The states are read one token before each output digit, where the model decides what to
+    write, while it reads the real demos and the true answer. The mean state before a c,
+    minus the mean state before any other digit, is the direction for writing c. It is not
+    bound to a cell, so a program says where with a condition.
+    """
+    for layer, points in decisions.items():
+        digits = np.array([digit for digit, _ in points])
+        states = np.array([state for _, state in points])
+        for digit in sorted(set(digits.tolist())):
+            chosen = digits == digit
+            if chosen.all():
+                continue
+            delta = states[chosen].mean(axis=0) - states[~chosen].mean(axis=0)
+            norm = float(np.linalg.norm(delta))
+            if not np.isfinite(norm) or norm <= 1e-6:
+                continue
+            name = f"write_{digit}@{layer}"
+            bank[name] = (layer, (delta / norm).astype(np.float32), 0.0, norm)
+            labels[name] = (f"Before writing {digit}, minus before other digits, over {int(chosen.sum())} "
+                            f"and {int((~chosen).sum())} decision points in the visible demos")
 
 
 def add_color_directions(bank, labels, demo, pair, cells, deltas):
