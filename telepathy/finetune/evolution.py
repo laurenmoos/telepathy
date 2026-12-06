@@ -42,6 +42,9 @@ UNCHANGED_PROOF_COST = 0.05
 ARC_DIVERSITY_ALERT_ROUNDS = 3
 
 
+PARSIMONY_MEASURES = ("instructions", "none")
+
+
 def instruction_count(source, reuse=None):
     """Count the instructions a program pays for.
 
@@ -118,11 +121,11 @@ def result_of(record):
 
 
 def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_cost=UNCHANGED_PROOF_COST,
-               *, novelty_reward=0.0, reasoning_reward=0.0, function_reuse=None):
+               *, novelty_reward=0.0, reasoning_reward=0.0, function_reuse=None, parsimony="instructions"):
     writes = compile_program(source, bank)
     components = fitness_components(row, writes)
     generic = "result" in row
-    if "target_logprob_gain" in components:
+    if "target_logprob_gain" in components and parsimony == "instructions":
         components["instruction_cost"] = -instruction_cost(bank) * instruction_count(source, function_reuse)
     if "demonstration_logprob" not in row.get("result", {}):
         if unchanged_writes and unchanged_proof_cost and "panel" not in row.get("result", {}):
@@ -285,7 +288,11 @@ def arc_diversity(problem, proposals):
              if not entry["error"] and entry["result"]["state"]}
     current = {grids[key] for key in new_ids & grids.keys()}
     earlier = {grid for key, grid in grids.items() if key not in new_ids}
-    new_grids = current - earlier
+    # The unsteered grid counts as already seen, so copying it is never new.
+    baseline = problem.get("baseline")
+    unsteered = baseline and not baseline.get("error") and baseline["result"].get("state")
+    seen = earlier | ({unsteered} if unsteered else set())
+    new_grids = current - seen
     previous = problem["generations"][-1].get("diversity", {}) if problem["generations"] else {}
     program_streak = 0 if new_ids else previous.get("rounds_without_new_programs", 0) + 1
     grid_streak = 0 if new_grids else previous.get("rounds_without_new_grids", 0) + 1
@@ -479,7 +486,8 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None, seeds=(), se
         entry = individual(source, row, bank, source in stable, unchanged_writes,
                            cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST),
                            novelty_reward=novelty_reward, reasoning_reward=reasoning_reward,
-                           function_reuse=cfg.get("function_reuse"))
+                           function_reuse=cfg.get("function_reuse"),
+                           parsimony=cfg.get("parsimony", {}).get("measure", "instructions"))
         if cfg.get("staged_fitness"):
             entry["staged_fitness"] = staged_grid_fitness(entry, baseline)
         if "proof_token_ids" in row:

@@ -78,12 +78,15 @@ def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
             "better": candidate("new guess", .75),
             "same_grid": candidate("new guess", .75),
         },
+        "generations": [],
     }
     generation = {"phase": "explore", "number": 1, "proposals": [
         {"status": "evaluated", "child": "better"},
         {"status": "evaluated", "child": "same_grid"},
         {"status": "cached", "child": "previous"},
     ]}
+    # The new-grid count comes from the one diversity count.
+    generation["diversity"] = evolution.arc_diversity(record, generation["proposals"])
     score = round_summary(problem, record, generation, 2)
     assert (score["new_grids"], score["valid_guesses"], score["duplicates"]) == (1, 2, 1)
     assert (score["round_best_cells"], score["previous_best_cells"], score["unsteered_cells"]) == (3, 2, 1)
@@ -290,14 +293,11 @@ def test_flat_optimize_rounds_counts_only_the_latest_rounds_without_gain():
 def test_function_tests_report_exact_demos_and_reuse_against_unsteered():
     from telepathy.tasks.arc.curriculum_utils import function_tests
 
-    def row(accuracy, passed=False, error=None):
-        return {"error": error, "result": {"demonstration_accuracy": accuracy, "passed": passed}}
+    def demo(number, accuracy, exact=False):
+        return dict(demo=number, cell_accuracy=accuracy, exact=exact, error=None)
 
-    # One fold per demo: column 0 is unsteered, column 1 is the program learned on demo 1.
-    folds = [
-        [row(0.0), row(1.0, passed=True)],
-        [row(0.3), row(1.0, passed=True)],
-        [row(0.6), row(0.3)],
-    ]
-    test, = function_tests([("demo-1/p1", ("source", 0))], folds)
+    unsteered = [demo(1, 0.0), demo(2, 0.3), demo(3, 0.6)]
+    feedback = [dict(source="source", demos=[demo(1, 1.0, True), demo(2, 1.0, True), demo(3, 0.3)])]
+    # The program was learned on demo 1 (origin 0).
+    test, = function_tests(feedback, unsteered, [0])
     assert test == dict(source="source", learned_on=1, exact_on=[1, 2], helps=[2], hurts=[3])

@@ -65,12 +65,20 @@ that island's archive and ranks by exact grid equality first. Genotype logging
 counts distinct programs and write-target sets without affecting selection.
 
 ARC fitness is a minimum description length score. It is the gain in target
-log probability over the whole grid, in nats, minus a cost for each `read` and
-`write` call in the program. Each call costs ln of the bank size, the nats needed
-to name one instruction. An instruction that raises the target by less than its
-cost lowers the score. Selection still ranks exact grids and cell accuracy first.
-Later we may try other size measures, such as cyclomatic complexity or an
+log probability over the whole grid, in nats, minus a cost for each `read`,
+`write`, or function call in the program. Each costs ln of the bank size, the
+nats needed to name one instruction. A function body pays for its reads and
+writes once, divided by 1 plus the number of other demos the function helps.
+An instruction that raises the target by less than its cost lowers the score.
+Selection still ranks exact grids and cell accuracy first. `tasks.arc.parsimony`
+sets the measure (`instructions` or `none`) and turns the reuse discount on or
+off. Later we may try other size measures, such as cyclomatic complexity or an
 estimate of Kolmogorov complexity.
+
+`tasks.arc.introspection.writer` lists the views the writer model sees for each
+shortlisted program. Code computes every view, and the prompt shows what each one
+means. Remove a view to test whether it helps. `introspection.trace` lists extra
+fields to record per program, such as `activation_coverage`.
 
 ```sh
 telepathy/run.sh arc --print-config

@@ -27,6 +27,8 @@ TASK_COMPONENTS = {
     "solver_generation": ("steered_proof_generation", {"tokens": "proof_tokens"}),
     "verification": ("lean_verification", {}),
     "writer_context": ("writer_context", {"solution_context_chars": "proof_context_chars"}),
+    "introspection": ("introspection", {}),
+    "parsimony": ("parsimony", {}),
     "fitness_scoring": ("fitness_scoring", {
         "unchanged_solution_cost": "unchanged_proof_cost", "state_novelty_weight": "novelty_weight",
         "scope": "fitness_scope",

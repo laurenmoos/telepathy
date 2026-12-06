@@ -111,8 +111,8 @@ class ProgramCache:
             if changed:
                 atomic_trace(self.functions, functions)
 
-    def publish_functions(self, definitions, notes=()):
-        if not definitions and not notes:
+    def publish_functions(self, definitions):
+        if not definitions:
             return
         with self.locked():
             functions = self.read_functions()
@@ -124,14 +124,5 @@ class ProgramCache:
                     continue
                 functions[name] = dict(definition)
                 changed = True
-            for note in notes:
-                name = note["function"]
-                if name not in functions:
-                    continue
-                hints = functions[name].setdefault("notes", [])
-                hint = {key: value for key, value in note.items() if key != "function"}
-                if hint not in hints and len(hints) < 4:
-                    hints.append(hint)
-                    changed = True
             if changed:
                 atomic_trace(self.functions, functions)

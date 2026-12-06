@@ -1,4 +1,4 @@
-"""Breed generalization programs with cached functions and optional writer notes.
+"""Breed generalization programs with cached functions.
 
 Two functions share a program by taking conditions that never hold on the same token, so each
 address (a layer and a token) is written by at most one of them.
@@ -9,11 +9,14 @@ from itertools import product, zip_longest
 import json
 
 from .functions import (
-    EVERYWHERE, call_kinds, conditions_for, crossover, describe_footprint, footprint, function_definitions,
-    input_colors, mutation,
+    EVERYWHERE, call_kinds, conditions_for, crossover, input_colors, mutation,
     parse_operation_reply, read_operation, restrict, statement_choices,
 )
+from .introspection import shortlist_views
 from ...programs.vector import call, compile_program, overlapping_writes
+
+# The views the writer sees when the config does not list them.
+DEFAULT_WRITER_VIEWS = ("fitness", "visible_results", "parameter_types", "footprints", "query_prediction")
 
 
 def mutate_writes(source, bank, rng):
@@ -159,16 +162,11 @@ def read_selected_operation(reply, operation, shortlist, bank, conditions=()):
             # An optional third entry is a condition number for that call.
             choices.append([index, item[2]] if len(item) == 3 and item[2] is not None else index)
         response["calls"] = choices
-    source, note = read_operation(response, operation, sources, bank, conditions)
-    return selected, source, note
+    return selected, read_operation(response, operation, sources, bank, conditions)
 
 
 def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback, conditions=(), bank=None):
-    functions = function_cache.read_functions()
-    notes = {name: functions[name]["notes"] for entry in shortlist.values()
-             for name in function_definitions(entry["source"]) if name in functions and functions[name].get("notes")}
     choices = []
-    parents = []
     for key, parent in shortlist.items():
         source = parent["source"]
         if operation == "mutation":
@@ -176,27 +174,16 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
         else:
             nodes = [line for _, line in statement_choices(source)]
         choices.append(f"{key}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(nodes)))
-        result = parent["result"]
-        try:
-            calls = [node for node in ast.parse(source).body if isinstance(node, ast.Expr)]
-            kinds = call_kinds(source, bank) if bank else {}
-            types = {node.value.func.id: dict(zip(function_definitions(source)[node.value.func.id]["parameters"],
-                                                  kinds[node.lineno], strict=True))
-                     for node in calls if node.lineno in kinds}
-        except ValueError:
-            types = {}
-        footprints = ({name: describe_footprint(footprint(definition["source"], bank))
-                       for name, definition in function_definitions(source).items()} if bank else {})
-        item = dict(id=key, fitness=parent.get("fitness"), visible_results=migration_feedback.get(source, []),
-                    parameter_types=types, footprints=footprints,
-                    current_query_prediction=result.get("state"),
-                    current_query_cell_accuracy=result.get("demonstration_accuracy"))
-        if operation == "crossover":
-            item["source"] = source
-        parents.append(item)
+    names = cfg.get("introspection", {}).get("writer", DEFAULT_WRITER_VIEWS)
+    functions = function_cache.read_functions() if "function_tests" in names else {}
+    parents, views = shortlist_views(names, shortlist, bank,
+                                     dict(visible_results=migration_feedback, functions=functions))
+    if operation == "crossover":
+        for item in parents:
+            item["source"] = shortlist[item["id"]]["source"]
     context = {
+        "views": views,
         "shortlist": parents,
-        "existing_notes": notes,
         "visible_examples_and_query": json.loads(cfg.get("function_statement", "{}")),
     }
     numbered = "\n".join(f"{i}: {condition['label']}  {condition['text']}"
@@ -242,14 +229,12 @@ def breed_functions(starter, partner, records, existing, bank, writer, cfg, rng,
                                      bank)
             details = {"writer": True, "shortlist": list(eligible)}
             try:
-                selected, source, note = read_selected_operation(reply, operation, eligible, bank, conditions)
+                selected, source = read_selected_operation(reply, operation, eligible, bank, conditions)
                 if overlap(source):
                     raise ValueError("Two calls write the same cells. Give them conditions that cannot both hold.")
             except (ValueError, TypeError, SyntaxError, RecursionError) as error:
                 yield operation, [], None, details | {"error": str(error)}
             else:
-                if note:
-                    details["function_note"] = note
                 yield operation, selected, source, details
                 if source not in seen:
                     seen.add(source)

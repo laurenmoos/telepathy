@@ -48,21 +48,6 @@ def test_crossover_can_combine_an_unchanged_function_and_a_raw_write():
     assert [op.name for op in compile_program(combined, BANK)] == ["a@0", "b@0"]
 
 
-def test_same_model_response_can_annotate_or_leave_a_function_anonymous(tmp_path):
-    raw = promote_function("write('a@0', 2)")
-    function, = function_definitions(raw)
-    cache = ProgramCache(tmp_path, "puzzle", {})
-    cache.publish_functions(function_definitions(raw))
-    assert not cache.read_functions()[function].get("notes")
-    candidate, note = read_operation(
-        '{"calls":[0,1],"note":{"function":"' + function + '","parameter":"where","text":"Limits where it writes"}}',
-        "crossover", [raw, "write('b@0', 1)"], BANK,
-    )
-    cache.publish_functions(function_definitions(candidate), [note])
-    assert cache.read_functions()[function]["notes"] == [{"parameter": "where", "text": "Limits where it writes"}]
-    assert read_operation('{"calls":[0,1]}', "crossover", [raw, "write('b@0', 1)"], BANK)[1] is None
-
-
 def test_input_color_guard_uses_the_current_grid_cell():
     import mlx.core as mx
     import numpy as np
@@ -129,7 +114,7 @@ def test_writer_is_optional_and_shared_with_an_operator_response(tmp_path):
 
     def generate(*args, **kwargs):
         calls.append(args[0])
-        return '{"parents":["0","1"],"calls":[["0",0],["1",0]],"note":{"function":"' + name + '","text":"Observed one write"}}'
+        return '{"parents":["0","1"],"calls":[["0",0],["1",0]]}'
 
     bank = {feature: (0, None, 0.0, 1.0) for feature in BANK}
     records = {str(i): dict(source=source, result={}) for i, source in enumerate((a, b))}
@@ -143,8 +128,8 @@ def test_writer_is_optional_and_shared_with_an_operator_response(tmp_path):
     cfg["function_generation"] = 5
     proposals = list(breed_functions("0", "1", records, set(), bank, writer, cfg, Random(0), **options))
     assert len(calls) == 1
-    note = next(details["function_note"] for operation, _, _, details in proposals if operation == "crossover")
-    assert note["function"] == name
+    child = next(source for operation, _, source, details in proposals if operation == "crossover" and details.get("writer"))
+    assert name in function_definitions(child)
 
 
 def test_writer_mutation_accepts_an_indented_function_replacement():
@@ -154,11 +139,10 @@ def test_writer_mutation_accepts_an_indented_function_replacement():
     parent = promote_function("write('a@0', 2)")
     name, = function_definitions(parent)
     replacement = function_definitions(parent)[name]["source"].replace("strength * 2 if", "strength * 3 if")
-    reply = json.dumps({"index": 0, "replacement": indent(replacement, "    "),
-                        "note": {"function": name, "text": "Updated strength"}})
-    child, note = read_operation(reply, "mutation", [parent], BANK)
+    reply = json.dumps({"index": 0, "replacement": indent(replacement, "    ")})
+    child = read_operation(reply, "mutation", [parent], BANK)
     assert name not in function_definitions(child)
-    assert note["function"] in function_definitions(child)
+    assert "strength * 3 if" in child
 
 
 def test_strength_edits_and_plain_stacking_leave_conditions_alone(tmp_path):
@@ -192,7 +176,7 @@ def test_writer_selects_a_parent_from_the_shortlist_and_edits_it():
     shortlist = {"p1": {"source": a}, "p2": {"source": b}}
     replacement = next(iter(function_definitions(b).values()))["source"].replace("strength * 2 if", "strength * 3 if")
     reply = json.dumps({"parent": "p2", "index": 0, "replacement": replacement})
-    parents, source, _ = read_selected_operation(reply, "mutation", shortlist, BANK)
+    parents, source = read_selected_operation(reply, "mutation", shortlist, BANK)
     assert parents == ["p2"]
     assert [write.name for write in compile_program(source, BANK)] == ["b@0"]
     with pytest.raises(ValueError, match="shortlist"):
@@ -204,7 +188,7 @@ def test_writer_can_select_two_parents_and_keep_their_function_versions():
 
     a, b, c = (promote_function(f"write('{feature}', 1)") for feature in BANK)
     shortlist = {key: {"source": source} for key, source in (("p1", a), ("p2", b), ("p3", c))}
-    parents, source, _ = read_selected_operation(
+    parents, source = read_selected_operation(
         '{"parents":["p2","p3"],"calls":[["p2",0],["p3",0]]}', "crossover", shortlist, BANK,
     )
     assert parents == ["p2", "p3"]
@@ -340,13 +324,13 @@ def test_writer_picks_numbered_conditions_and_the_code_writes_the_syntax():
     shortlist = {"p1": {"source": a}, "p2": {"source": b}}
     conditions = color_conditions([8])
     reply = json.dumps({"parents": ["p1", "p2"], "calls": [["p1", 0, 0], ["p2", 0, 1]]})
-    _, source, _ = read_selected_operation(reply, "crossover", shortlist, BANK, conditions)
+    _, source = read_selected_operation(reply, "crossover", shortlist, BANK, conditions)
     assert "([color == 8 for color in input_color], 1.0)" in source
     assert "([color != 8 for color in input_color], 1.0)" in source
     kept = json.dumps({"parents": ["p1", "p2"], "calls": [["p1", 0, 0], ["p2", 0]]})
     assert read_selected_operation(kept, "crossover", shortlist, BANK, conditions)[1].endswith("(everywhere, 1.0)")
     moved = json.dumps({"parent": "p2", "index": 1, "condition": 1})
-    _, source, _ = read_selected_operation(moved, "mutation", shortlist, BANK, conditions)
+    _, source = read_selected_operation(moved, "mutation", shortlist, BANK, conditions)
     assert source.endswith("([color != 8 for color in input_color], 1.0)")
     assert function_definitions(source) == function_definitions(b)
     with pytest.raises(ValueError, match="condition number"):
@@ -412,7 +396,7 @@ def test_parameters_can_be_of_any_type_and_each_operator_finds_its_own():
         assert any(line.endswith("for color in input_color], 1.0)") for line in calls)
 
 
-def test_writer_sees_parameter_types_and_can_note_a_parameter(tmp_path):
+def test_writer_sees_the_configured_views_and_what_they_mean(tmp_path):
     import json
     from types import SimpleNamespace
 
@@ -426,12 +410,20 @@ def test_writer_sees_parameter_types_and_can_note_a_parameter(tmp_path):
     cfg = dict(prompts={"function_mutation": "{context}"}, program_tokens=8, temperature=0.5)
     writer_candidate("mutation", {"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
                      writer, cfg, {}, (), bank)
-    shown = json.loads(prompts[0])["shortlist"][0]["parameter_types"]
-    assert shown == {name: {"where": "condition", "strength": "number"}}
-    reply = json.dumps({"index": 1, "replacement": f"{name}(everywhere, 0.5)",
-                        "note": {"function": name, "parameter": "strength", "text": "Half strength was enough"}})
-    child, note = read_operation(reply, "mutation", [source], bank)
-    assert child.endswith("(everywhere, 0.5)") and note["parameter"] == "strength"
+    context = json.loads(prompts[0])
+    assert context["shortlist"][0]["parameter_types"] == {name: {"where": "condition", "strength": "number"}}
+    assert set(context["views"]) == {"fitness", "visible_results", "parameter_types", "footprints", "query_prediction"}
+    # A view left out of the config is neither computed nor described.
+    cfg["introspection"] = {"writer": ["footprints"]}
+    writer_candidate("mutation", {"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
+                     writer, cfg, {}, (), bank)
+    context = json.loads(prompts[1])
+    assert list(context["views"]) == ["footprints"]
+    assert context["shortlist"] == [{"id": "p1", "footprints": {name: ["layer 0, any cell"]}}]
+    with pytest.raises(ValueError, match="Unknown introspection view: notes"):
+        cfg["introspection"] = {"writer": ["notes"]}
+        writer_candidate("mutation", {"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
+                         writer, cfg, {}, (), bank)
 
 
 def test_footprint_names_the_spots_a_function_can_write():

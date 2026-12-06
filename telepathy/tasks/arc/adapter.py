@@ -3,6 +3,8 @@
 from pathlib import Path
 
 from . import curriculum, curriculum_utils, task
+from .introspection import check_trace, check_views
+from ...finetune.evolution import PARSIMONY_MEASURES
 
 
 NAME = "arc"
@@ -34,6 +36,13 @@ def configure(resolved_config, cfg, options):
     # Write-once: a layer and token takes at most one active write per program.
     write_once = fitness.pop("write_once", False)
     cfg.update(staged_arc=True, staged_fitness=True, **fitness)
+    introspection = dict(resolved_config.get("introspection", {}))
+    check_views(introspection.get("writer", ()))
+    check_trace(introspection.get("trace", ()))
+    parsimony = dict(resolved_config.get("parsimony", {}))
+    if parsimony.get("measure", "instructions") not in PARSIMONY_MEASURES:
+        raise ValueError(f"parsimony.measure must be one of: {', '.join(PARSIMONY_MEASURES)}")
+    cfg.update(introspection=introspection, parsimony=parsimony)
     if write_once or options.get("ban_overlapping_writes"):
         cfg["ban_overlapping_writes"] = True
 

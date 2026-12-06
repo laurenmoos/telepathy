@@ -22,8 +22,7 @@ def round_summary(problem, record, generation, explore_rounds):
     previous_best = best_cells(earlier, total)
     this_round = best_cells(valid, total)
     best = max((score for score in (previous_best, this_round) if score is not None), default=None)
-    known = {entry["result"]["state"] for entry in [baseline, *earlier] if valid_guess(entry)}
-    new_grids = len({entry["result"]["state"] for entry in valid} - known)
+    new_grids = generation.get("diversity", {}).get("new_distinct_grids", 0)
     genotype = generation.get("genotype")
     duplicates = sum(event["status"] == "cached" for event in generation["proposals"])
     phase, number = generation["phase"], generation["number"]

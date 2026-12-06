@@ -7,9 +7,10 @@ import json
 import random
 
 from .bound_instructions import extract_cell_instructions, initial_cell_programs
-from .functions import describe_footprint, footprint, function_definitions, promote_function
+from .functions import function_definitions, promote_function
 from .function_search import breed_functions
 from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
+from .introspection import traced
 from .profiling import ArcProfile
 from .reporting import best_cells, comparison_summary, migration_summary, round_summary
 from ...instructions.table import load_table, prompt_view, save_table
@@ -62,7 +63,7 @@ def isolated_rollouts(prover, problem, codes, bank, cfg, scales=None):
     rows = ga.generate_rollouts(prover, problem, codes, bank, evaluation.arc_budget(problem.puzzle, cfg), cfg["batch_size"],
                                 vectorized=True, steering_scales=scales,
                                 record_tokens=cfg.get("record_tokens", False),
-                                measure_activations=True, fixed_batch=True,
+                                measure_activations=traced(cfg, "activation_coverage"), fixed_batch=True,
                                 ban_overlapping_writes=cfg.get("ban_overlapping_writes", False))
     target = prover.tok.encode(json.dumps(problem.puzzle["test"][0]["output"], separators=(",", ":")),
                                add_special_tokens=False)
@@ -141,31 +142,29 @@ def migration_scores(entries, folds):
     return scores
 
 
-def function_tests(entries, folds):
-    """Run the two function tests on each migrated program, from the migration rollouts.
+def function_tests(feedback, unsteered, origins):
+    """Run the two function tests on each migrated program, from its visible results.
 
     Exact test: on which demos the program reproduces the grid exactly, including the demo
     it was learned on. Reuse test: on which other demos it gets more cells right than the
     unsteered model, and on which it gets fewer.
     """
     tests = []
-    for column, (_, (source, origin)) in enumerate(entries, 1):
+    for item, origin in zip(feedback, origins, strict=True):
         exact, helps, hurts = [], [], []
-        for index, fold in enumerate(folds):
-            row, baseline = fold[column], fold[0]
-            if row["error"]:
+        for demo, reference in zip(item["demos"], unsteered, strict=True):
+            if demo["error"]:
                 continue
-            if row["result"].get("passed") is True:
-                exact.append(index + 1)
-            if index == origin:
+            if demo["exact"]:
+                exact.append(demo["demo"])
+            if demo["demo"] == origin + 1:
                 continue
-            delta = (row["result"].get("demonstration_accuracy", 0.0)
-                     - (baseline["result"].get("demonstration_accuracy", 0.0) if not baseline["error"] else 0.0))
+            delta = demo["cell_accuracy"] - (0.0 if reference["error"] else reference["cell_accuracy"])
             if delta > 0:
-                helps.append(index + 1)
+                helps.append(demo["demo"])
             elif delta < 0:
-                hurts.append(index + 1)
-        tests.append(dict(source=source, learned_on=origin + 1, exact_on=exact, helps=helps, hurts=hurts))
+                hurts.append(demo["demo"])
+        tests.append(dict(source=item["source"], learned_on=origin + 1, exact_on=exact, helps=helps, hurts=hurts))
     return tests
 
 
@@ -189,19 +188,22 @@ def migrate_patterns(tasks, candidates, state, evaluate, save):
         diverse.setdefault(tuple(scores[i]["helped_examples"]), i)
     representatives = set(diverse.values())
     seed_order = [*diverse.values(), *(i for i in ranked if i not in representatives)]
+    # Each program's result on each visible demo, computed once. The function tests read these.
+    feedback = [
+        dict(source=source, demos=[dict(demo=i + 1, **prediction(fold[column])) for i, fold in enumerate(folds)])
+        for column, (_, (source, _)) in enumerate(entries, 1)
+    ]
+    unsteered = [prediction(fold[0]) for fold in folds]
     state[CurriculumStage.MIGRATE] = dict(
         program=entries[best][0], source=codes[best + 1],
         score=scores[best], summary=migration_summary(scores[best]),
         seeds=[codes[i + 1] for i in seed_order],
         candidates=[dict(program=name, **score) for (name, _), score in zip(entries, scores, strict=True)],
-        parent_feedback=[
-            dict(source=source, demos=[dict(demo=i + 1, **prediction(fold[column])) for i, fold in enumerate(folds)])
-            for column, (_, (source, _)) in enumerate(entries, 1)
-        ],
+        parent_feedback=feedback,
         comparisons=[dict(demo=i + 1, **comparisons(task, rows[0], rows[best + 1]))
                      for i, (task, rows) in enumerate(zip(tasks, folds, strict=True)) if i != entries[best][1][1]],
-        function_tests=[dict(program=name, **test) for (name, _), test in zip(entries, function_tests(entries, folds),
-                                                                              strict=True)],
+        function_tests=[dict(program=name, **test) for (name, _), test in zip(
+            entries, function_tests(feedback, unsteered, [origin for _, (_, origin) in entries]), strict=True)],
     )
     del state["visible_progress"]
     save()
@@ -307,13 +309,11 @@ class PuzzleStages:
         self.report("Migration", {"text": f"testing {len(programs)} callable programs on other demos"})
         return programs
 
-    def cache_functions(self, programs, notes=()):
+    def cache_functions(self, programs):
         definitions = {}
         for source in programs:
             definitions.update(function_definitions(source))
-        for definition in definitions.values():
-            definition["footprint"] = describe_footprint(footprint(definition["source"], self.bank))
-        self.generalization_cache.publish_functions(definitions, notes)
+        self.generalization_cache.publish_functions(definitions)
         self.state["function_cache"] = str(self.generalization_cache.functions)
         self.state["cached_functions"] = len(self.generalization_cache.read_functions())
 
@@ -408,9 +408,10 @@ class PuzzleStages:
         options = dict(seeds=seeds, select=select, parent_pool=parent_pool)
         if generalizing:
             cfg.update(function_generation=number, function_statement=problem.statement)
-            # Reuse lowers what a function body costs: see instruction_count.
-            cfg["function_reuse"] = {name: len(entry.get("helps", ()))
-                                     for name, entry in self.generalization_cache.read_functions().items()}
+            if cfg.get("parsimony", {}).get("reuse_discount", True):
+                # Reuse lowers what a function body costs: see instruction_count.
+                cfg["function_reuse"] = {name: len(entry.get("helps", ()))
+                                         for name, entry in self.generalization_cache.read_functions().items()}
             feedback = self.state[CurriculumStage.MIGRATE].get("parent_feedback", ())
             options["breed"] = partial(breed_functions, function_cache=self.generalization_cache,
                                        migration_feedback={item["source"]: item["demos"] for item in feedback})
@@ -424,8 +425,7 @@ class PuzzleStages:
                                        **options)
         if generalizing:
             proposals = [event for event in generation["proposals"] if event["status"] in {"evaluated", "cached"}]
-            notes = [event["function_note"] for event in proposals if "function_note" in event]
-            self.cache_functions((entries[event["child"]]["source"] for event in proposals), notes)
+            self.cache_functions(entries[event["child"]]["source"] for event in proposals)
         generation["phase"] = "seed" if number == 0 else "explore" if explore else "exploit"
         if cfg["log_genotype"]:
             evaluated = [entries[event["child"]] for event in generation["proposals"] if event["status"] == "evaluated"]

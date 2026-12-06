@@ -4,6 +4,7 @@ import json
 import math
 
 from .. import task as arc
+from ..introspection import traced
 
 
 def arc_budget(puzzle, cfg):
@@ -42,7 +43,8 @@ def generate_arc_scored_rollouts(prover, problem, codes, bank, cfg, scales=None)
 
     rows = ga.generate_rollouts(prover, problem, codes, bank, arc_budget(problem.puzzle, cfg), cfg["batch_size"],
                              vectorized=True, steering_scales=scales,
-                             record_tokens=cfg.get("record_tokens", False), measure_activations=True, fixed_batch=True,
+                             record_tokens=cfg.get("record_tokens", False), measure_activations=traced(cfg, "activation_coverage"),
+                             fixed_batch=True,
                              ban_overlapping_writes=cfg.get("ban_overlapping_writes", False))
     scores = score_arc_target(prover, problem, codes, bank, cfg, scales)
     for row, score in zip(rows, scores, strict=True):

@@ -17,11 +17,24 @@ tasks:
       # Migration: keep programs that transfer to different visible demos.
       # Final test: evaluate the cached held-out winner without changing it.
       log_genotype: true
-      # A single optional writer proposal and note every fourth held-out round.
+      # A single optional writer proposal every fourth held-out round.
       function_writer_interval: 4
       # Each layer and token takes at most one active write per program. Two functions
       # share a program by taking conditions that never hold on the same token.
       write_once: true
+    # What the writer is told about each shortlisted program. Code computes every view.
+    # Remove one to test whether it helps. Views: fitness, visible_results,
+    # parameter_types, footprints, query_prediction, function_tests.
+    # trace lists extra fields to record per program. Known: activation_coverage.
+    introspection:
+      writer: [fitness, visible_results, parameter_types, footprints, query_prediction]
+      trace: []
+    # How program size is charged in fitness. "instructions" charges ln(bank size) nats
+    # for each read, write, or function call; "none" charges nothing. With
+    # reuse_discount, a function body costs less for each other demo it helps.
+    parsimony:
+      measure: instructions
+      reuse_discount: true
     instruction_extraction:
       implementation: demonstration_contrasts
       try_unused_instructions: true

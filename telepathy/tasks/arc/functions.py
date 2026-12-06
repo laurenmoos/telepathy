@@ -325,9 +325,8 @@ def numbered_condition(conditions, number):
 
 
 def read_operation(reply, operator, parents, bank, conditions=()):
-    """Read the ordinary operation response and its optional annotation."""
+    """Read the ordinary operation response into a child program."""
     response = reply if isinstance(reply, dict) else parse_operation_reply(reply)
-    renamed = {}
     if operator == "mutation":
         proposal = response.get("source")
         if not isinstance(proposal, str):
@@ -349,7 +348,7 @@ def read_operation(reply, operator, parents, bank, conditions=()):
                 raise ValueError("Mutation must provide one replacement statement")
             statements[index] = edits[0]
             proposal = ast.unparse(ast.Module(body=statements, type_ignores=[]))
-        source, renamed = mutation(parents[0], dedent(proposal), bank)
+        source, _ = mutation(parents[0], dedent(proposal), bank)
     else:
         calls = response.get("calls")
         chosen, assigned = [], {}
@@ -360,19 +359,4 @@ def read_operation(reply, operator, parents, bank, conditions=()):
             chosen.append(item)
         source = crossover(*parents, chosen if isinstance(calls, list) else calls, assigned, bank)
         compile_program(source, bank)
-    note = response.get("note")
-    if not isinstance(note, dict):
-        return source, None
-    requested = note.get("function")
-    if not isinstance(requested, str):
-        return source, None
-    name = renamed.get(requested, requested)
-    definition = function_definitions(source).get(name)
-    text, parameter = note.get("text"), note.get("parameter")
-    if (not definition or not isinstance(text, str) or not text.strip()
-            or (parameter is not None and parameter not in definition["parameters"])):
-        return source, None
-    hint = dict(function=name, text=" ".join(text.split())[:160])
-    if parameter is not None:
-        hint["parameter"] = parameter
-    return source, hint
+    return source
