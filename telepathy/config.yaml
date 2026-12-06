@@ -24,7 +24,7 @@ tasks:
       write_once: true
     # What the writer is told about each shortlisted program. Code computes every view.
     # Remove one to test whether it helps. Views: fitness, visible_results,
-    # parameter_types, footprints, query_prediction, function_tests.
+    # parameter_types, footprints, query_prediction, function_tests, effects.
     # trace lists extra fields to record per program. Known: activation_coverage.
     introspection:
       writer: [fitness, visible_results, parameter_types, footprints, query_prediction]
@@ -35,6 +35,22 @@ tasks:
     parsimony:
       measure: instructions
       reuse_discount: true
+    # Name instructions and functions by what they were seen to do. Instructions are named
+    # from the first-program trials and functions from migration, so naming makes no model
+    # calls. least_general merges effects into the most general claims no cell contradicts.
+    annotation:
+      instructions: observed_effects   # or none
+      functions: observed_effects      # or none
+      generalize: least_general        # or none
+    # The backward pass. After each breeding round, the best program's wrong cells become
+    # needs. Regret proposes the best program plus a write or call whose named effect matches
+    # a need. With derive: target_color, a need that nothing matches gets a direction averaged
+    # from the extraction contrasts of demo cells with that output color. Its proposals replace
+    # mutations, so the number of evaluations per round does not change.
+    regret:
+      search: [instructions, functions]
+      derive: target_color             # or none
+      proposals_per_round: 2
     instruction_extraction:
       implementation: demonstration_contrasts
       try_unused_instructions: true

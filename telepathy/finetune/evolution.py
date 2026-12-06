@@ -359,6 +359,9 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None, seeds=(), se
                 if len(proposals) == cfg["seed_count"]:
                     break
     else:
+        for child in cfg.get("regret_children", ()):
+            propose(child["source"], "regret", child["parents"])
+            proposals[-1].update(child["details"])
         if explore:
             partners = [key for key in pool if key != starter]
             partner = rng.choice(partners) if partners else None

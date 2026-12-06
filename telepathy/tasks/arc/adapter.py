@@ -42,7 +42,19 @@ def configure(resolved_config, cfg, options):
     parsimony = dict(resolved_config.get("parsimony", {}))
     if parsimony.get("measure", "instructions") not in PARSIMONY_MEASURES:
         raise ValueError(f"parsimony.measure must be one of: {', '.join(PARSIMONY_MEASURES)}")
-    cfg.update(introspection=introspection, parsimony=parsimony)
+    annotation = dict(resolved_config.get("annotation", {}))
+    for key, allowed in (("instructions", ("observed_effects", "none")), ("functions", ("observed_effects", "none")),
+                         ("generalize", ("least_general", "none"))):
+        if annotation.get(key, allowed[0]) not in allowed:
+            raise ValueError(f"annotation.{key} must be one of: {', '.join(allowed)}")
+    regret = dict(resolved_config.get("regret", {}))
+    if set(regret.get("search", ())) - {"instructions", "functions"}:
+        raise ValueError("regret.search may list only instructions and functions")
+    if regret.get("derive", "none") not in ("target_color", "none"):
+        raise ValueError("regret.derive must be target_color or none")
+    if type(regret.get("proposals_per_round", 0)) is not int or regret.get("proposals_per_round", 0) < 0:
+        raise ValueError("regret.proposals_per_round must be a nonnegative integer")
+    cfg.update(introspection=introspection, parsimony=parsimony, annotation=annotation, regret=regret)
     if write_once or options.get("ban_overlapping_writes"):
         cfg["ban_overlapping_writes"] = True
 

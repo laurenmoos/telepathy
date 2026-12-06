@@ -75,6 +75,20 @@ sets the measure (`instructions` or `none`) and turns the reuse discount on or
 off. Later we may try other size measures, such as cyclomatic complexity or an
 estimate of Kolmogorov complexity.
 
+`tasks.arc.annotation` names instructions and functions by what they were seen to
+do, with no extra model calls. An effect is one output cell: row, column, input
+color, and the color written. Least general generalization (anti-unification)
+merges effects into the most general claims that no observed cell contradicts,
+such as "(row *, col *, input 3) → 4".
+
+`tasks.arc.regret` is the backward pass. After each breeding round, the best
+program's wrong cells become needs, generalized the same way against the target.
+Regret proposes the best program plus an instruction or function whose named
+effect matches a need. If nothing matches, it can derive a direction toward the
+needed color by averaging the extraction contrasts of demo cells with that output.
+Regret's proposals replace mutations, so a round makes the same number of
+evaluations. Code for both is in `telepathy/tasks/arc/regret.py`.
+
 `tasks.arc.introspection.writer` lists the views the writer model sees for each
 shortlisted program. Code computes every view, and the prompt shows what each one
 means. Remove a view to test whether it helps. `introspection.trace` lists extra

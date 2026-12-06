@@ -175,7 +175,7 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
             nodes = [line for _, line in statement_choices(source)]
         choices.append(f"{key}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(nodes)))
     names = cfg.get("introspection", {}).get("writer", DEFAULT_WRITER_VIEWS)
-    functions = function_cache.read_functions() if "function_tests" in names else {}
+    functions = function_cache.read_functions() if {"function_tests", "effects"} & set(names) else {}
     parents, views = shortlist_views(names, shortlist, bank,
                                      dict(visible_results=migration_feedback, functions=functions))
     if operation == "crossover":

@@ -11,6 +11,7 @@ from .functions import function_definitions, promote_function
 from .function_search import breed_functions
 from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
 from .introspection import traced
+from . import regret
 from .profiling import ArcProfile
 from .reporting import best_cells, comparison_summary, migration_summary, round_summary
 from ...instructions.table import load_table, prompt_view, save_table
@@ -200,6 +201,7 @@ def migrate_patterns(tasks, candidates, state, evaluate, save):
         seeds=[codes[i + 1] for i in seed_order],
         candidates=[dict(program=name, **score) for (name, _), score in zip(entries, scores, strict=True)],
         parent_feedback=feedback,
+        unsteered=unsteered,
         comparisons=[dict(demo=i + 1, **comparisons(task, rows[0], rows[best + 1]))
                      for i, (task, rows) in enumerate(zip(tasks, folds, strict=True)) if i != entries[best][1][1]],
         function_tests=[dict(program=name, **test) for (name, _), test in zip(
@@ -284,6 +286,10 @@ class PuzzleStages:
         self.template, self.prefix = cfg["prompts"]["prover"], cfg["reply_prefix"]
         self.table_path = path.parent / f"{name}-visible-directions.npz"
         self.bank, self.labels = self.load_directions(tasks["held_out"]["train"])
+        if cfg.get("regret", {}).get("derive") == "target_color":
+            derived, labels = regret.target_color_directions(self.bank, tasks["held_out"]["train"])
+            self.bank.update(derived)
+            self.labels.update(labels)
         self.visible_folds = tasks["visible"]
         scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
                      functions_version=3)
@@ -329,6 +335,11 @@ class PuzzleStages:
             fields[names[0]] = values
             if values["exact_on"] or values["helps"]:
                 passing.append((names[0], test["program"], values))
+        named, _ = self.named_effects(generalizing=True)
+        for test in tests:
+            names = list(function_definitions(test["source"]))
+            if len(names) == 1 and names[0] in fields and test["source"] in named:
+                fields[names[0]]["effects"] = [regret.describe(claim) for claim in named[test["source"]][:4]]
         self.generalization_cache.annotate_functions(fields)
         if not announce or not tests:
             return
@@ -346,7 +357,55 @@ class PuzzleStages:
             self.report("Function tests", {"text": (
                 f"{name} ({program.split('/', 1)[-1]}) · learned on demo {values['learned_on']} · "
                 f"exact on {demos(values['exact_on'])} · helps {demos(values['helps'])} · "
-                f"hurts {demos(values['hurts'])}")})
+                f"hurts {demos(values['hurts'])} · does {' | '.join(fields[name].get('effects', [])[:2]) or 'nothing'}")})
+
+    def named_effects(self, *, generalizing):
+        """Names, from observed effects, for the instructions and functions regret may search."""
+        settings, search = self.cfg.get("annotation", {}), self.cfg.get("regret", {}).get("search", ())
+        general = settings.get("generalize", "least_general") == "least_general"
+        named = {}
+        learned = self.state.get(CurriculumStage.LEARN, [])
+        if "instructions" in search and settings.get("instructions", "observed_effects") == "observed_effects":
+            tasks = {item["record"]: {"test": [dict(input=item["input"], output=item["output"])]} for item in learned}
+            named.update(regret.instruction_effects(self.records, tasks, generalizing=general))
+        migrated = self.state.get(CurriculumStage.MIGRATE, {})
+        if (generalizing and "functions" in search and "unsteered" in migrated
+                and settings.get("functions", "observed_effects") == "observed_effects"):
+            inputs = [item["input"] for item in learned]
+            named.update(regret.function_effects(migrated["parent_feedback"], migrated["unsteered"], inputs,
+                                                 generalizing=general))
+        return named, general
+
+    def regret_children(self, problem, record, cfg, rng, *, generalizing):
+        """The backward pass: what the best program missed, and children that might fix it."""
+        settings = cfg.get("regret", {})
+        limit = min(settings.get("proposals_per_round", 0), cfg["mutations"])
+        entries = record["individuals"]
+        best = next(iter(ga.survivors(entries, entries, 1, grid_first=True)), None)
+        if not limit or best is None or entries[best]["result"]["passed"]:
+            return []
+        pair = problem.puzzle["test"][0]
+        named, general = self.named_effects(generalizing=generalizing)
+        missing = regret.needs(pair["input"], pair["output"], regret.grid_of(entries[best]["result"]["state"]),
+                               generalizing=general)
+        strengths = [value for value in cfg["initial_strengths"] if value > 0] or [1.0]
+        derive = settings.get("derive") == "target_color"
+        children = regret.children(
+            entries[best]["source"], best, missing, regret.ranked_matches(missing, named), self.bank, rng, limit,
+            derive=derive, strengths=strengths, layers=cfg["layers"],
+            colors=[-1, *sorted({cell for row in pair["input"] for cell in row})],
+            write_once=cfg.get("ban_overlapping_writes", False),
+            known={entry["source"] for entry in entries.values()},
+        )
+        if missing:
+            stage = problem.name.rsplit("/", 1)[-1]
+            title = ("Held-out · demo " + str(len(problem.puzzle["train"]) + 1) if stage == "held-out"
+                     else "Learn · demo " + stage.removeprefix("demo-"))
+            wrong = len(set().union(*(need.cover for need in missing)))
+            proposed = "; ".join(child["details"]["via"] for child in children) or "nothing matched"
+            self.report(f"{title} · gen {len(record['generations'])} · Regret", {"text": (
+                f"{wrong} wrong cells · needs {' | '.join(map(regret.describe, missing[:3]))} · proposed {proposed}")})
+        return children
 
     def stop_early(self, title, record):
         """Stop a search once enough optimize rounds in a row bring no gain in best cells."""
@@ -421,6 +480,10 @@ class PuzzleStages:
                              if not entry["error"] and entry["active_writes"]}
                 migrants = [available[source] for source in seeds if source in available]
                 options["parent_pool"] = list(dict.fromkeys([*ordered, *migrants[:max(1, cfg["population"] // 3)]]))
+        if number and cfg.get("regret", {}).get("proposals_per_round"):
+            children = self.regret_children(problem, record, cfg, rng, generalizing=generalizing)
+            cfg["regret_children"] = children
+            cfg["mutations"] = max(0, cfg["mutations"] - len(children))
         generation = self.profile.call("generation", ga.advance, record, self.bank, self.writer, evaluate, cfg, rng,
                                        **options)
         if generalizing:

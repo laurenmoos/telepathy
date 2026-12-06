@@ -29,6 +29,8 @@ TASK_COMPONENTS = {
     "writer_context": ("writer_context", {"solution_context_chars": "proof_context_chars"}),
     "introspection": ("introspection", {}),
     "parsimony": ("parsimony", {}),
+    "annotation": ("annotation", {}),
+    "regret": ("regret", {}),
     "fitness_scoring": ("fitness_scoring", {
         "unchanged_solution_cost": "unchanged_proof_cost", "state_novelty_weight": "novelty_weight",
         "scope": "fitness_scope",

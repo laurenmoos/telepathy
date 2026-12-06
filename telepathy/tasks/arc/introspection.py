@@ -43,6 +43,12 @@ def function_tests(entry, _bank, context):
             for name in function_definitions(entry["source"]) if name in library}
 
 
+def effects(entry, _bank, context):
+    library = context["functions"]
+    return {name: library[name]["effects"] for name in function_definitions(entry["source"])
+            if name in library and "effects" in library[name]}
+
+
 VIEWS = {
     "fitness": ("Target log-probability gain in nats, minus the cost of the program's instructions.",
                 lambda entry, _bank, _context: entry.get("fitness")),
@@ -57,6 +63,9 @@ VIEWS = {
     "function_tests": ("For each function: the demo it was learned on, the demos it solves exactly, and the "
                        "other demos where it gets more or fewer cells right than the unsteered model.",
                        function_tests),
+    "effects": ("For each function, what it was seen to do across the visible demos, as claims: "
+                "(row, col, input color) → written color, where * means any value, and how many cells "
+                "support the claim.", effects),
 }
 
 
