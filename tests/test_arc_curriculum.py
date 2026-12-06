@@ -265,3 +265,23 @@ def test_final_candidate_can_come_from_a_previous_held_out_search(tmp_path):
 
     assert winner["source"] == exact["source"]
     assert winner["steered"]["exact"]
+
+
+def test_flat_optimize_rounds_counts_only_the_latest_rounds_without_gain():
+    from telepathy.tasks.arc.curriculum_utils import flat_optimize_rounds
+
+    def generation(phase, best, previous):
+        return {"phase": phase, "score_summary": {"best_cells": best, "previous_best_cells": previous}}
+
+    record = {"generations": [
+        generation("seed", 3, None),
+        generation("explore", 3, 3),
+        generation("exploit", 4, 3),
+        generation("exploit", 4, 4),
+        generation("exploit", 4, 4),
+    ]}
+    assert flat_optimize_rounds(record) == 2
+    record["generations"].append(generation("exploit", 5, 4))
+    assert flat_optimize_rounds(record) == 0
+    # Explore rounds never count toward the stop.
+    assert flat_optimize_rounds({"generations": [generation("explore", 3, 3)] * 3}) == 0

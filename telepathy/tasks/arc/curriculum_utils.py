@@ -227,6 +227,17 @@ def exact_programs(record, population):
     return ga.survivors(individuals, exact, population, grid_first=True)
 
 
+def flat_optimize_rounds(record):
+    """Count the latest optimize rounds in a row that did not raise the best cell score."""
+    count = 0
+    for generation in reversed(record["generations"]):
+        summary = generation.get("score_summary") or {}
+        if generation.get("phase") != "exploit" or summary.get("best_cells") != summary.get("previous_best_cells"):
+            break
+        count += 1
+    return count
+
+
 class PuzzleStages:
     """Bind one puzzle's stage operations to its models, directions, and trace."""
 
@@ -273,6 +284,15 @@ class PuzzleStages:
         self.generalization_cache.publish_functions(definitions, notes)
         self.state["function_cache"] = str(self.generalization_cache.functions)
         self.state["cached_functions"] = len(self.generalization_cache.read_functions())
+
+    def stop_early(self, title, record):
+        """Stop a search once enough optimize rounds in a row bring no gain in best cells."""
+        limit = self.cfg.get("stop_after_flat_rounds", 0)
+        flat = flat_optimize_rounds(record)
+        if not limit or flat < limit:
+            return False
+        self.report(title, {"text": f"Stopping early · {flat} optimize rounds in a row with no gain in best cells"})
+        return True
 
     def report(self, stage, summary):
         log(f"{self.name} · {stage} · {summary['text']}")
@@ -376,6 +396,8 @@ class PuzzleStages:
             while len(record["generations"]) <= self.fields["generations"]:
                 if len(record["generations"]) > explore_rounds and exact_programs(record, population):
                     break
+                if self.stop_early(f"Learn · demo {index}", record):
+                    break
                 programs = tuple(initial_cell_programs(self.bank, index, self.cfg["initial_strengths"])) if not record["generations"] else ()
                 self.advance(problem, record, isolated_rollouts, explore_rounds=explore_rounds, seeds=programs)
             exact = exact_programs(record, population)
@@ -413,6 +435,8 @@ class PuzzleStages:
             self.save()
 
         while len(record["generations"]) <= self.fields["generations"]:
+            if self.stop_early(f"Held-out · demo {len(task['train']) + 1}", record):
+                break
             self.advance(problem, record, generate, explore_rounds=self.cfg["held_out_explore_rounds"],
                          seeds=seeds[:self.cfg["population"]], generalizing=True)
         cache = self.generalization_cache

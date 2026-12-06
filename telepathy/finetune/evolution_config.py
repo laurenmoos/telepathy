@@ -275,7 +275,7 @@ def resolve_pipeline(path, overrides):
             raise ValueError("tokens_per_test_grid must be nonnegative")
         if values["instruction_scope"] != "puzzle":
             raise ValueError("The ARC curriculum requires puzzle scope")
-        for key in ("learn_explore_rounds", "held_out_explore_rounds"):
+        for key in ("learn_explore_rounds", "held_out_explore_rounds", "stop_after_flat_rounds"):
             if values[key] < 0:
                 raise ValueError(f"fitness_scoring.{key} must be nonnegative")
     if values["mutations"] + values["crossovers"] == 0:
