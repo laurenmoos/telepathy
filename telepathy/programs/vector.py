@@ -2,6 +2,7 @@
 
 import ast
 import operator
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -53,7 +54,21 @@ def compile_program(code, table):
         raise ValueError(str(e)) from e
     if sum(1 for _ in ast.walk(tree)) > 1024:
         raise ValueError("steering program has too many operations")
-    variables = {}
+    interface = {"read", "write", "zip", "in_reply", "reply_position", "input_color"}
+    functions = {}
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        args = node.args
+        params = [arg.arg for arg in args.args]
+        if (not re.fullmatch(r"fn_[a-z0-9]+", node.name) or node.name in functions
+                or node.decorator_list or node.returns or getattr(node, "type_params", [])
+                or args.posonlyargs or args.vararg or args.kwonlyargs or args.kwarg or args.defaults
+                or any(arg.annotation for arg in args.args) or len(params) != len(set(params))
+                or set(params) & interface):
+            raise ValueError("invalid steering function signature")
+        functions[node.name] = (params, node.body)
+    used = set()
 
     def scalar(node, slots):
         if isinstance(node, ast.Name) and node.id in slots:
@@ -91,7 +106,7 @@ def compile_program(code, table):
                 return expr("where", condition, yes, no, boolean=yes.boolean)
         raise ValueError("unsupported Python expression in steering program")
 
-    def vector(node):
+    def vector(node, variables):
         if call(node, "read", 1):
             name = name_of(node.args[0], table)
             return Expr("read", (name,), frozenset({name}))
@@ -100,6 +115,8 @@ def compile_program(code, table):
                 return Expr("in_reply", (), boolean=True)
             if node.id == "reply_position":
                 return Expr("reply_position", ())
+            if node.id == "input_color":
+                return Expr("input_color", ())
             if node.id in variables:
                 return variables[node.id]
         if isinstance(node, ast.ListComp) and len(node.generators) == 1:
@@ -113,33 +130,62 @@ def compile_program(code, table):
                         isinstance(target, ast.Name) for target in targets):
                     names = [target.id for target in targets]
                     if len(set(names)) == len(names):
-                        inputs = [vector(source) for source in sources]
-                        body = scalar(node.elt, dict(zip(names, inputs)))
+                        inputs = [vector(source, variables) for source in sources]
+                        body = scalar(node.elt, variables | dict(zip(names, inputs)))
                         return expr("each", body, *inputs, boolean=body.boolean)
         raise ValueError("use read, in_reply, reply_position, or a length-preserving list comprehension")
 
-    writes = []
-    for statement in tree.body:
-        if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(
-                statement.targets[0], ast.Name):
-            name = statement.targets[0].id
-            if name in ("read", "write", "zip", "in_reply", "reply_position"):
-                raise ValueError("cannot redefine the steering interface")
-            variables[name] = vector(statement.value)
-            continue
-        if not isinstance(statement, ast.Expr) or not call(statement.value, "write", 2):
-            raise ValueError("only feature assignments and write calls are supported")
-        name_node, amount_node = statement.value.args
-        name = name_of(name_node, table)
+    def value(node, variables):
         try:
-            amount = vector(amount_node)
+            return vector(node, variables)
         except ValueError:
-            amount = scalar(amount_node, {})
-            if amount.boolean:
-                raise ValueError("a scalar write amount must be numeric")
-        if any(table[read][0] > table[name][0] for read in amount.reads):
-            raise ValueError("a write cannot read a later layer")
-        writes.append(WriteOp(name, amount, statement.lineno))
+            return scalar(node, variables)
+
+    writes = []
+
+    def compile_statements(statements, variables, *, top_level):
+        for statement in statements:
+            if top_level and isinstance(statement, ast.FunctionDef):
+                continue
+            if isinstance(statement, ast.Assign) and len(statement.targets) == 1 and isinstance(
+                    statement.targets[0], ast.Name):
+                name = statement.targets[0].id
+                if name in interface or name in functions:
+                    raise ValueError("cannot redefine the steering interface")
+                variables[name] = vector(statement.value, variables)
+                continue
+            if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
+                invocation = statement.value
+                if (top_level and isinstance(invocation.func, ast.Name)
+                        and invocation.func.id in functions and not invocation.keywords):
+                    name = invocation.func.id
+                    params, body = functions[name]
+                    if len(params) != len(invocation.args):
+                        raise ValueError("wrong number of arguments to steering function")
+                    arguments = [value(arg, variables) for arg in invocation.args]
+                    used.add(name)
+                    compile_statements(body, dict(zip(params, arguments, strict=True)), top_level=False)
+                    continue
+                if call(invocation, "write", 2):
+                    name_node, amount_node = invocation.args
+                    name = name_of(name_node, table)
+                    try:
+                        amount = vector(amount_node, variables)
+                    except ValueError:
+                        amount = scalar(amount_node, variables)
+                        if amount.boolean:
+                            raise ValueError("a scalar write amount must be numeric")
+                    if any(table[read][0] > table[name][0] for read in amount.reads):
+                        raise ValueError("a write cannot read a later layer")
+                    writes.append(WriteOp(name, amount, statement.lineno))
+                    if len(writes) > 256:
+                        raise ValueError("steering program expands to too many writes")
+                    continue
+            raise ValueError("only feature assignments, write calls, and top-level steering function calls are supported")
+
+    compile_statements(tree.body, {}, top_level=True)
+    if functions.keys() - used:
+        raise ValueError("steering functions must be called")
     if code.strip() and not writes:
         raise ValueError("expected at least one write")
     return tuple(writes)
@@ -148,17 +194,20 @@ def compile_program(code, table):
 class VectorBatch:
     """Compile one program per proof, then pack their writes into a matrix multiply."""
 
-    def __init__(self, codes, table, cap, scales=None, *, measure_activations=False):
+    def __init__(self, codes, table, cap, scales=None, *, measure_activations=False, ban_overlapping_writes=False):
         import mlx.core as mx
 
         self.programs = [compile_program(code or "", table) for code in codes]
+        self.needs_input_color = any(code and "input_color" in code for code in codes)
         self.scales = [1.0] * len(codes) if scales is None else scales
         if len(self.scales) != len(codes):
             raise ValueError("expected one steering strength per program")
         self.cap = cap
         self.measure_activations = measure_activations
+        self.ban_overlapping_writes = ban_overlapping_writes
         read_names = {name for program in self.programs for write in program for name in write.amount.reads}
         write_names = {write.name for program in self.programs for write in program}
+        self.sites = {name: table[name][4] for name in write_names if len(table[name]) > 4}
         self.read_matrices = {}
         self.write_matrices = {}
         for layer in sorted({table[name][0] for name in read_names | write_names}):
@@ -173,12 +222,12 @@ class VectorBatch:
             if writes:
                 self.write_matrices[layer] = writes, mx.array(np.stack([table[name][3] * table[name][1] for name in writes]))
 
-    def pass_(self, lanes, start, length, first, reply_from):
-        return VectorPass(self, lanes, start, length, first, reply_from)
+    def pass_(self, lanes, start, length, first, reply_from, *, output_cells=None, input_colors=None):
+        return VectorPass(self, lanes, start, length, first, reply_from, output_cells, input_colors)
 
 
 class VectorPass:
-    def __init__(self, batch, lanes, start, length, first, reply_from):
+    def __init__(self, batch, lanes, start, length, first, reply_from, output_cells, input_colors):
         import mlx.core as mx
 
         self.batch = batch
@@ -187,6 +236,8 @@ class VectorPass:
         self.mask = positions >= first
         self.in_reply = positions >= reply_from
         self.reply_position = positions - (reply_from - 1)
+        self.output_cells = output_cells
+        self.input_colors = mx.array(input_colors) if input_colors is not None else None
         self.length = length
         self.reads = {}
         self.flags = []
@@ -209,6 +260,8 @@ class VectorPass:
                 result = self.in_reply
             elif value.op == "reply_position":
                 result = self.reply_position
+            elif value.op == "input_color":
+                result = self.input_colors[row] if self.input_colors is not None else -1
             elif value.op == "each":
                 result = self.amount(value.args[0], row, cache)
             else:
@@ -231,13 +284,24 @@ class VectorPass:
         for row, lane in enumerate(self.lanes):
             amounts, cached = {}, {}
             invalid = mx.array(False)
+            occupied = mx.zeros(self.length, dtype=mx.bool_) if self.batch.ban_overlapping_writes else None
+            overlap = mx.array(False)
             for op in self.batch.programs[lane]:
                 if op.name not in names:
                     continue
                 value = mx.array(self.amount(op.amount, row, cached), dtype=mx.float32)
-                raw = mx.where(self.mask, value * self.batch.scales[lane], 0)
+                mask = self.mask
+                site = self.batch.sites.get(op.name)
+                if site is not None:
+                    cells = self.output_cells[row] if self.output_cells else ()
+                    mask = mask & mx.array([cell == site for cell in cells]) if cells else False
+                raw = mx.where(mask, value * self.batch.scales[lane], 0)
                 invalid = invalid | mx.any(~mx.isfinite(raw))
-                self.flags.append((row, op.line, mx.any(raw != 0)))
+                active = raw != 0
+                if occupied is not None:
+                    overlap = overlap | mx.any(occupied & active)
+                    occupied = occupied | active
+                self.flags.append((row, op.line, mx.any(active)))
                 amounts[op.name] = amounts.get(op.name, 0) + raw
             if amounts:
                 targets.append(row)
@@ -245,8 +309,10 @@ class VectorPass:
             packed = mx.stack([amounts.get(name, zero) for name in names], axis=-1)
             if self.batch.cap is not None:
                 packed = mx.clip(packed, -self.batch.cap, self.batch.cap)
-            rows.append(mx.where(invalid, 0, packed))
+            rows.append(mx.where(invalid | overlap, 0, packed))
             self.flags.append((row, -1, invalid))
+            if occupied is not None:
+                self.flags.append((row, -2, overlap))
         delta = mx.stack(rows) @ directions
         self.flags.extend((row, 0, mx.any(delta[row] != 0)) for row in range(len(rows)))
         updated = h + delta.astype(h.dtype)
@@ -270,7 +336,9 @@ class VectorPass:
             if not active:
                 continue
             applied, error = statuses[row]
-            if line == -1:
+            if line == -2:
+                statuses[row] = applied, "Overlapping steering writes"
+            elif line == -1:
                 statuses[row] = applied, "steering write was not finite"
             elif line == 0:
                 statuses[row] = True, error

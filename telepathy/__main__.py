@@ -7,6 +7,7 @@ import sys
 
 
 COMMANDS = {
+    "arc": ".finetune.evolution",
     "steering": ".finetune.evolution",
     "attempt": ".tasks.lean.attempt",
     "lean-data": ".tasks.lean.data",
@@ -23,7 +24,10 @@ def main(argv=None):
         return
     command = parser.parse_args(args[:1]).command
     os.environ.setdefault("HF_HUB_OFFLINE", "1")
-    return import_module(COMMANDS[command], "telepathy").main(args[1:])
+    options = args[1:]
+    if command == "arc":
+        options = [*options, "--task", "arc"]
+    return import_module(COMMANDS[command], "telepathy").main(options)
 
 
 if __name__ == "__main__":

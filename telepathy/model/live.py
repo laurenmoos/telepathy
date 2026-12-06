@@ -11,6 +11,20 @@
 import numpy as np
 
 
+def load_frozen_model(checkpoint, adapter=None, *, require_bf16=False):
+    """Load an inference model with frozen weights and optional precision validation."""
+    live = Live(str(checkpoint), str(adapter) if adapter else None)
+    if require_bf16:
+        import mlx.core as mx
+
+        quantized = any(type(module).__name__.startswith("Quantized") for _, module in live.model.named_modules())
+        if quantized or live.model.model.embed_tokens.weight.dtype != mx.bfloat16:
+            raise ValueError("The frozen checkpoint is not unquantized BF16")
+    live.model.freeze()
+    live.model.eval()
+    return live
+
+
 class View:
     """The chat as the model reads it."""
 

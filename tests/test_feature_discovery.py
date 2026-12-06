@@ -143,27 +143,3 @@ def test_arc_random_instruction_control_matches_layout_and_recalibrates(monkeypa
         np.testing.assert_array_equal(direction, repeat[name][1])
         np.testing.assert_allclose(np.linalg.norm(direction), 1.0)
         np.testing.assert_allclose([center, spread], [(hidden @ direction).mean(), (hidden @ direction).std()])
-
-
-def test_arc_panel_pools_original_contrasts_with_equal_puzzle_weights(monkeypatch):
-    import numpy as np
-    from telepathy.tasks.arc import features
-
-    calls = []
-
-    def samples(prover, problem, layers, max_spans):
-        calls.append(problem)
-        if problem == "a":
-            yield 6, np.array([[0., 0.], [2., 0.]]), [("Shared role", np.array([2., 0.]))]
-        else:
-            yield 6, np.array([[0., 0.], [0., 4.]] * 10), [("Shared role", np.array([0., 4.]))]
-
-    monkeypatch.setattr(features, "grid_role_samples", samples)
-    bank, labels = features.discover_grid_role_panel(None, ["a", "b"], [6], 1)
-    assert calls == ["a", "b"]
-    layer, direction, center, spread = bank["feature_06_00@6"]
-    assert layer == 6
-    np.testing.assert_allclose(direction, [1 / np.sqrt(5), 2 / np.sqrt(5)])
-    np.testing.assert_allclose(center, np.sqrt(5) / 2)
-    assert spread > 0
-    assert labels == {"feature_06_00@6": "Shared role"}

@@ -11,6 +11,7 @@ from ..tasks import DEFAULT_TASK, TASK_MODULES, adapter_for
 
 
 DEFAULT_PIPELINE = Path(__file__).resolve().parents[1] / "config.yaml"
+DEFAULT_PROMPTS_FILE = DEFAULT_PIPELINE.with_name("prompts.yaml")
 LEGACY_COMPONENTS = {
     "checkpoint_selection": ("checkpoints", {
         "require_bf16": "require_bf16", "prover_sha256": "prover_sha256", "writer_sha256": "writer_sha256",
@@ -19,9 +20,9 @@ LEGACY_COMPONENTS = {
 }
 TASK_COMPONENTS = {
     "checkpoints": ("checkpoints", {}),
-    "problem_selection": ("theorem_selection", {"files": "statement_files", "mode": "arc_mode"}),
+    "problem_selection": ("theorem_selection", {"files": "statement_files"}),
     "prompts": ("prompts", {}),
-    "instruction_extraction": ("instruction_extraction", {"scope": "instruction_scope", "bank": "arc_instruction_bank"}),
+    "instruction_extraction": ("instruction_extraction", {"scope": "instruction_scope"}),
     "feature_cache": ("feature_cache", {}),
     "solver_generation": ("steered_proof_generation", {"tokens": "proof_tokens"}),
     "verification": ("lean_verification", {}),
@@ -31,14 +32,17 @@ TASK_COMPONENTS = {
         "scope": "fitness_scope",
     }),
 }
+RUNTIME_COMPONENTS = {
+    section: TASK_COMPONENTS.get(section, (section, {}))
+    for section in ("checkpoints", "evaluation_cache", "feature_cache", "solver_generation",
+                    "survivor_selection", "trace_and_dashboard", "verification", "writer_context")
+}
 IMPLEMENTATIONS = {
-    "one_shot_baseline": "greedy_unsteered",
     "parent_selection": "best_with_diverse_partner",
-    "program_validation": "compile_steering_program",
 }
 SEARCH_FIELDS = (
     "population", "mutations", "crossovers", "batch_size", "proof_tokens",
-    "program_tokens", "temperature", "robustness", "novelty_weight", "reasoning_diversity_weight", "layers",
+    "program_tokens", "temperature", "layers",
 )
 OPTIONAL_SEARCH_FIELDS = {
     "conditional_crossovers": 0,
@@ -47,8 +51,6 @@ OPTIONAL_SEARCH_FIELDS = {
     "diagnostic_context_chars": 450,
     "unchanged_proof_cost": 0.05,
     "reuse_evaluations": True,
-    "demonstration_partial_credit": False,
-    "arc_instruction_bank": "extracted",
     "tokens_per_test_grid": 0,
 }
 RUN_FIELDS = (
@@ -64,32 +66,61 @@ def load_yaml(path):
     return value
 
 
-def load_task_pipeline(path, task):
-    """Resolve the selected task block into the existing runner schema."""
-    pipeline = load_yaml(path)
-    tasks = ({task: load_yaml(adapter_for(task).CONFIG)} if path.resolve() == DEFAULT_PIPELINE.resolve()
-             else pipeline.pop("tasks", {}))
+def merge_components(pipeline, settings, components, location, *, allow_instruction_set=False):
+    for section, entries in settings.items():
+        name = f"{location}.{section}"
+        if not isinstance(entries, dict):
+            raise ValueError(f"{name} must contain a mapping of settings")
+        if allow_instruction_set and section == "instruction_set":
+            pipeline[section] = entries
+            continue
+        if section not in components:
+            raise ValueError(f"Unknown GA component: {name}")
+        target, aliases = components[section]
+        shared = pipeline.get(target, {})
+        if not isinstance(shared, dict):
+            raise ValueError(f"{target} must contain a mapping of settings")
+        pipeline[target] = {**shared, **{aliases.get(key, key): value for key, value in entries.items()}}
+
+
+def validate_task_blocks(tasks, location):
     if not isinstance(tasks, dict):
-        raise ValueError("tasks must contain a mapping")
+        raise ValueError(f"{location} must contain a mapping")
     unknown = tasks.keys() - TASK_MODULES.keys()
     if unknown:
         raise ValueError(f"Unknown evolution task: {', '.join(sorted(map(str, unknown)))}")
     for name, settings in tasks.items():
         if not isinstance(settings, dict):
-            raise ValueError(f"tasks.{name} must contain a mapping")
-    for section, entries in tasks.get(task, {}).items():
-        if path.resolve() == DEFAULT_PIPELINE.resolve() and section == "instruction_set":
-            pipeline[section] = entries
-            continue
-        if section not in TASK_COMPONENTS:
-            raise ValueError(f"Unknown GA component: tasks.{task}.{section}")
-        if not isinstance(entries, dict):
-            raise ValueError(f"tasks.{task}.{section} must contain a mapping of settings")
-        target, aliases = TASK_COMPONENTS[section]
-        shared = pipeline.get(target, {})
-        if not isinstance(shared, dict):
-            raise ValueError(f"{target} must contain a mapping of settings")
-        pipeline[target] = {**shared, **{aliases.get(key, key): value for key, value in entries.items()}}
+            raise ValueError(f"{location}.{name} must contain a mapping")
+
+
+def load_task_pipeline(path, task):
+    """Resolve the selected task block into the existing runner schema."""
+    pipeline = load_yaml(path)
+    if "one_shot_baseline" in pipeline:
+        legacy = pipeline.pop("one_shot_baseline")
+        if "baseline" in pipeline or not isinstance(legacy, dict) or legacy.keys() != {"implementation"}:
+            raise ValueError("Use baseline: greedy_unsteered in place of one_shot_baseline")
+        pipeline["baseline"] = legacy["implementation"]
+    bundled = path.resolve() == DEFAULT_PIPELINE.resolve()
+    if bundled:
+        prompts = load_yaml(DEFAULT_PROMPTS_FILE)
+        pipeline["prompts"] = {**prompts["shared"], **prompts[task]}
+    tasks = pipeline.pop("tasks", {})
+    validate_task_blocks(tasks, "tasks")
+    if bundled and task not in tasks:
+        task_config = getattr(adapter_for(task), "CONFIG", None)
+        if task_config is None:
+            raise ValueError(f"{path} is missing bundled defaults for tasks.{task}")
+        tasks[task] = load_yaml(task_config)
+    runtime = pipeline.pop("runtime", {})
+    if not isinstance(runtime, dict):
+        raise ValueError("runtime must contain a mapping")
+    task_runtime = runtime.pop("tasks", {})
+    validate_task_blocks(task_runtime, "runtime.tasks")
+    merge_components(pipeline, runtime, RUNTIME_COMPONENTS, "runtime")
+    merge_components(pipeline, tasks.get(task, {}), TASK_COMPONENTS, f"tasks.{task}", allow_instruction_set=bundled)
+    merge_components(pipeline, task_runtime.get(task, {}), RUNTIME_COMPONENTS, f"runtime.tasks.{task}")
     return pipeline
 
 
@@ -126,7 +157,7 @@ def validate_prompt(key, template, fields):
 def select_task(path, overrides):
     if "task" in overrides:
         return overrides["task"]
-    if {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged", "baseline_only", "problem_files"} & overrides.keys():
+    if "problem_files" in overrides:
         return DEFAULT_TASK
     if {"statement_files", "instruction_count", "verify_workers"} & overrides.keys():
         return "lean"
@@ -173,6 +204,9 @@ def resolve_pipeline(path, overrides):
         custom = load_task_pipeline(path or DEFAULT_PIPELINE, task)
         legacy_components = LEGACY_COMPONENTS | getattr(adapter, "LEGACY_COMPONENTS", {})
         for section, entries in custom.items():
+            if section == "baseline":
+                pipeline["baseline"] = entries
+                continue
             target, aliases = legacy_components.get(section, (section, None))
             if target not in pipeline:
                 raise ValueError(f"Unknown GA component: {section}")
@@ -187,19 +221,28 @@ def resolve_pipeline(path, overrides):
                 validate_value(section, key, value, pipeline[target][field])
                 pipeline[target][field] = value
 
-    for entries in pipeline.values():
+    components = [entries for name, entries in pipeline.items() if name != "baseline"]
+    for entries in components:
         for key in entries.keys() & overrides.keys():
             entries[key] = overrides[key]
 
+    if pipeline["baseline"] != "greedy_unsteered":
+        raise ValueError("baseline supports only 'greedy_unsteered'")
     for section, implementation in IMPLEMENTATIONS.items():
         if pipeline[section]["implementation"] != implementation:
             raise ValueError(f"{section}.implementation supports only {implementation!r}")
     feature_method = extraction["implementation"]
     if task == "lean" and feature_method not in {"theorem_spans", "theorem_pca"}:
         raise ValueError("instruction_extraction.implementation must be theorem_spans or theorem_pca")
-    if task == "arc" and feature_method != "grid_role_contrasts":
-        raise ValueError("ARC instruction_extraction.implementation must be grid_role_contrasts")
-    if feature_method in {"theorem_spans", "grid_role_contrasts"}:
+    if task == "arc":
+        if feature_method not in {"demonstration_contrasts", "cell_edit_contrasts", "grid_role_contrasts"}:
+            raise ValueError("ARC instruction_extraction.implementation must be demonstration_contrasts")
+        feature_method = extraction["implementation"] = "demonstration_contrasts"
+    if task == "arc":
+        extraction.pop("max_spans", None)
+        extraction.pop("features_per_layer", None)
+        feature_limit = "max_cells_per_demo"
+    elif feature_method == "theorem_spans":
         explicit = custom.get("instruction_extraction", {}).keys() | overrides.keys()
         if "features_per_layer" in explicit and "max_spans" not in explicit:
             extraction["max_spans"] = extraction["features_per_layer"]
@@ -209,11 +252,10 @@ def resolve_pipeline(path, overrides):
         del extraction["max_spans"]
         feature_limit = "features_per_layer"
 
-    values = {key: value for entries in pipeline.values() for key, value in entries.items()}
+    values = {key: value for entries in components for key, value in entries.items()}
     for key, minimum in (
         ("generations", 0), ("mutations", 0), ("crossovers", 0), ("conditional_crossovers", 0), ("verify_workers", 0),
-        ("proof_context_chars", 0), ("diagnostic_context_chars", 0), ("unchanged_proof_cost", 0),
-        ("reasoning_diversity_weight", 0),
+        ("proof_context_chars", 0), ("diagnostic_context_chars", 0),
         ("population", 2), ("batch_size", 1), ("proof_tokens", 1),
         ("program_tokens", 1), (feature_limit, 1),
     ):
@@ -221,51 +263,21 @@ def resolve_pipeline(path, overrides):
             raise ValueError(f"{key} must be at least {minimum}")
     if not math.isfinite(values["temperature"]) or values["temperature"] <= 0:
         raise ValueError("temperature must be positive and finite")
-    if not 0 <= values["novelty_weight"] < 1:
-        raise ValueError("fitness_scoring.novelty_weight must be at least 0 and less than 1")
-    if task == "lean" and values["instruction_count"] < 2:
-        raise ValueError("instruction_count must be at least 2")
-    if task != "arc" and values["demonstration_partial_credit"]:
-        raise ValueError("demonstration_partial_credit is only supported for ARC")
-    if task == "arc" and values["arc_mode"] not in {"activation_steering", "grid_programs"}:
-        raise ValueError("ARC mode must be activation_steering or grid_programs")
+    if task == "lean":
+        if not 0 <= values["novelty_weight"] < 1:
+            raise ValueError("fitness_scoring.novelty_weight must be at least 0 and less than 1")
+        if values["reasoning_diversity_weight"] < 0 or values["unchanged_proof_cost"] < 0:
+            raise ValueError("Reasoning diversity weight and unchanged solution cost must be nonnegative")
+        if values["instruction_count"] < 2:
+            raise ValueError("instruction_count must be at least 2")
     if task == "arc":
         if values["tokens_per_test_grid"] < 0:
             raise ValueError("tokens_per_test_grid must be nonnegative")
-        if values["panel_metric"] not in {"practice_logprob", "grid_matches"}:
-            raise ValueError("ARC panel_metric must be practice_logprob or grid_matches")
-        if values["puzzle_metric"] not in {"target_logprob_gain", "grid_matches"}:
-            raise ValueError("ARC puzzle_metric must be target_logprob_gain or grid_matches")
-        scope = overrides.get("arc_scope")
-        if values["demonstration_partial_credit"] and scope is None and not (
-            "instruction_scope" in custom.get("instruction_extraction", {}) or
-            "fitness_scope" in custom.get("fitness_scoring", {})
-        ):
-            scope = "puzzle"
-        if scope is not None:
-            values["instruction_scope"] = extraction["instruction_scope"] = scope
-            values["fitness_scope"] = pipeline["fitness_scoring"]["fitness_scope"] = scope
-        if values["instruction_scope"] != values["fitness_scope"] or values["fitness_scope"] not in {"panel", "puzzle"}:
-            raise ValueError("ARC instruction extraction and fitness must both use panel scope or both use puzzle scope")
-        if values["grid_first"] and (
-            values["arc_mode"] != "activation_steering" or values["fitness_scope"] != "puzzle"
-            or values["puzzle_metric"] != "target_logprob_gain"
-        ):
-            raise ValueError("grid_first requires puzzle-scope ARC activation steering with target_logprob_gain")
-        if values["fitness_scope"] == "panel" and values["demonstration_partial_credit"]:
-            raise ValueError("Use puzzle scope for held-back demonstration partial credit")
-        if values["arc_instruction_bank"] not in {"extracted", "random"}:
-            raise ValueError("ARC instruction_extraction.bank must be extracted or random")
-        if values["arc_instruction_bank"] == "random" and (
-            values["arc_mode"] != "activation_steering" or values["fitness_scope"] != "puzzle"
-            or not (values["demonstration_partial_credit"] or values["puzzle_metric"] == "target_logprob_gain")
-        ):
-            raise ValueError("The random instruction bank requires per-task activation steering with a held-out demonstration")
-        if values["evaluation_files"] and (values["arc_mode"] != "activation_steering" or values["fitness_scope"] != "panel"):
-            raise ValueError("ARC evaluation_files require panel-wide activation steering")
-    if (task == "arc" and values["arc_mode"] == "grid_programs" and "out" not in overrides
-            and "out" not in custom.get("trace_and_dashboard", {})):
-        values["out"] = pipeline["trace_and_dashboard"]["out"] = "runs/evolution-arc-grid"
+        if values["instruction_scope"] != "puzzle":
+            raise ValueError("The ARC curriculum requires puzzle scope")
+        for key in ("learn_explore_rounds", "held_out_explore_rounds"):
+            if values[key] < 0:
+                raise ValueError(f"fitness_scoring.{key} must be nonnegative")
     if values["mutations"] + values["crossovers"] == 0:
         raise ValueError("Enable at least one mutation or crossover")
     layers = values["layers"]
@@ -277,11 +289,25 @@ def resolve_pipeline(path, overrides):
     validate_prompt("prover", prompts["prover"], ("statement",))
     validate_prompt("writer", prompts["writer"], ("statement", "programs", "features", "task"))
     validate_prompt("feedback", prompts["feedback"], ("name", "source", "output", "verdict", "diagnostic"))
+    if task == "arc":
+        if type(values["max_cells_per_demo"]) is not int or values["max_cells_per_demo"] < 1:
+            raise ValueError("instruction_extraction.max_cells_per_demo must be a positive integer")
+        strengths = values["initial_strengths"]
+        if not isinstance(strengths, list) or not strengths or not all(
+            type(value) in (int, float) and math.isfinite(value) and 0 < abs(value) <= 4 for value in strengths
+        ):
+            raise ValueError("instruction_extraction.initial_strengths must contain nonzero strengths between -4 and 4")
+        if type(values["function_writer_interval"]) is not int or values["function_writer_interval"] < 2:
+            raise ValueError("fitness_scoring.function_writer_interval must be at least two rounds")
+        for name in ("function_mutation", "function_crossover"):
+            validate_prompt(name, prompts[name], ("context", "choices"))
+        validate_prompt("isolated_copy", prompts["isolated_copy"], ("statement",))
     cfg = {key: values[key] for key in SEARCH_FIELDS}
     # Keep the stored execution keys stable across the instruction-set rename.
     cfg["seed"] = values["random_state"]
     if task == "lean":
         cfg["seed_count"] = values["instruction_count"]
+        cfg.update({key: values[key] for key in ("robustness", "novelty_weight", "reasoning_diversity_weight")})
     defaults = adapter.DEFAULT_PROMPTS if task == "lean" else None
     if prompts != defaults:
         cfg["prompts"] = dict(prompts)
@@ -293,30 +319,13 @@ def resolve_pipeline(path, overrides):
     cfg[feature_limit] = values[feature_limit]
     if feature_method != "theorem_pca":
         cfg["feature_method"] = feature_method
-    if task != "lean":
-        grid_prompt = cfg["prompts"].pop("grid_program")
-        panel_context = cfg["prompts"].pop("panel_context")
-        if values["arc_mode"] == "grid_programs":
-            validate_prompt("grid_program", grid_prompt, ("operations", "examples", "parents", "instruction"))
-            if values["demonstration_partial_credit"]:
-                raise ValueError("Grid programs score all demonstrations and cannot hold one back")
-            cfg["arc_mode"] = values["arc_mode"]
-            cfg["prompts"]["grid_program"] = grid_prompt
-        elif values["fitness_scope"] == "panel":
-            validate_prompt("panel_context", panel_context, ("size",))
-            cfg["fitness_scope"] = "panel"
-            cfg["instruction_scope"] = "panel"
-            if values["panel_metric"] == "practice_logprob":
-                cfg["panel_metric"] = "practice_logprob"
-            cfg["prompts"]["panel_context"] = panel_context
-        else:
-            if values["puzzle_metric"] == "target_logprob_gain":
-                cfg["puzzle_metric"] = values["puzzle_metric"]
-            if values["grid_first"]:
-                cfg["grid_first"] = True
-            if values["try_unused_instructions"]:
-                cfg["try_unused_instructions"] = True
-        cfg["task"] = task
+    if task == "arc":
+        # Keep the historical ARC trace and evaluator identities stable.
+        cfg.update(task=task, puzzle_metric="target_logprob_gain", grid_first=True,
+                   robustness=False, novelty_weight=0.25, reasoning_diversity_weight=1.0,
+                   initial_strengths=values["initial_strengths"])
+        if values["try_unused_instructions"]:
+            cfg["try_unused_instructions"] = True
         pipeline.pop("instruction_set", None)
     if task != "lean" or values["reply_prefix"] != adapter.REPLY_PREFIX:
         cfg["reply_prefix"] = values["reply_prefix"]

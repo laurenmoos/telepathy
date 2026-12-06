@@ -96,6 +96,8 @@ class Stream:
             n = len(self.idx)
             if name is None:
                 return
+            if len(self.table[name]) > 4:
+                raise ValueError("cell-bound instructions require the vectorized ARC decoder")
             if isinstance(amount, (int, float)) and not isinstance(amount, bool):
                 amounts = [float(amount)] * n
             elif isinstance(amount, (list, tuple)) and len(amount) == n:
@@ -182,7 +184,7 @@ def score(live, ids, target, code, table, first, per_token=False, positions=None
 
 def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None,
                   temperature=0.0, audits=None, capture_tokens=False, vectorized=False, steering_scales=None,
-                  measure_activations=False):
+                  measure_activations=False, output_context=None, fixed_batch=False, ban_overlapping_writes=False):
     """Generate proofs for the same prompt using independent steering programs on batched GPU passes."""
     import mlx.core as mx
     from mlx_lm.models.cache import KVCache, make_prompt_cache
@@ -193,6 +195,8 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
         raise ValueError("steering scales require vectorized programs")
     if measure_activations and not vectorized:
         raise ValueError("activation coverage requires vectorized programs")
+    if ban_overlapping_writes and not vectorized:
+        raise ValueError("Banning overlapping writes requires vectorized programs")
     if not width:
         return []
     audits = audits if audits is not None else [None] * width
@@ -204,15 +208,22 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
     cache = make_prompt_cache(live.model)
     if vectorized:
         from .vector import VectorBatch
-        vector = VectorBatch(codes, table, cap, steering_scales, measure_activations=measure_activations)
+        vector = VectorBatch(codes, table, cap, steering_scales, measure_activations=measure_activations,
+                             ban_overlapping_writes=ban_overlapping_writes)
     pending = None
     # Keep stochastic batches intact so dropping rows cannot change RNG draws.
-    compact = sample is None and bool(cache) and all(type(layer) is KVCache for layer in cache)
+    compact = not fixed_batch and sample is None and bool(cache) and all(type(layer) is KVCache for layer in cache)
 
     def feed(sequences, start, length):
         nonlocal pending
         if vectorized:
-            pending = vector.pass_(lanes, start, length, first, len(ids))
+            cells = colors = None
+            if (vector.sites or vector.needs_input_color) and output_context is not None:
+                contexts = [output_context(live.tok.decode(out[lane])) for lane in lanes]
+                cells = [[None] * (length - 1) + [site] for site, _ in contexts]
+                if vector.needs_input_color:
+                    colors = [[-1] * (length - 1) + [color] for _, color in contexts]
+            pending = vector.pass_(lanes, start, length, first, len(ids), output_cells=cells, input_colors=colors)
             return live.prefill_batch(sequences, pending, cache)
         hooks = [Stream(codes[i], table, len(live.layers), start, length, first, len(ids), lenient, cap, audits[i])
                  if codes[i] and active[i] else None for i in lanes]

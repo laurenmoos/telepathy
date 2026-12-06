@@ -1,3 +1,4 @@
+import hashlib
 import json
 import shutil
 from types import SimpleNamespace
@@ -6,7 +7,7 @@ import numpy as np
 import pytest
 
 from telepathy.finetune import evolution
-from telepathy.finetune.theorem_cache import TheoremCache
+from telepathy.finetune.program_cache import ProgramCache
 
 
 def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monkeypatch):
@@ -118,12 +119,16 @@ def test_two_runs_reuse_the_exact_table_baseline_and_individuals(tmp_path, monke
     assert changed["problems"][0]["generations"][0]["baseline_rollouts"] == 1
 
 
-def test_theorem_cache_separates_contexts_and_merges_publishers(tmp_path):
-    cache = TheoremCache(tmp_path, "theorem example : True := by", {"proof_tokens": 128})
-    competing = TheoremCache(tmp_path, "theorem example : True := by", {"proof_tokens": 128})
-    changed_tokens = TheoremCache(tmp_path, "theorem example : True := by", {"proof_tokens": 256})
-    other_theorem = TheoremCache(tmp_path, "theorem other : True := by", {"proof_tokens": 128})
-    assert len({cache.directory, changed_tokens.directory, other_theorem.directory}) == 3
+@pytest.mark.parametrize("identity", ["theorem example : True := by", "0" * 64])
+def test_program_cache_separates_contexts_and_merges_publishers(tmp_path, identity):
+    evaluator = {"proof_tokens": 128}
+    cache = ProgramCache(tmp_path, identity, evaluator)
+    competing = ProgramCache(tmp_path, identity, evaluator)
+    changed_tokens = ProgramCache(tmp_path, identity, {"proof_tokens": 256})
+    other_problem = ProgramCache(tmp_path, "other input", evaluator)
+    legacy_key = json.dumps({"version": 1, "statement": identity, "evaluator": evaluator}, sort_keys=True)
+    assert cache.directory.name == hashlib.sha256(legacy_key.encode("utf-8")).hexdigest()
+    assert len({cache.directory, changed_tokens.directory, other_problem.directory}) == 3
     table = tmp_path / "original.npz"
     table.write_bytes(b"exact feature table")
     with cache.locked():

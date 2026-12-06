@@ -3,7 +3,7 @@
 import argparse
 from pathlib import Path
 
-from ...finetune.theorem_cache import file_digest
+from ...finetune.program_cache import file_digest
 from .features import discover_spans, discover_theorem
 from .prompts import DEFAULT_PROMPTS, REPLY_PREFIX
 from .proof_execution import Problem, load_statements
@@ -58,9 +58,7 @@ def output_budget(statement, cfg):
 
 
 def configure(pipeline, cfg, options):
-    arc_options = {"arc_mode", "arc_scope", "arc_instruction_bank", "arc_staged", "baseline_only"}
-    if arc_options & options.keys():
-        raise ValueError("ARC options require --task arc")
+    pass
 
 
 def run(pipeline, fields, cfg, options):

@@ -1,49 +1,85 @@
 # Paths are relative to the directory where steering runs.
 
-checkpoints:
-  model: mlx-community/Qwen3-8B-4bit
-  writer_adapter: null
+# What ARC learns and how it selects programs.
+tasks:
+  arc:
+    problem_selection:
+      files: []
+    fitness_scoring:
+      # Explore: select one program per grid, preferring grids unseen on this input.
+      # These are breeding rounds after seeding; generation zero does not count.
+      learn_explore_rounds: 2
+      held_out_explore_rounds: 2
+      # Exploit: prioritize exact grid equality, then cell accuracy.
+      # Migration: keep programs that transfer to different visible demos.
+      # Final test: evaluate the cached held-out winner without changing it.
+      log_genotype: true
+      # A single optional writer proposal and note every fourth held-out round.
+      function_writer_interval: 4
+    instruction_extraction:
+      implementation: demonstration_contrasts
+      try_unused_instructions: true
+      scope: puzzle
+      layers: [6, 12, 18, 24, 27, 30]
+      # Test each cell instruction by itself and combine writes at each layer.
+      max_cells_per_demo: 64
+      initial_strengths: [0.5, 1.0, 2.0, -1.0]
 
-prompts:
-  construct: |-
-    Write a short activation-steering program in one or two statements. It changes model activations while the solver answers the puzzle.
-    Use only assignments to token vectors and top-level write calls. Include at least one write.
-    read("feature") returns a token vector. write("feature", amount) accepts a scalar or a token vector.
-    Copy exact quoted feature names from the list, including @layer. Read from the write layer or an earlier layer.
-    For token-dependent amounts use a length-preserving list comprehension with arithmetic (+, -, *, /) or comparisons.
-    Choose the features and amounts yourself. Return only code, with no comments, functions, loops, or bitwise operators.
-  crossover: |-
-    Merge these two programs into one. If they write different features, keep a write target from each program in the result. Return the complete merged Python program in one code block.
-    To route between parents, use complementary per-token amounts, not an if statement. Example:
-    gate = [x > 0 for x in read('context')]
-    write('A', [1.0 if flag else 0 for flag in gate])
-    write('B', [0 if flag else 1.0 for flag in gate])
-    Replace the example names with listed features. Read the gate at or before both write layers.
-
-# Shared search settings
-one_shot_baseline:
-  implementation: greedy_unsteered
-evaluation_cache:
-  reuse_evaluations: true
-
+# How the shared search proposes and selects candidates.
+baseline: greedy_unsteered
 parent_selection:
   implementation: best_with_diverse_partner
 writer_context:
   temperature: 0.55
 mutation:
-  # Per-task ARC likelihood search edits one read/write instruction or one write strength.
   mutations: 3
 crossover:
-  # Per-task ARC likelihood search combines both parents under complementary activation gates.
   crossovers: 5
-  # Caps conditional candidates in the other search modes.
   conditional_crossovers: 3
-program_validation:
-  implementation: compile_steering_program
-fitness_scoring:
-  robustness: false
-  demonstration_partial_credit: false
 survivor_selection:
   population: 10
   generations: 6
-  random_state: 0
+
+# Execution defaults and per-task resource budgets.
+runtime:
+  checkpoints:
+    model: mlx-community/Qwen3-8B-4bit
+    writer_adapter: null
+  evaluation_cache:
+    reuse_evaluations: true
+  survivor_selection:
+    random_state: 0
+  verification:
+    verify_workers: 2
+  tasks:
+    arc:
+      checkpoints:
+        prover_adapter: null
+      feature_cache:
+        cache_dir: runs/arc-cache
+      solver_generation:
+        tokens: 384
+        # A full 30×30 grid needs about 1,800 Qwen tokens before formatting.
+        tokens_per_test_grid: 2304
+        batch_size: 4
+        reply_prefix: ""
+      writer_context:
+        program_tokens: 512
+        solution_context_chars: 600
+        diagnostic_context_chars: 450
+    lean:
+      checkpoints:
+        prover_adapter: runs/ft_lean/step-250
+        base_training_run: null
+        prover_training_run: null
+        writer_training_run: null
+      feature_cache:
+        cache_dir: runs/theorem-cache
+      solver_generation:
+        tokens: 384
+        batch_size: 4
+        reply_prefix: "```lean\n"
+      writer_context:
+        program_tokens: 256
+        solution_context_chars: 600
+        diagnostic_context_chars: 450

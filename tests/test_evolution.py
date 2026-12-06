@@ -17,8 +17,51 @@ def test_package_entry_point_starts_arc_without_lean_training():
     result = subprocess.run([sys.executable, "-m", "telepathy", "steering", "--print-config"],
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "grid_role_contrasts" in result.stdout
+    assert "demonstration_contrasts" in result.stdout
     assert "training_run" not in result.stdout
+
+
+def test_arc_command_resolves_puzzle_curriculum():
+    result = subprocess.run([sys.executable, "-m", "telepathy", "arc", "--print-config"],
+                            capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    assert "instruction_scope: puzzle" in result.stdout
+    assert "learn_explore_rounds: 2" in result.stdout
+    assert "held_out_explore_rounds: 2" in result.stdout
+    assert "log_genotype: true" in result.stdout
+    assert "program_validation:" not in result.stdout
+    assert "isolated_copy:" in result.stdout
+    assert "baseline: greedy_unsteered" in result.stdout
+
+
+def test_baseline_config_accepts_scalar_and_legacy_values(tmp_path):
+    config = tmp_path / "config.yaml"
+    for text in ("baseline: greedy_unsteered\n", "one_shot_baseline:\n  implementation: greedy_unsteered\n"):
+        config.write_text(text)
+        resolved, _, _ = resolve_pipeline(config, {"task": "arc"})
+        assert resolved["baseline"] == "greedy_unsteered"
+        assert "one_shot_baseline" not in resolved
+    config.write_text("baseline: unsupported\n")
+    with pytest.raises(ValueError, match="baseline supports only"):
+        resolve_pipeline(config, {"task": "arc"})
+
+
+def test_runtime_settings_merge_shared_values_task_values_and_cli(tmp_path):
+    config = tmp_path / "runtime.yaml"
+    config.write_text("""runtime:
+  verification:
+    verify_workers: 3
+  solver_generation:
+    batch_size: 5
+  tasks:
+    arc:
+      solver_generation:
+        batch_size: 7
+""")
+    resolved, fields, search = resolve_pipeline(config, {"task": "arc", "verify_workers": 4})
+    assert "runtime" not in resolved
+    assert fields["verify_workers"] == 4
+    assert search["batch_size"] == 7
 
 
 def test_arc_rejects_legacy_lean_pretraining_config(tmp_path):
@@ -266,11 +309,10 @@ def test_arc_curiosity_switches_from_grid_states_to_distinct_successful_rules():
 
 
 def test_arc_reuses_invalid_and_duplicate_slots_to_try_unused_instructions():
-    _, _, default = resolve_pipeline(None, {"task": "arc", "arc_scope": "puzzle"})
-    _, _, disabled = resolve_pipeline(None, {"task": "arc", "arc_scope": "puzzle", "try_unused_instructions": False})
-    _, _, panel = resolve_pipeline(None, {"task": "arc"})
+    _, _, default = resolve_pipeline(None, {"task": "arc"})
+    _, _, disabled = resolve_pipeline(None, {"task": "arc", "try_unused_instructions": False})
     assert default["try_unused_instructions"]
-    assert not disabled.get("try_unused_instructions") and not panel.get("try_unused_instructions")
+    assert not disabled.get("try_unused_instructions")
     bank = {name: (6,) for name in ("already_targeted", "unused_a", "unused_b", "unused_c")}
     baseline = dict(result=dict(passed=False, state="", route="", output=""), passed=False, error=None)
     problem = initial_problem("puzzle", "puzzle input", "instructions.npz", baseline)
@@ -385,10 +427,8 @@ def test_arc_evolution_mutates_one_write_and_crosses_both_parents_without_writer
     assert all(op.amount.reads for op in child)
 
 
-def test_arc_grid_first_ranks_match_accuracy_and_then_likelihood(tmp_path):
-    config = tmp_path / "config.yaml"
-    config.write_text("fitness_scoring:\n  grid_first: true\n")
-    _, _, cfg = resolve_pipeline(config, {"task": "arc", "arc_scope": "puzzle", "statement_files": ["puzzle.json"]})
+def test_arc_grid_first_ranks_match_accuracy_and_then_likelihood():
+    _, _, cfg = resolve_pipeline(None, {"task": "arc"})
     assert cfg["puzzle_metric"] == "target_logprob_gain"
     assert cfg["grid_first"]
 
@@ -436,7 +476,7 @@ def test_arc_partial_credit_uses_a_demonstration_and_requires_the_right_shape():
 
 
 def test_arc_test_predictions_are_saved_before_final_grading(tmp_path, monkeypatch):
-    from telepathy.tasks.arc import search, task
+    from telepathy.tasks.arc import evaluation, task
 
     puzzle = {"train": [{"input": [[1]], "output": [[2]]}, {"input": [[5]], "output": [[6]]}],
               "test": [{"input": [[3]], "output": [[4]]}]}
@@ -460,18 +500,10 @@ def test_arc_test_predictions_are_saved_before_final_grading(tmp_path, monkeypat
     monkeypatch.setattr(task, "grade", checked_grade)
     monkeypatch.setattr(evolution, "generate_rollouts", predict)
     cfg = {"prompts": {"prover": "{statement}"}, "reply_prefix": "", "proof_tokens": 32, "batch_size": 2}
-    result = search.evaluate_arc_test(None, {"p": puzzle}, saved, {"p": {}}, cfg, tmp_path, 0)
+    result = evaluation.evaluate_arc_test(None, {"p": puzzle}, saved, {"p": {}}, cfg, tmp_path, 0)
     assert (result["baseline_solved"], result["steered_solved"]) == (0, 1)
     data = json.loads((tmp_path / "predictions-generation-0.json").read_text())
     assert data["p"]["steered"]["activation_coverage"] == {"changed_vector_pct": 50.0}
-
-
-def test_arc_random_instruction_control_requires_per_task_holdout():
-    options = {"task": "arc", "arc_instruction_bank": "random"}
-    with pytest.raises(ValueError, match="random instruction bank requires"):
-        resolve_pipeline(None, options)
-    _, _, cfg = resolve_pipeline(None, dict(options, arc_scope="puzzle"))
-    assert cfg["arc_instruction_bank"] == "random"
 
 
 def test_arc_with_one_survivor_requests_a_new_writer_program():
@@ -560,7 +592,7 @@ def test_arc_cli_resolves_its_config_without_a_model(capsys):
     assert "ARC-AGI puzzle" in config
     assert "runs/arc-cache" in config
     assert "runs/ft_lean" not in config
-    assert "grid_role_contrasts" in config
+    assert "demonstration_contrasts" in config
     assert "program_tokens: 512" in config
 
 
@@ -573,204 +605,39 @@ assert not any(name.startswith('telepathy.tasks.lean') for name in sys.modules)
 """
     result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    assert "grid_role_contrasts" in result.stdout
+    assert "demonstration_contrasts" in result.stdout
 
 
-def test_arc_baseline_hides_expected_outputs_and_checks_each_grid(tmp_path, monkeypatch, capsys):
-    from telepathy.model import live
-    from telepathy.tasks.arc.task import attempt, load_problem
+def test_default_arc_loads_labeled_puzzles_and_runs_the_curriculum(tmp_path, monkeypatch):
+    from telepathy.tasks.arc import curriculum, curriculum_utils
 
+    puzzle = {
+        "train": [{"input": [[1]], "output": [[2]]}, {"input": [[3]], "output": [[4]]}],
+        "test": [{"input": [[5]], "output": [[6]]}],
+    }
     path = tmp_path / "puzzle.json"
-    path.write_text(json.dumps({
-        "train": [{"input": [[1]], "output": [[2]]}],
-        "test": [{"input": [[3]], "output": [[4]]}, {"input": [[5]], "output": [[6]]}],
-    }))
-    problem = load_problem(path)
+    path.write_text(json.dumps(puzzle))
+    calls = []
 
-    def generate(messages, **kwargs):
-        prompt = messages[0]["content"]
-        assert prompt.startswith("Solve: ")
-        assert json.loads(prompt.removeprefix("Solve: "))["test"] == [
-            {"input": [[3]], "input_size": [1, 1]}, {"input": [[5]], "input_size": [1, 1]},
-        ]
-        assert kwargs["max_tokens"] == 4608
-        return "[[[4]],[[6]]]"
+    def run(puzzles, fields, cfg, *, run_curriculum, profile):
+        assert run_curriculum is curriculum.run_curriculum
+        assert puzzles == {"puzzle": puzzle}
+        assert cfg["staged_arc"] and cfg["grid_first"]
+        assert fields["generations"] == 0
+        calls.append(profile)
 
-    config = tmp_path / "arc.yaml"
-    config.write_text(f"""checkpoints:
-  model: {tmp_path}
-tasks:
-  arc:
-    problem_selection:
-      files: [{path}]
-    prompts:
-      prover: 'Solve: {{statement}}'
-    solver_generation:
-      tokens: 64
-""")
-    model = SimpleNamespace(freeze=lambda: None, eval=lambda: None)
-    monkeypatch.setattr(live, "Live", lambda path, adapter: SimpleNamespace(model=model, generate=generate))
-    evolution.main(["--task", "arc", "--baseline-only", "--config", str(config)])
-    assert json.loads(capsys.readouterr().out)["puzzle"]["passed"]
-    wrong = SimpleNamespace(generate=lambda *args, **kwargs: "[[[4]],[[0]]]")
-    assert not attempt(wrong, problem, "{statement}", 64)["passed"]
+    monkeypatch.setattr(curriculum_utils, "run_puzzles", run)
+    evolution.main(["--problem-file", str(path), "--generations", "0"])
+    evolution.main(["--task", "arc", "--problem-file", str(path), "--generations", "0", "--profile"])
+    assert calls == [False, True]
 
 
-@pytest.mark.parametrize("hold_out_demonstration, bank_kind", [(False, "extracted"), (True, "extracted"), (True, "random")])
-def test_arc_steering_records_a_solved_puzzle_without_lean(tmp_path, monkeypatch, hold_out_demonstration, bank_kind):
-    import sys
-    from types import ModuleType
-
-    from telepathy.eval.evolution_dashboard import snapshot
-    from telepathy.finetune import rollout
-    from telepathy.tasks.lean import proof_execution
-    from telepathy.tasks.arc import adapter, features
-    from telepathy.tasks.lean import features as lean_features
-    from telepathy.model import live
-
-    mlx = ModuleType("mlx")
-    mlx.__path__ = []
-    mx = ModuleType("mlx.core")
-    mx.device_info = dict
-    mx.default_device = lambda: "test"
-    mx.random = SimpleNamespace(seed=lambda _: None)
-    monkeypatch.setitem(sys.modules, "mlx", mlx)
-    monkeypatch.setitem(sys.modules, "mlx.core", mx)
-    monkeypatch.setattr(evolution, "version", lambda _: "test")
-
-    class Tokenizer:
-        def apply_chat_template(self, messages, **kwargs):
-            return messages[0]["content"]
-
-        def __call__(self, text, **kwargs):
-            return dict(input_ids=self.encode(text), offset_mapping=[(i, i + 1) for i in range(len(text))])
-
-        def encode(self, text, **kwargs):
-            return list(map(ord, text))
-
-    class FakeLive:
-        model = SimpleNamespace(freeze=lambda: None, eval=lambda: None)
-        tok = Tokenizer()
-
-        def __init__(self, *args):
-            pass
-
-        def embed_text(self, state):
-            return np.array([1, 0]) if "0" in state else np.array([0, 1])
-
-        def view(self, messages, **kwargs):
-            return SimpleNamespace(ids=self.tok.encode(self.tok.apply_chat_template(messages)))
-
-        def generate_batch(self, prompts, *args, **kwargs):
-            import re
-
-            features = re.findall(r"(feature_\d+_\d+@\d+) \(layer", "".join(map(chr, prompts[0])))
-            return [(f"write({name!r}, 0.5)", 10) for name in features[:len(prompts)]]
-
-    monkeypatch.setattr(live, "Live", FakeLive)
-    monkeypatch.setattr(proof_execution, "check_many", lambda *a, **k: pytest.fail("ARC must not invoke Lean"))
-    monkeypatch.setattr(lean_features, "fit_directions", lambda *a, **k: pytest.fail("ARC must not invoke PCA"))
-
-    def baseline(*args, stats, **kwargs):
-        stats.update(token_ids=[1, 2], tokens=2)
-        return '{"outputs":[[[0]]],"rule":"erase"}', []
-
-    def gather(prover, ids, layers, slots):
-        values = np.arange(len(slots), dtype=float)
-        return {layer: np.column_stack((values, values % 2)) for layer in layers}, None
-
-    exact_program = None
-
-    def rollouts(prover, ids, codes, bank, first, limit, *, audits, **kwargs):
-        nonlocal exact_program
-        assert kwargs["measure_activations"]
-        for audit in audits:
-            audit["writes"] = [1]
-            audit["activation_counts"] = {
-                6: {"eligible_vectors": 2, "changed_vectors": 1, "eligible_values": 8, "changed_values": 2},
-            }
-        if hold_out_demonstration and '"test":[{"input":[[7]]' in "".join(map(chr, ids)):
-            exact_program = exact_program or codes[0]
-            return [(json.dumps({"outputs": [[[2 if source == exact_program else 0]]], "rule": "increment"}), [], {})
-                    for source in codes]
-        output = 8 if hold_out_demonstration else 2
-        return [(json.dumps({"outputs": [[[output]]], "rule": "increment"}), [], {}) for _ in codes]
-
-    def score_grid(prover, prompt, target, codes, bank, first, reply_from, batch, scales):
-        assert hold_out_demonstration
-        prompt = "".join(map(chr, prompt))
-        assert '"input":[[7]]' in prompt
-        assert '"input":[[1]]' not in prompt
-        assert "".join(map(chr, target)) == "[[2]]"
-        return [dict(logprob=-2.0 if source is None else [-2.25, -1.5][min(i, 1)],
-                     write_lines=[1] if source else [], error=None) for i, source in enumerate(codes)]
-
-    monkeypatch.setattr(rollout, "generate", baseline)
-    monkeypatch.setattr(features, "gather", gather)
-    monkeypatch.setattr(rollout, "generate_many", rollouts)
-    monkeypatch.setattr(evolution, "score_target_tokens", score_grid)
-    extraction_prompts = []
-    discover = adapter.discover_grid_roles
-
-    def record_extraction(prover, problem, layers, max_spans, **options):
-        extraction_prompts.append(json.loads(problem.statement))
-        assert ("control_rng" in options) == (bank_kind == "random")
-        return discover(prover, problem, layers, max_spans, **options)
-
-    monkeypatch.setattr(adapter, "discover_grid_roles", record_extraction)
-    puzzle = tmp_path / "puzzle.json"
-    train = [{"input": [[0]], "output": [[1]]}]
-    if hold_out_demonstration:
-        train.append({"input": [[7]], "output": [[2]]})
-    puzzle.write_text(json.dumps({"train": train, "test": [{"input": [[1]], "output": [[8 if hold_out_demonstration else 2]]}]}))
-    out = tmp_path / "out"
-    argv = ["--task", "arc", "--arc-scope", "puzzle", "--problem-file", str(puzzle), "--model", str(tmp_path), "--out", str(out),
-            "--cache-dir", str(tmp_path / "cache"), "--generations", "0", "--verify-workers", "0",
-            "--arc-instruction-bank", bank_kind]
-    if not hold_out_demonstration:
-        config = tmp_path / "arc.yaml"
-        config.write_text("fitness_scoring:\n  puzzle_metric: grid_matches\n")
-        argv.extend(["--config", str(config)])
-    evolution.main(argv)
-    evolution.main(argv)
-    trace = json.loads((out / "evolution.json").read_text())
-    identity = trace["manifest"]["evaluator"]["evaluation"]
-    assert ("random_instruction_seed" in identity) == (bank_kind == "random")
-    assert extraction_prompts[0]["test"] == []
-    assert [pair["input"] for pair in extraction_prompts[0]["train"]] == [[[0]]]
-    assert [pair["output"] for pair in extraction_prompts[0]["train"]] == [[[1]]]
-    data = snapshot(out / "evolution.json")
-    assert data["panel"]["generations"][0]["newly_cracked"] == ["puzzle"]
-    record = data["problems"][0]
-    assert not record["baseline"]["passed"]
-    query = [[7]] if hold_out_demonstration else [[1]]
-    assert json.loads(record["statement"])["test"] == [{"input": query, "input_size": [1, 1]}]
-    assert set(record["feature_labels"].values()) == {"Demonstration outputs vs paired inputs"}
-    events = record["generations"][0]["proposals"]
-    assert [event["operator"] for event in events[:8]] == ["construct"] * 8
-    assert [event["operator"] for event in events[8:]] == ["instruction_trial"] * 4
-    assert len(record["individuals"]) == 8
-    entry = next(iter(record["individuals"].values()))
-    assert entry["result"]["route"] == "increment"
-    if hold_out_demonstration:
-        winner = record["generations"][0]["survivors"][0]
-        leader = record["individuals"][winner]
-        assert entry["result"]["passed"]
-        assert entry["fitness"] == -0.25
-        assert leader["result"]["demonstration_accuracy"] == 0.0
-        assert leader["components"] == {"target_logprob_gain": 0.5}
-        assert leader["result"]["demonstration_logprob"] == {"mean": -1.5, "baseline": -2.0, "gain": 0.5}
-        assert trace["test_evaluation"]["steered_solved"] == 1
-        predictions = json.loads((out / "predictions-generation-0.json").read_text())
-        assert predictions["puzzle"]["program"] == winner
-        assert record["generations"][0]["diversity"]["new_programs"] == 8
-        assert record["generations"][0]["diversity"]["new_distinct_grids"] == 2
-    else:
-        assert entry["components"]["state_novelty"] == 0.25
-    assert entry["compiled_write_count"] == 1
-    assert entry["activation_coverage"]["changed_vector_pct"] == 50.0
-    assert entry["activation_coverage"]["changed_value_pct"] == 25.0
-    assert entry["activation_coverage"]["layers"]["6"]["changed_vectors"] == 1
+@pytest.mark.parametrize("flag", ["--arc-mode", "--arc-scope", "--arc-staged", "--baseline-only"])
+def test_arc_no_longer_accepts_mode_flags(flag, capsys):
+    with pytest.raises(SystemExit) as error:
+        evolution.main(["--task", "arc", flag])
+    assert error.value.code == 2
+    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_bundled_config_opts_into_the_lean_prover():

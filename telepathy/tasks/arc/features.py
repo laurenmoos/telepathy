@@ -68,39 +68,3 @@ def discover_grid_roles(prover, problem, layers, max_spans, *, control_rng=None)
     table = {name: vectors[name] for row in zip_longest(*by_layer)
              for vectors, name in zip(by_layer, row) if name is not None}
     return table, {name: labels[name] for name in table}
-
-
-def discover_grid_role_panel(prover, problems, layers, max_spans):
-    """Pool the same role contrasts across puzzles before fitting one shared bank."""
-    samples = {layer: [] for layer in layers}
-    for problem in problems:
-        for layer, hidden, contrasts in grid_role_samples(prover, problem, layers, max_spans):
-            samples[layer].append((hidden, contrasts))
-
-    by_layer, labels = [], {}
-    for layer, layer_samples in samples.items():
-        vectors = {}
-        for index in range(max_spans):
-            group = [contrasts[index] for _, contrasts in layer_samples if index < len(contrasts)]
-            if not group:
-                break
-            delta = np.mean([value for _, value in group], axis=0)
-            norm = np.linalg.norm(delta)
-            if not np.isfinite(norm) or norm <= 1e-6:
-                continue
-            direction = (delta / norm).astype(np.float32)
-            projections = [hidden @ direction for hidden, _ in layer_samples]
-            means = [float(values.mean()) for values in projections]
-            center = float(np.mean(means))
-            spread = float(np.sqrt(np.mean([
-                float(values.var()) + (mean - center) ** 2 for values, mean in zip(projections, means, strict=True)
-            ])))
-            if not np.isfinite(spread) or spread <= 1e-6:
-                continue
-            name = f"feature_{layer:02d}_{index:02d}@{layer}"
-            vectors[name] = (layer, direction, center, spread)
-            labels[name] = group[0][0]
-        by_layer.append(vectors)
-    table = {name: vectors[name] for row in zip_longest(*by_layer)
-             for vectors, name in zip(by_layer, row) if name is not None}
-    return table, {name: labels[name] for name in table}

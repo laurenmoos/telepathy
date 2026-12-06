@@ -1,4 +1,4 @@
-"""Share a theorem's frozen feature table and evaluations across run directories."""
+"""Share a task input's feature table and program evaluations across runs."""
 
 from contextlib import contextmanager
 import fcntl
@@ -31,14 +31,18 @@ def file_digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-class TheoremCache:
-    def __init__(self, root, statement, scope):
-        packed = json.dumps(dict(version=CACHE_VERSION, statement=statement, evaluator=scope), sort_keys=True)
+class ProgramCache:
+    def __init__(self, root, problem_identity, evaluator):
+        # Keep the serialized key so existing cache directories remain reusable.
+        packed = json.dumps(
+            dict(version=CACHE_VERSION, statement=problem_identity, evaluator=evaluator), sort_keys=True,
+        )
         key = hashlib.sha256(packed.encode("utf-8")).hexdigest()
         self.identity = json.loads(packed)
         self.directory = root / key
         self.feature_table = self.directory / "features.npz"
         self.data = self.directory / "evaluations.json"
+        self.functions = self.directory / "functions.json"
 
     @contextmanager
     def locked(self):
@@ -52,13 +56,13 @@ class TheoremCache:
             return None
         state = json.loads(self.data.read_text(encoding="utf-8"))
         if state["identity"] != self.identity or not self.feature_table.is_file():
-            raise ValueError(f"Inconsistent theorem cache at {self.directory}")
+            raise ValueError(f"Inconsistent program cache at {self.directory}")
         if verify_table and file_digest(self.feature_table) != state["feature_digest"]:
-            raise ValueError(f"Feature table changed in theorem cache at {self.directory}")
+            raise ValueError(f"Feature table changed in program cache at {self.directory}")
         return state
 
     def initialize(self, baseline, feature_table):
-        """Publish the table first, then its metadata. Caller holds the theorem lock."""
+        """Publish the table first, then its metadata. Caller holds the cache lock."""
         if self.data.exists():
             raise FileExistsError(self.data)
         shutil.copyfile(feature_table, self.feature_table)
@@ -70,7 +74,7 @@ class TheoremCache:
         return file_digest(self.feature_table) == file_digest(feature_table)
 
     def materialize_table(self, destination, build):
-        """Reuse a table whose identity is independent of proof evaluation settings."""
+        """Reuse a table whose identity is independent of program evaluation settings."""
         with self.locked():
             hit = self.feature_table.is_file()
             if not hit:
@@ -89,3 +93,33 @@ class TheoremCache:
             if fresh:
                 archive.update(fresh)
                 atomic_trace(self.data, state)
+
+    def read_functions(self):
+        if not self.functions.exists():
+            return {}
+        return json.loads(self.functions.read_text(encoding="utf-8"))
+
+    def publish_functions(self, definitions, notes=()):
+        if not definitions and not notes:
+            return
+        with self.locked():
+            functions = self.read_functions()
+            changed = False
+            for name, definition in definitions.items():
+                if name in functions:
+                    if functions[name]["source"] != definition["source"]:
+                        raise ValueError(f"Conflicting definition for {name}")
+                    continue
+                functions[name] = dict(definition)
+                changed = True
+            for note in notes:
+                name = note["function"]
+                if name not in functions:
+                    continue
+                hints = functions[name].setdefault("notes", [])
+                hint = {key: value for key, value in note.items() if key != "function"}
+                if hint not in hints and len(hints) < 4:
+                    hints.append(hint)
+                    changed = True
+            if changed:
+                atomic_trace(self.functions, functions)

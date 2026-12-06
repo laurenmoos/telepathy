@@ -102,6 +102,8 @@ def attempt(live, problem, template, tokens):
 
 
 class SteeringProblem:
+    bare_output = False
+
     def __init__(self, live, name, puzzle, template, prefix, *, demonstration_credit=False, measure_cells=False):
         from ...instructions.table import prompt_view
 
@@ -112,6 +114,19 @@ class SteeringProblem:
         self.v, self.first = prompt_view(live, template.format(statement=self.statement), self.statement, prefix)
         self.ids = self.v.ids
         self.prefix = prefix
+
+    def output_context(self, reply):
+        from .bound_instructions import next_output_cell
+
+        position = next_output_cell(self.prefix + reply, bare=self.bare_output, include_grid=True)
+        if position is None:
+            return None, -1
+        grid_index, row, col = position
+        if grid_index < len(self.puzzle["test"]):
+            grid = self.puzzle["test"][grid_index]["input"]
+            if row < len(grid) and col < len(grid[row]):
+                return (row, col), grid[row][col]
+        return (row, col), -1
 
     @staticmethod
     def parse_reply(text):

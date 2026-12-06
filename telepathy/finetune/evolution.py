@@ -29,7 +29,7 @@ from .program_search import (
     submitted_program, validate_submission,
 )
 from .rollout import CAP, generate_rollouts, run_proof, score_target_tokens
-from .theorem_cache import TheoremCache, atomic_trace, file_digest
+from .program_cache import ProgramCache, atomic_trace, file_digest
 
 
 STRENGTH_SCALES = (0.8, 1.2)
@@ -150,26 +150,9 @@ def staged_grid_fitness(entry, baseline):
     }
 
 
-def survivors(cache, keys, width, *, grid_first=False, exploration_slots=0):
-    ordered = sorted((key for key in keys if not cache[key]["error"]),
-                     key=lambda key: rank(cache[key], grid_first=grid_first), reverse=True)
-    if not exploration_slots or width < 2 or not ordered:
-        return ordered[:width]
-    # Keep the top-ranked program and reserve at most two other slots for distinct
-    # output changes that did not improve accuracy over the unsteered baseline.
-    explored = {result_of(cache[ordered[0]])["state"]}
-    reserved = set()
-    for key in ordered[1:]:
-        result = result_of(cache[key])
-        score = cache[key].get("staged_fitness", {})
-        if score.get("changed") and score["cell_gain"] == 0 and not result["passed"] and result["state"] not in explored:
-            reserved.add(key)
-            explored.add(result["state"])
-            if len(reserved) >= min(exploration_slots, width - 1):
-                break
-    ranked = [key for key in ordered if key not in reserved][:width - len(reserved)]
-    chosen = set(ranked) | reserved
-    return [key for key in ordered if key in chosen]
+def survivors(cache, keys, width, *, grid_first=False):
+    return sorted((key for key in keys if not cache[key]["error"]),
+                  key=lambda key: rank(cache[key], grid_first=grid_first), reverse=True)[:width]
 
 
 def choose_partner(cache, population, starter, rng, *, grid_first=False):
@@ -214,9 +197,10 @@ def prompt_ids(writer, statement, bank, parent=None, partner=None, *, proof_char
         prefix, add_special_tokens=False)
 
 
-def advance(problem, bank, writer, evaluate, cfg, rng, *, embed=None):
+def advance(problem, bank, writer, evaluate, cfg, rng, *, embed=None, seeds=(), select=None, parent_pool=None, breed=None):
     """Run a generation synchronously with an injected evaluator."""
-    work = generation_work(problem, bank, writer, cfg, rng, embed=embed)
+    work = generation_work(problem, bank, writer, cfg, rng, embed=embed, seeds=seeds,
+                           select=select, parent_pool=parent_pool, breed=breed)
     rows = None
     while True:
         try:
@@ -273,7 +257,7 @@ def arc_diversity(problem, proposals):
                 duplicate_proposals=sum(proposal["status"] == "cached" for proposal in proposals))
 
 
-def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
+def generation_work(problem, bank, writer, cfg, rng, *, embed=None, seeds=(), select=None, parent_pool=None, breed=None):
     """Build one generation, yielding complete evaluation batches to the runner."""
     cache = problem["individuals"]
     baseline = problem["baseline"]
@@ -284,8 +268,11 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
     solved = bool(verified_routes)
     by_source = {entry["source"]: key for key, entry in cache.items()}
     previous = problem["generations"][-1] if problem["generations"] else None
-    pool = previous["survivors"] if previous else []
-    starter = pool[0] if pool else None
+    pool = (previous["survivors"] if previous else []) if parent_pool is None else parent_pool
+    explore = cfg.get("explore", False)
+    if not pool and previous is not None and breed is not None:
+        pool = survivors(cache, cache, cfg["population"], grid_first=True)
+    starter = (rng.choice(pool) if explore else pool[0]) if pool else None
     proposals, pending = [], {}
 
     def propose(source, operator, parents, error=None):
@@ -308,7 +295,13 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                    diagnostic_chars=cfg.get("diagnostic_context_chars", 450),
                    feature_labels=problem.get("feature_labels"),
                    prompts=(cfg.get("prompts") or adapter_for("lean").DEFAULT_PROMPTS))
-    if starter is None and constructs_programs:
+    if previous is None and seeds:
+        for source in seeds:
+            propose(source, "migration" if problem["id"].endswith("/held-out") else "instruction_trial", [])
+    elif starter is None and breed is not None:
+        for source in seeds:
+            propose(source, "migration", [])
+    elif starter is None and constructs_programs:
         prompt = prompt_ids(writer, problem["statement"], bank, **context)
         requests = [("construct", [], prompt)] * (cfg["mutations"] + cfg["crossovers"])
     elif starter is None:
@@ -319,42 +312,57 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
                 if len(proposals) == cfg["seed_count"]:
                     break
     else:
-        partner = choose_partner(cache, pool, starter, rng, grid_first=cfg.get("grid_first", False))
-        if partner is None and constructs_programs:
-            if cfg["crossovers"]:
-                prompt = prompt_ids(writer, problem["statement"], bank, **context)
-                requests += [("construct", [], prompt)] * cfg["crossovers"]
-        elif partner is None:
-            for name in bank:
-                source = submitted_program(f"write({name!r}, 1.0)", bank)
-                if source is not None and source not in by_source:
-                    propose(source, "instruction_trial", [])
-                    break
-        if cfg["mutations"] and task_operators:
-            children = list(instruction_mutations(cache[starter]["source"], bank, by_source, rng, cfg["mutations"]))
-            for source in children:
-                propose(source, "mutation", [starter])
-            for _ in range(cfg["mutations"] - len(children)):
-                propose(None, "mutation", [starter], "No unused valid single-instruction mutation")
-        elif cfg["mutations"]:
-            mutation = prompt_ids(writer, problem["statement"], bank, cache[starter], **context)
-            requests += [("mutation", [starter], mutation)] * cfg["mutations"]
-        if partner is not None and cfg["crossovers"]:
-            remaining = cfg["crossovers"]
-            limit = remaining if task_operators else min(cfg.get("conditional_crossovers", 0), remaining)
-            if limit:
-                candidates = conditional_candidates(cache[starter]["source"], cache[partner]["source"],
-                                                    bank, by_source, rng, limit)
-                for source in candidates:
-                    propose(source, "crossover", [starter, partner])
-                    proposals[-1]["mode"] = "conditional"
-                    remaining -= 1
-            if remaining and task_operators:
-                for _ in range(remaining):
-                    propose(None, "crossover", [starter, partner], "No unused valid conditional crossover")
-            elif remaining:
-                crossover = prompt_ids(writer, problem["statement"], bank, cache[starter], cache[partner], **context)
-                requests += [("crossover", [starter, partner], crossover)] * remaining
+        if explore:
+            partners = [key for key in pool if key != starter]
+            partner = rng.choice(partners) if partners else None
+        else:
+            partner = choose_partner(cache, pool, starter, rng, grid_first=cfg.get("grid_first", False))
+        if breed is not None:
+            eligible = [key for key, entry in cache.items() if not entry["error"] and entry["active_writes"]]
+            shortlist = survivors(cache, eligible, cfg["population"], grid_first=cfg.get("grid_first", False))
+            if partner is None:
+                partner = choose_partner(cache, eligible, starter, rng, grid_first=True)
+            for operator, parents, source, details in breed(
+                starter, partner, cache, by_source, bank, writer, cfg, rng, shortlist=shortlist,
+            ):
+                propose(source, operator, parents, details.get("error"))
+                proposals[-1].update(details)
+        else:
+            if partner is None and constructs_programs:
+                if cfg["crossovers"]:
+                    prompt = prompt_ids(writer, problem["statement"], bank, **context)
+                    requests += [("construct", [], prompt)] * cfg["crossovers"]
+            elif partner is None:
+                for name in bank:
+                    source = submitted_program(f"write({name!r}, 1.0)", bank)
+                    if source is not None and source not in by_source:
+                        propose(source, "instruction_trial", [])
+                        break
+            if cfg["mutations"] and task_operators:
+                children = list(instruction_mutations(cache[starter]["source"], bank, by_source, rng, cfg["mutations"]))
+                for source in children:
+                    propose(source, "mutation", [starter])
+                for _ in range(cfg["mutations"] - len(children)):
+                    propose(None, "mutation", [starter], "No unused valid single-instruction mutation")
+            elif cfg["mutations"]:
+                mutation = prompt_ids(writer, problem["statement"], bank, cache[starter], **context)
+                requests += [("mutation", [starter], mutation)] * cfg["mutations"]
+            if partner is not None and cfg["crossovers"]:
+                remaining = cfg["crossovers"]
+                limit = remaining if task_operators else min(cfg.get("conditional_crossovers", 0), remaining)
+                if limit:
+                    candidates = conditional_candidates(cache[starter]["source"], cache[partner]["source"],
+                                                        bank, by_source, rng, limit)
+                    for source in candidates:
+                        propose(source, "crossover", [starter, partner])
+                        proposals[-1]["mode"] = "conditional"
+                        remaining -= 1
+                if remaining and task_operators:
+                    for _ in range(remaining):
+                        propose(None, "crossover", [starter, partner], "No unused valid conditional crossover")
+                elif remaining:
+                    crossover = prompt_ids(writer, problem["statement"], bank, cache[starter], cache[partner], **context)
+                    requests += [("crossover", [starter, partner], crossover)] * remaining
     batch_size = cfg.get("batch_size", 1)
     for offset in range(0, len(requests), batch_size):
         batch = requests[offset:offset + batch_size]
@@ -450,10 +458,12 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None):
             child = cache[key]
             proposal["changes"], _ = compare_proposal(
                 problem, proposal["parents"], child["source"], child.get("lean", child), child["active_writes"], bank)
+    if select is None:
+        selected = survivors(cache, next_pool, cfg["population"], grid_first=cfg.get("grid_first", False))
+    else:
+        selected = select(cache, next_pool, cfg["population"])
     generation = dict(number=len(problem["generations"]), starter=starter, proposals=proposals,
-                      survivors=survivors(cache, next_pool, cfg["population"], grid_first=cfg.get("grid_first", False),
-                                          exploration_slots=cfg.get("staged_exploration_slots", 0)),
-                      robustness_checks=len(probes))
+                      survivors=selected, robustness_checks=len(probes))
     if cfg.get("puzzle_metric") == "target_logprob_gain":
         generation["diversity"] = arc_diversity(problem, proposals)
     problem["generations"].append(generation)
@@ -522,12 +532,6 @@ def checkpoint_path(model, revision=None):
     return path.resolve()
 
 
-def require_bf16(live, mx):
-    quantized = any(type(module).__name__.startswith("Quantized") for _, module in live.model.named_modules())
-    if quantized or live.model.model.embed_tokens.weight.dtype != mx.bfloat16:
-        raise ValueError("The frozen checkpoint is not unquantized BF16")
-
-
 PROMPT_EXTRACTORS = {"theorem_spans", "grid_role_contrasts"}
 
 
@@ -561,13 +565,22 @@ def cache_scope(model, adapter, cfg):
             metadata[file.name] = file_digest(file)
     evaluator = adapter_for(cfg.get("task", "lean")).evaluator_identity()
     device = mx.device_info()
-    feature_limit = "max_spans" if cfg.get("feature_method") in PROMPT_EXTRACTORS else "features_per_layer"
+    method = cfg.get("feature_method")
+    if method == "demonstration_contrasts":
+        feature_limit = "max_cells_per_demo"
+    elif method in PROMPT_EXTRACTORS:
+        feature_limit = "max_spans"
+    else:
+        feature_limit = "features_per_layer"
     settings = {key: cfg[key] for key in ("layers", feature_limit, "proof_tokens", "batch_size", "robustness")}
     settings["record_tokens"] = cfg.get("record_tokens", False)
     settings["novelty_weight"] = cfg.get("novelty_weight", 0.0)
     settings["reasoning_diversity_weight"] = cfg.get("reasoning_diversity_weight", 0.0)
     if cfg.get("task") == "arc":
         settings["program_construction"] = "generation_budget"
+        settings["fixed_rollout_batch"] = True
+        if cfg.get("ban_overlapping_writes"):
+            settings["ban_overlapping_writes"] = True
         if cfg.get("fitness_scope") != "panel":
             settings["activation_coverage_version"] = 1
         if "tokens_per_test_grid" in cfg:
@@ -605,7 +618,7 @@ def materialize_span_table(root, prover, problem, cfg, evaluator, destination):
     scope.update(layers=cfg["layers"], max_spans=cfg["max_spans"])
     adapter = adapter_for(cfg.get("task", "lean"))
     namespace, identity, options = adapter.feature_cache(problem, cfg, evaluator, scope)
-    cache = TheoremCache(root / namespace, identity, scope)
+    cache = ProgramCache(root / namespace, identity, scope)
 
     def build(path):
         bank, labels = adapter.extract_features(prover, problem, cfg, **options)
@@ -617,6 +630,8 @@ def materialize_span_table(root, prover, problem, cfg, evaluator, destination):
 
 
 def run(args, statements, cfg):
+    if cfg.get("task") == "arc":
+        raise ValueError("Run ARC through the curriculum with `python -m telepathy arc`")
     out = args.out
     out.mkdir(parents=True, exist_ok=True)
     path = out / "evolution.json"
@@ -656,7 +671,7 @@ def run(args, statements, cfg):
         if not path.exists() or saved_manifest != manifest:
             atomic_trace(path, trace)
         saved = {entry["id"]: entry for entry in trace["problems"]}
-        archives = {name: TheoremCache(args.cache_dir, identity, scope) for name, identity in identities.items()}
+        archives = {name: ProgramCache(args.cache_dir, identity, scope) for name, identity in identities.items()}
         for name, record in saved.items():
             archive = archives[name]
             table_path = out / record["feature_table"]
@@ -677,17 +692,12 @@ def run(args, statements, cfg):
             log(f"Search already complete: {path}")
             return
         import mlx.core as mx
-        from ..model.live import Live
+        from ..model.live import load_frozen_model
 
-        prover = Live(str(model), str(args.prover_adapter) if args.prover_adapter else None)
+        prover = load_frozen_model(model, args.prover_adapter, require_bf16=args.require_bf16)
         embed = lru_cache(maxsize=512)(prover.embed_text) if cfg.get("novelty_weight", 0.0) and not target_fitness else None
-        writer = prover if manifest["prover"] == manifest["writer"] else Live(
-            str(model), str(args.writer_adapter) if args.writer_adapter else None)
-        for live in dict.fromkeys((prover, writer)):
-            if args.require_bf16:
-                require_bf16(live, mx)
-            live.model.freeze()
-            live.model.eval()
+        writer = prover if manifest["prover"] == manifest["writer"] else load_frozen_model(
+            model, args.writer_adapter, require_bf16=args.require_bf16)
         if args.require_bf16:
             log(f"Loaded unquantized BF16 checkpoints on {mx.default_device()}")
         problems, banks, verdict_caches = {}, {}, {}
@@ -801,21 +811,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, argument_default=argparse.SUPPRESS)
     parser.add_argument("--config", type=Path, help="YAML configuration for the GA pipeline")
     parser.add_argument("--task", choices=TASK_MODULES, help=f"Select a task (default: {DEFAULT_TASK})")
-    parser.add_argument("--baseline-only", action="store_true", help="Run the unsteered ARC baseline")
-    parser.add_argument("--arc-mode", choices=("activation_steering", "grid_programs"),
-                        help="Choose the ARC program representation")
-    parser.add_argument("--arc-scope", choices=("panel", "puzzle"), help="Share ARC instructions and fitness across puzzles")
-    parser.add_argument("--arc-staged", action="store_true", help="Train on isolated demos, select for visible reuse, then test frozen")
-    parser.add_argument("--arc-instruction-bank", choices=("extracted", "random"),
-                        help="Use extracted activation directions or their matched random control")
     parser.add_argument("--print-config", action="store_true", help="Show the resolved config and exit before loading models")
+    parser.add_argument("--profile", action="store_true", help="ARC: save elapsed timings to profile.json")
+    parser.add_argument("--ban-overlapping-writes", action="store_true",
+                        help="ARC: reject programs with two active writes at one token and layer")
     parser.add_argument("--problem-file", dest="problem_files", action="append",
                         help="Task input file; may be repeated")
     parser.add_argument("--statement-file", dest="statement_files", action="append",
                         help="Legacy Lean theorem file; may be repeated")
     parser.add_argument("--out")
     parser.add_argument("--cache-dir",
-                        help="Shared per-theorem feature and evaluation cache")
+                        help="Shared cache for per-problem features and program evaluations")
     parser.add_argument("--model")
     parser.add_argument("--revision", help="Hugging Face model revision")
     parser.add_argument("--prover-adapter")
@@ -836,6 +842,10 @@ def main(argv=None):
     overrides = vars(parser.parse_args(argv))
     try:
         task = select_task(overrides.get("config"), overrides)
+        if overrides.get("profile") and task != "arc":
+            raise ValueError("--profile is only supported for ARC")
+        if overrides.get("ban_overlapping_writes") and task != "arc":
+            raise ValueError("--ban-overlapping-writes is only supported for ARC")
         overrides["task"] = task
         if "problem_files" in overrides:
             overrides["statement_files"] = overrides.pop("problem_files")

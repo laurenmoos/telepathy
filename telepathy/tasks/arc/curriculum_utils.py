@@ -1,0 +1,506 @@
+"""Puzzle setup, evaluation, and checkpoints for the ARC curriculum."""
+
+from enum import StrEnum
+from functools import partial
+import hashlib
+import json
+import random
+
+from .bound_instructions import extract_cell_instructions, initial_cell_programs
+from .functions import function_definitions, promote_function
+from .function_search import breed_functions
+from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
+from .profiling import ArcProfile
+from .reporting import best_cells, comparison_summary, migration_summary, round_summary
+from ...instructions.table import load_table, prompt_view, save_table
+from ...finetune.program_cache import ProgramCache
+from ...log import log
+from . import evaluation, task as arc
+from ...model.live import load_frozen_model
+from ...finetune import evolution as ga
+
+
+class CurriculumStage(StrEnum):
+    LEARN = "isolated"
+    MIGRATE = "visible_reuse"
+    EVOLVE_HELD_OUT = "held_out_transfer"
+    FINAL_TEST = "final_evaluation"
+
+
+def isolated_prompt(task, template):
+    grid = json.dumps(task["test"][0]["input"], separators=(",", ":"))
+    return template.format(statement=grid), grid
+
+
+class IsolatedCopyProblem(arc.SteeringProblem):
+    bare_output = True
+
+    def __init__(self, live, name, puzzle, prefix, template):
+        self.name, self.puzzle, self.prefix = name, puzzle, prefix
+        self.demonstration_credit, self.measure_cells = True, False
+        self.statement = arc.prompt_input(puzzle)
+        prompt, grid = isolated_prompt(puzzle, template)
+        self.v, self.first = prompt_view(live, prompt, grid, prefix)
+        self.ids = self.v.ids
+
+    def verify(self, rows, *, verdict_cache=None):
+        for row in rows:
+            raw = row["proof"]
+            if not row["error"]:
+                try:
+                    grid = json.loads(raw)
+                except ValueError:
+                    grid = None
+                if arc.is_grid(grid):
+                    row["proof"] = json.dumps([grid])
+            super().verify([row], verdict_cache=verdict_cache)
+            row["result"]["output"] = raw
+        return rows
+
+
+def isolated_rollouts(prover, problem, codes, bank, cfg, scales=None):
+    rows = ga.generate_rollouts(prover, problem, codes, bank, evaluation.arc_budget(problem.puzzle, cfg), cfg["batch_size"],
+                                vectorized=True, steering_scales=scales,
+                                record_tokens=cfg.get("record_tokens", False),
+                                measure_activations=True, fixed_batch=True,
+                                ban_overlapping_writes=cfg.get("ban_overlapping_writes", False))
+    target = prover.tok.encode(json.dumps(problem.puzzle["test"][0]["output"], separators=(",", ":")),
+                               add_special_tokens=False)
+    scores = ga.score_target_tokens(prover, problem.ids, target, codes, bank, problem.first,
+                                    len(problem.ids), cfg["batch_size"], scales, output_context=problem.output_context, fixed_batch=True,
+                                    ban_overlapping_writes=cfg.get("ban_overlapping_writes", False))
+    for row, score in zip(rows, scores, strict=True):
+        row["target_score"] = score
+    return rows
+
+
+def is_identity_baseline(row, task):
+    state = row["result"]["state"]
+    return bool(not row["error"] and state and json.loads(state) == [pair["input"] for pair in task["test"]])
+
+
+def stage_tasks(puzzle):
+    fold = arc.demonstration_fold(puzzle)
+    visible = fold["train"]
+    return {
+        "isolated": [{"train": [], "test": [pair]} for pair in visible],
+        "visible": [{"train": visible[:i] + visible[i + 1:], "test": [pair]} for i, pair in enumerate(visible)],
+        "held_out": fold,
+        "final": puzzle,
+    }
+
+
+def reuse_metrics(rows, baselines):
+    results = [row["result"] if not row["error"] else {} for row in rows]
+    refs = [row["result"] if not row["error"] else {} for row in baselines]
+    deltas = [result.get("demonstration_accuracy", 0.0) - baseline.get("demonstration_accuracy", 0.0)
+              for result, baseline in zip(results, refs, strict=True)]
+    gains = [result.get("demonstration_logprob", {}).get("gain") for result in results]
+    count = len(results)
+    return dict(
+        examples=count,
+        helped=sum(delta > 0 for delta in deltas),
+        helped_examples=[i for i, delta in enumerate(deltas) if delta > 0],
+        hurt=sum(delta < 0 for delta in deltas),
+        exact=sum(result.get("passed") is True for result in results),
+        cell_gain=sum(deltas),
+        cell_accuracy=sum(result.get("demonstration_accuracy", 0.0) for result in results) / count if count else None,
+        baseline_cell_accuracy=sum(ref.get("demonstration_accuracy", 0.0) for ref in refs) / count if count else None,
+        logprob_gain=sum(gains) / count if gains and all(gain is not None for gain in gains) else None,
+    )
+
+
+def reuse_rank(metrics):
+    gain = metrics["logprob_gain"]
+    return metrics["helped"], -metrics["hurt"], metrics["exact"], metrics["cell_gain"], (
+        gain if gain is not None else float("-inf"))
+
+
+def prediction(row):
+    result = row["result"]
+    return dict(
+        grids=json.loads(result["state"]) if result["state"] else [],
+        exact=result["passed"],
+        cell_accuracy=result.get("cell_accuracy", result.get("demonstration_accuracy", 0.0)),
+        logprob_gain=result.get("demonstration_logprob", {}).get("gain"),
+        error=row.get("error"),
+    )
+
+
+def comparisons(task, baseline, steered):
+    return dict(examples=task["test"], baseline=prediction(baseline), steered=prediction(steered))
+
+
+def migration_scores(entries, folds):
+    scores = []
+    for column, (_, (_, origin)) in enumerate(entries, 1):
+        others = [i for i in range(len(folds)) if i != origin]
+        score = reuse_metrics([folds[i][column] for i in others], [folds[i][0] for i in others])
+        score["helped_examples"] = [others[i] + 1 for i in score["helped_examples"]]
+        scores.append(score)
+    return scores
+
+
+def migrate_patterns(tasks, candidates, state, evaluate, save):
+    if not candidates:
+        raise ValueError("ARC migration requires at least one learned candidate")
+    entries = list(candidates.items())
+    codes = [None, *(source for _, (source, _) in entries)]
+    folds = []
+    state["visible_progress"] = dict(completed=0, total=len(tasks), candidates=len(entries))
+    save()
+    for task in tasks:
+        folds.append(evaluate(task, codes, likelihood=True))
+        state["visible_progress"]["completed"] = len(folds)
+        save()
+    scores = migration_scores(entries, folds)
+    ranked = sorted(range(len(entries)), key=lambda i: reuse_rank(scores[i]), reverse=True)
+    best = ranked[0]
+    diverse = {}
+    for i in ranked:
+        diverse.setdefault(tuple(scores[i]["helped_examples"]), i)
+    representatives = set(diverse.values())
+    seed_order = [*diverse.values(), *(i for i in ranked if i not in representatives)]
+    state[CurriculumStage.MIGRATE] = dict(
+        program=entries[best][0], source=codes[best + 1],
+        score=scores[best], summary=migration_summary(scores[best]),
+        seeds=[codes[i + 1] for i in seed_order],
+        candidates=[dict(program=name, **score) for (name, _), score in zip(entries, scores, strict=True)],
+        parent_feedback=[
+            dict(source=source, demos=[dict(demo=i + 1, **prediction(fold[column])) for i, fold in enumerate(folds)])
+            for column, (_, (source, _)) in enumerate(entries, 1)
+        ],
+        comparisons=[dict(demo=i + 1, **comparisons(task, rows[0], rows[best + 1]))
+                     for i, (task, rows) in enumerate(zip(tasks, folds, strict=True)) if i != entries[best][1][1]],
+    )
+    del state["visible_progress"]
+    save()
+
+
+def choose_across_demos(visible, held_out_record, entries, migrants, evaluate, population):
+    """Compare finalists on several demos before choosing which to run on the final input."""
+    usable = {entry["source"]: entry for entry in entries if entry["result"]["state"]}
+    ranked = sorted(usable, key=lambda source: ga.rank(usable[source]), reverse=True)
+    preferred = [source for source in migrants if source in usable][:max(1, population // 3)]
+    finalists = list(dict.fromkeys([*ranked[:population], *preferred]))
+    if not finalists:
+        raise ValueError("Held-out evolution found no usable steering program")
+    folds = [evaluate(task, [None, *finalists], likelihood=True) for task in visible]
+    baselines = [fold[0] for fold in folds] + [held_out_record["baseline"]]
+    scores = {source: reuse_metrics([fold[i + 1] for fold in folds] + [usable[source]], baselines)
+              for i, source in enumerate(finalists)}
+    winner = max(finalists, key=lambda source: (
+        scores[source]["exact"], scores[source]["cell_gain"], scores[source]["helped"],
+        -scores[source]["hurt"], ga.rank(usable[source]),
+    ))
+    return winner, scores[winner]
+
+
+def cached_winner(cache, record, task, *, selected=None):
+    entries = cache.read(verify_table=True)["individuals"].values()
+    if selected is None:
+        active = [entry for entry in entries if entry["active_writes"]]
+        if not active:
+            raise ValueError("Held-out evolution found no usable steering program")
+        winner = max(active, key=ga.rank)
+    else:
+        winner = next(entry for entry in entries if entry["source"] == selected)
+    source = winner["source"]
+    program = next((key for key, entry in record["individuals"].items() if entry["source"] == source), None)
+    program = program or f"cache-{hashlib.sha256(source.encode()).hexdigest()[:12]}"
+    result = dict(record=record["id"], program=program, source=source,
+                  fitness=winner["fitness"], **comparisons(task, record["baseline"], winner))
+    result["summary"] = comparison_summary(result)
+    return result
+
+
+def migration_seeds(state):
+    seeds = tuple(state[CurriculumStage.MIGRATE]["seeds"])
+    if not seeds:
+        raise ValueError("Completed ARC migration must have at least one candidate")
+    return seeds
+
+
+def exact_programs(record, population):
+    individuals = record["individuals"]
+    exact = (key for key, entry in individuals.items() if entry["result"]["passed"] and entry["active_writes"])
+    return ga.survivors(individuals, exact, population, grid_first=True)
+
+
+class PuzzleStages:
+    """Bind one puzzle's stage operations to its models, directions, and trace."""
+
+    def __init__(self, name, tasks, state, prover, writer, fields, cfg, trace, path, save, seed_model, profile):
+        self.name, self.state = name, state
+        self.prover, self.writer = prover, writer
+        self.fields, self.cfg = fields, cfg
+        self.trace, self.path, self.save = trace, path, save
+        self.seed_model = seed_model
+        self.profile = profile
+        self.records = {record["id"]: record for record in trace["problems"]}
+        self.template, self.prefix = cfg["prompts"]["prover"], cfg["reply_prefix"]
+        self.table_path = path.parent / f"{name}-visible-directions.npz"
+        self.bank, self.labels = self.load_directions(tasks["held_out"]["train"])
+        self.visible_folds = tasks["visible"]
+        scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
+                     functions_version=2)
+        self.generalization_cache = ProgramCache(fields["cache_dir"] / "held-out", tasks["held_out"], scope)
+
+    def load_directions(self, visible_demos):
+        if self.table_path.exists():
+            return load_table(self.table_path, with_labels=True)
+        bank, labels = self.profile.call(
+            "instruction_extraction", extract_cell_instructions, self.prover, visible_demos, self.cfg["layers"],
+            self.cfg["max_cells_per_demo"], self.template,
+        )
+        if len(bank) < 2:
+            raise ValueError(f"{self.name}: too few usable directions in the visible demos")
+        log(f"{self.name}: extracted {len(bank)} instructions from {len(visible_demos)} visible demos")
+        save_table(bank, self.table_path, labels=labels)
+        return bank, labels
+
+    def prepare_generalization(self, candidates):
+        programs = {name: (promote_function(source, self.bank), origin) for name, (source, origin) in candidates.items()}
+        self.cache_functions(source for source, _ in programs.values())
+        self.report("Migration", {"text": f"testing {len(programs)} callable programs on other demos"})
+        return programs
+
+    def cache_functions(self, programs, notes=()):
+        definitions = {}
+        for source in programs:
+            definitions.update(function_definitions(source))
+        self.generalization_cache.publish_functions(definitions, notes)
+        self.state["function_cache"] = str(self.generalization_cache.functions)
+        self.state["cached_functions"] = len(self.generalization_cache.read_functions())
+
+    def report(self, stage, summary):
+        log(f"{self.name} · {stage} · {summary['text']}")
+
+    def problem(self, name, task):
+        return arc.SteeringProblem(self.prover, name, task, self.template, self.prefix,
+                                   demonstration_credit=True, measure_cells=True)
+
+    def evaluate(self, task, codes, *, likelihood):
+        problem = self.problem(self.name, task)
+        if likelihood:
+            return self.scored_rollouts(problem, evaluation.generate_arc_scored_rollouts, None, codes)
+        rows = self.profile.call(
+            "final_rollout", ga.generate_rollouts, self.prover, problem, codes, self.bank,
+            evaluation.arc_budget(task, self.cfg), self.cfg["batch_size"], vectorized=True, fixed_batch=True,
+            ban_overlapping_writes=self.cfg.get("ban_overlapping_writes", False),
+        )
+        return problem.verify(rows)
+
+    def scored_rollouts(self, problem, generate, baseline_mean, codes, scales=None):
+        label = "isolated_scored_rollout" if generate is isolated_rollouts else "grid_scored_rollout"
+        rows = self.profile.call(label, generate, self.prover, problem, codes, self.bank, self.cfg, scales)
+        if baseline_mean is None:
+            baseline_mean = rows[0]["target_score"]["logprob"]
+        return evaluation.verify_arc_scored_rollouts(problem, rows, baseline_mean)
+
+    def new_record(self, problem, baseline):
+        record = ga.initial_problem(problem.name, problem.statement, self.table_path.name, baseline)
+        record["feature_labels"] = self.labels
+        self.records[problem.name] = record
+        self.trace["problems"].append(record)
+        return record
+
+    def advance(self, problem, record, generate, *, explore_rounds, seeds=(), generalizing=False):
+        number = len(record["generations"])
+        rng = random.Random(f"{self.cfg['seed']}:{problem.name}:{number}")
+        self.seed_model(rng.randrange(2**32))
+        baseline_mean = record["baseline"]["result"]["demonstration_logprob"]["mean"]
+        evaluate = partial(self.scored_rollouts, problem, generate, baseline_mean)
+        explore = number <= explore_rounds
+        cfg = dict(self.cfg, explore=explore)
+        entries = record["individuals"]
+        select, parent_pool = None, None
+        if explore:
+            seen = {record["baseline"]["result"]["state"], *(phenotype(entry) for entry in entries.values())}
+            select = partial(explore_survivors, seen=seen)
+        elif number == explore_rounds + 1:
+            # Exploitation starts with the strongest programs found in any round.
+            parent_pool = ga.survivors(entries, entries, cfg["population"], grid_first=True)
+        options = dict(seeds=seeds, select=select, parent_pool=parent_pool)
+        if generalizing:
+            cfg.update(function_generation=number, function_statement=problem.statement)
+            feedback = self.state[CurriculumStage.MIGRATE].get("parent_feedback", ())
+            options["breed"] = partial(breed_functions, function_cache=self.generalization_cache,
+                                       migration_feedback={item["source"]: item["demos"] for item in feedback})
+            if number:
+                ordered = parent_pool if parent_pool is not None else record["generations"][-1]["survivors"]
+                available = {entry["source"]: key for key, entry in entries.items()
+                             if not entry["error"] and entry["active_writes"]}
+                migrants = [available[source] for source in seeds if source in available]
+                options["parent_pool"] = list(dict.fromkeys([*ordered, *migrants[:max(1, cfg["population"] // 3)]]))
+        generation = self.profile.call("generation", ga.advance, record, self.bank, self.writer, evaluate, cfg, rng,
+                                       **options)
+        if generalizing:
+            proposals = [event for event in generation["proposals"] if event["status"] in {"evaluated", "cached"}]
+            notes = [event["function_note"] for event in proposals if "function_note" in event]
+            self.cache_functions((entries[event["child"]]["source"] for event in proposals), notes)
+        generation["phase"] = "seed" if number == 0 else "explore" if explore else "exploit"
+        if cfg["log_genotype"]:
+            evaluated = [entries[event["child"]] for event in generation["proposals"] if event["status"] == "evaluated"]
+            generation["genotype"] = genotype_summary(evaluated, self.bank)
+        generation["score_summary"] = round_summary(problem, record, generation, explore_rounds)
+        self.save()
+        stage = problem.name.rsplit("/", 1)[-1]
+        title = "Held-out" if stage == "held-out" else "Demo " + stage.removeprefix("demo-")
+        self.report(title, generation["score_summary"])
+
+    def learn_patterns(self, isolated):
+        explore_rounds = self.cfg["learn_explore_rounds"]
+        population = self.cfg["population"]
+        candidates = {}
+        sources = set()
+        unsolved = []
+        for index, task in enumerate(isolated, 1):
+            key = f"{self.name}/demo-{index}"
+            problem = IsolatedCopyProblem(self.prover, key, task, self.prefix, self.cfg["prompts"]["isolated_copy"])
+            record = self.records.get(key)
+            if record is None:
+                baseline, = self.scored_rollouts(problem, isolated_rollouts, None, [None])
+                record = self.new_record(problem, baseline)
+                record["baseline_identity"] = is_identity_baseline(baseline, task)
+                self.state[CurriculumStage.LEARN].append(dict(demo=index, record=key, **task["test"][0]))
+                self.save()
+            if not record["baseline"]["result"]["state"]:
+                raise ValueError(f"{key}: unsteered model did not return a valid grid")
+
+            while len(record["generations"]) <= self.fields["generations"]:
+                if len(record["generations"]) > explore_rounds and exact_programs(record, population):
+                    break
+                programs = tuple(initial_cell_programs(self.bank, index, self.cfg["initial_strengths"])) if not record["generations"] else ()
+                self.advance(problem, record, isolated_rollouts, explore_rounds=explore_rounds, seeds=programs)
+            exact = exact_programs(record, population)
+            if not exact:
+                total = sum(map(len, task["test"][0]["output"]))
+                score = best_cells(record["individuals"].values(), total)
+                unsolved.append(f"demo {index} best {score}/{total}" if score is not None else f"demo {index} had no valid guess")
+            for pid in learning_candidates(record, population):
+                source = record["individuals"][pid]["source"]
+                if source not in sources:
+                    candidates[f"{key}/{pid}"] = (source, index - 1)
+                    sources.add(source)
+        if not candidates:
+            self.state["learning_pause_summary"] = "No usable programs after isolated learning"
+            self.save()
+            self.report("Paused before migration", {"text": self.state["learning_pause_summary"]})
+            return None
+        self.state.pop("waiting_for_isolated_solves", None)
+        self.state.pop("learning_pause_summary", None)
+        if unsolved:
+            self.report("Learning", {"text": "Carrying partial programs into migration · " + " · ".join(unsolved)})
+        return candidates
+
+    def evolve_held_out(self, task, seeds):
+        key = f"{self.name}/held-out"
+        problem = self.problem(key, task)
+        record = self.records.get(key)
+        generate = evaluation.generate_arc_scored_rollouts
+        if record is None:
+            baseline, = self.scored_rollouts(problem, generate, None, [None])
+            if baseline["error"]:
+                raise ValueError(f"{key}: {baseline['error']}")
+            record = self.new_record(problem, baseline)
+            self.state["held_out_record"] = key
+            self.save()
+
+        while len(record["generations"]) <= self.fields["generations"]:
+            self.advance(problem, record, generate, explore_rounds=self.cfg["held_out_explore_rounds"],
+                         seeds=seeds[:self.cfg["population"]], generalizing=True)
+        cache = self.generalization_cache
+        with cache.locked():
+            if cache.read(verify_table=True) is None:
+                cache.initialize(record["baseline"], self.table_path)
+        cache.publish(record["individuals"].values())
+        selected, score = choose_across_demos(
+            self.visible_folds, record, cache.read()["individuals"].values(),
+            seeds, self.evaluate, self.cfg["population"],
+        )
+        winner = cached_winner(cache, record, task, selected=selected)
+        winner["across_demos"] = score
+        return winner
+
+
+def run_puzzles(puzzles, fields, cfg, *, run_curriculum, profile=False):
+    timings = ArcProfile(fields["out"] / "profile.json" if profile else None)
+    try:
+        return timings.call("run", execute_puzzles, puzzles, fields, cfg, run_curriculum, timings)
+    finally:
+        timings.save()
+
+
+def run_manifest(puzzles, fields, cfg, model):
+    prover_adapter, writer_adapter = fields["prover_adapter"], fields["writer_adapter"]
+    prompts = dict(cfg["prompts"])
+    isolated_copy = prompts.pop("isolated_copy")
+    # Existing traces already store this template in a separate manifest field.
+    return dict(
+        curriculum_version=7, model=fields["model"], revision=fields["revision"],
+        config=dict(cfg, prompts=prompts), isolated_prompt=isolated_copy,
+        prover=ga.adapter_digest(prover_adapter), writer=ga.adapter_digest(writer_adapter),
+        evaluator=ga.cache_scope(model, ga.adapter_digest(prover_adapter), cfg),
+        puzzle_hashes={name: hashlib.sha256(json.dumps(puzzle, sort_keys=True).encode()).hexdigest()
+                       for name, puzzle in puzzles.items()},
+    )
+
+
+def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
+    import mlx.core as mx
+
+    tasks = {name: stage_tasks(puzzle) for name, puzzle in puzzles.items()}
+    model = profile.call("checkpoint_resolution", ga.checkpoint_path, fields["model"], fields["revision"])
+    prover_adapter, writer_adapter = fields["prover_adapter"], fields["writer_adapter"]
+    manifest = run_manifest(puzzles, fields, cfg, model)
+    for role in ("prover", "writer"):
+        expected = fields[f"{role}_sha256"]
+        if expected and (manifest[role] or {}).get("adapters.safetensors") != expected:
+            raise ValueError(f"The {role} adapter does not match the configured SHA-256 digest")
+    out = fields["out"]
+    out.mkdir(parents=True, exist_ok=True)
+    path = out / "evolution.json"
+    with ga.lock_run(out):
+        trace = (json.loads(path.read_text()) if path.exists()
+                 else dict(version=1, manifest=manifest, problems=[], staged_arc={}))
+        if trace.get("version") != 1 or trace.get("manifest") != manifest or "staged_arc" not in trace:
+            raise ValueError("Staged run inputs or settings changed. Use a new output directory.")
+
+        trace["run_settings"] = dict(
+            generation_limit=fields["generations"], cache_dir=str(fields["cache_dir"]),
+            prover_adapter=str(prover_adapter) if prover_adapter else None,
+            writer_adapter=str(writer_adapter) if writer_adapter else None,
+            require_bf16=fields["require_bf16"],
+        )
+        save = partial(ga.atomic_trace, path, trace)
+        save()
+        results = {}
+        pending = {}
+        for name, stages in tasks.items():
+            state = trace["staged_arc"].setdefault(
+                name, {CurriculumStage.LEARN: [], "visible_demo_count": len(stages["isolated"])})
+            if CurriculumStage.FINAL_TEST in state:
+                results[name] = migration_seeds(state)
+            else:
+                pending[name] = (stages, state)
+        if not pending:
+            log(f"Staged ARC evaluation already complete: {path}")
+            return results
+
+        log(f"ARC curriculum · {len(pending)} puzzle(s) to run · trace {path}")
+        prover = profile.call("prover_load", load_frozen_model, model, prover_adapter, require_bf16=fields["require_bf16"])
+        writer = prover if manifest["prover"] == manifest["writer"] else profile.call(
+            "writer_load", load_frozen_model, model, writer_adapter, require_bf16=fields["require_bf16"])
+        for name, (stages, state) in pending.items():
+            if fields["generations"] > state.get("generation_budget", -1):
+                state.pop("waiting_for_isolated_solves", None)
+            state["generation_budget"] = fields["generations"]
+            save()
+            puzzle = PuzzleStages(name, stages, state, prover, writer, fields, cfg, trace, path, save,
+                                  mx.random.seed, profile)
+            results[name] = run_curriculum(
+                stages, state, puzzle.learn_patterns, puzzle.evaluate, puzzle.evolve_held_out, save, report=puzzle.report,
+                prepare_generalization=puzzle.prepare_generalization,
+            )
+        return results

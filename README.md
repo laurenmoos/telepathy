@@ -17,6 +17,9 @@ python3 -m telepathy.eval.evolution_dashboard runs/evolution-arc/evolution.json
 
 The [shared search defaults](telepathy/config.yaml) and the selected
 task's defaults are merged before applying `--config` and CLI overrides.
+Bundled steering prompt templates are in [prompts.yaml](telepathy/prompts.yaml).
+The `runtime` block at the bottom of the config holds shared execution settings
+and per-task resource budgets.
 Custom YAML can put task overrides under `tasks.arc` or `tasks.lean`. Paths
 are relative to the repository root when launching with `telepathy/run.sh`.
 The trace records the effective pipeline and input identities. Use a fresh
@@ -27,78 +30,44 @@ output directory when changing prompts or scoring settings.
 The shared steering runner handles model calls, candidate selection, cache
 records, and traces. Each package under `telepathy/tasks/` owns its inputs,
 prompts, feature extraction, and scoring. The registry loads the selected
-adapter's defaults. ARC supplies its grid-program and staged search modes.
+adapter's defaults. ARC runs a per-puzzle curriculum.
 Lean supplies its theorem verifier, data preparation, and LoRA training.
 `python -m telepathy` and `telepathy/run.sh` use the same command entry point.
 
+The shared program cache reuses activation directions, unsteered baselines,
+and evaluated steering programs across runs with matching problem inputs and
+evaluator settings. Imported programs can seed generation zero. Per-puzzle
+ARC uses `runs/arc-cache` by default, and Lean uses `runs/theorem-cache`.
+Use `--cache-dir` to set the location.
+
 ## ARC
 
-See [one steering program per ARC task](telepathy/tasks/arc/README.md) for a
-worked example of the grids Qwen sees on each pass.
+Run the per-puzzle curriculum with `python -m telepathy arc --problem-file puzzle.json`.
+ARC's task adapter in `telepathy/tasks/arc/adapter.py` loads puzzle inputs and
+starts the curriculum after the shared CLI resolves the config.
+The ARC stage loop lives in `telepathy/tasks/arc/curriculum.py` and calls
+the shared evolution engine to advance one generation at a time.
+The curriculum learns a steering program for each visible demo, tests how well those programs
+migrate to other visible demos, and seeds a fresh search on a held-out demo with
+the best migrants. It freezes the top-ranked program in the held-out cache before
+running the original ARC test. The original test outputs are used only for scoring.
 
-For ARC, list labeled puzzle JSONs under `tasks.arc.problem_selection.files`
-or pass `--problem-file` once per puzzle. Both modes require an exact match
-for every test grid. ARC-AGI extracts features by contrasting mean
-activations of visible grid roles. The activation pass contains only the
-retained demonstration pairs.
-The writer uses those labeled instructions to construct programs in generation
-0, using the normal mutation-plus-crossover proposal budget. Once programs
-survive, the writer can mutate them and the GA can recombine them.
+For ARC, list labeled puzzle JSONs in `tasks.arc.problem_selection.files`
+or pass `--problem-file` once per puzzle. ARC extracts directions only from
+visible demonstrations. During each stage, it compares steered predictions
+against an unsteered baseline. Final success requires an exact match on every
+test grid.
 
-ARC activation steering defaults to panel scope. It pools the grid-role
-contrasts across the configured search puzzles once and saves one instruction
-bank. For each puzzle used for fitness, the last demonstration output is excluded
-from those instructions and the solver prompt. The GA ranks programs by the
-mean per-token log probability of that answer, relative to unsteered Qwen.
-List separate test puzzles in
-`tasks.arc.problem_selection.evaluation_files` to run
-the frozen winner and an unsteered baseline after the search. Test outputs
-may be omitted from those evaluation files.
-ARC reserves `tasks.arc.solver_generation.tokens_per_test_grid` output
-tokens for each expected test grid, with `tokens` as the minimum per reply.
-The budget uses the number of test inputs and works with unlabeled puzzles.
-
-Use `--arc-scope puzzle` to evolve a program per task with the last
-demonstration held out. Feature extraction sees only the retained
-demonstrations. The search prompt adds the held-out input and includes
-dimensions for visible grids. Fitness is the gain over unsteered Qwen in
-mean log probability per token of the correct held-out grid. After search,
-the runner saves predictions from the selected program and from unsteered
-Qwen before scoring the original test outputs by exact match.
+The `tasks.arc.fitness_scoring` settings count exploration breeding rounds after
+the initial population. Exploration keeps one program per predicted grid and
+prefers unseen grids. Exploitation starts from the best programs anywhere in
+that island's archive and ranks by exact grid equality first. Genotype logging
+counts distinct programs and write-target sets without affecting selection.
 
 ```sh
-telepathy/run.sh steering --task arc --print-config
-telepathy/run.sh steering --task arc --baseline-only --problem-file puzzle.json
-telepathy/run.sh steering --task arc --arc-scope puzzle --problem-file puzzle.json
+telepathy/run.sh arc --print-config
+telepathy/run.sh arc --problem-file puzzle.json
 ```
-
-Set `tasks.arc.problem_selection.mode: grid_programs` to search for a grid
-transformation. Base Qwen proposes sequences of grid operations. The runner
-executes each candidate on every demonstration and ranks it by mean cell
-accuracy, with zero credit for a shape mismatch and a preference for shorter
-programs on ties. It applies the selected program to the test inputs after
-search. The runner saves those grids and a direct Qwen prediction before
-checking exact matches on labeled tests. Test entries may omit `output` for
-inference on unlabeled puzzles.
-
-```sh
-telepathy/run.sh steering --task arc --arc-mode grid_programs --problem-file puzzle.json --out runs/arc-grid
-```
-
-Replay the saved program on the test inputs with the CPU runner. The result
-lists the operations, the output grid for each test input, and any execution
-error in test-input order.
-
-```sh
-python -m telepathy.tasks.arc.grid_search puzzle.json --artifact runs/arc-grid/predictions-generation-6.json
-```
-
-Curiosity uses `state_novelty_weight` while a problem is unsolved and
-`reasoning_diversity_weight` after it has a passing result. For ARC the
-state is the predicted grids, and the reasoning route is the solver's
-short transformation rule. Only exact grid matches can earn a reasoning
-bonus. The rule is normalized and deduplicated as text. The evaluator
-checks the grids; it does not execute the rule.
 
 ## Lean
 
@@ -109,13 +78,6 @@ theorem.
 ```sh
 telepathy/run.sh steering --task lean --statement-file examples/steering/workbook_49349.lean
 ```
-
-Separate Lean output directories share `runs/theorem-cache` by default. A matching
-theorem and evaluator reuse the exact feature table, unsteered proof, and
-evaluated programs. Generation zero then shows the imported population, and
-later generations continue from it. Point multiple launches at the same
-`--cache-dir` to keep using the shared cache. Reopening a completed run with
-its original settings also imports its feature table and programs.
 
 With several theorem files, one GPU worker batches model calls while Lean
 checks completed batches on CPU workers. Use `--verify-workers 0` for serial
