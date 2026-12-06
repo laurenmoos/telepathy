@@ -347,8 +347,12 @@ class PuzzleStages:
         generation["score_summary"] = round_summary(problem, record, generation, explore_rounds)
         self.save()
         stage = problem.name.rsplit("/", 1)[-1]
-        title = "Held-out" if stage == "held-out" else "Demo " + stage.removeprefix("demo-")
-        self.report(title, generation["score_summary"])
+        if stage == "held-out":
+            # The held-out demo is the one after the visible demos.
+            title = f"Held-out · demo {len(problem.puzzle['train']) + 1}"
+        else:
+            title = "Learn · demo " + stage.removeprefix("demo-")
+        self.report(f"{title} · gen {number}", generation["score_summary"])
 
     def learn_patterns(self, isolated):
         explore_rounds = self.cfg["learn_explore_rounds"]
