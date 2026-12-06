@@ -285,3 +285,19 @@ def test_flat_optimize_rounds_counts_only_the_latest_rounds_without_gain():
     assert flat_optimize_rounds(record) == 0
     # Explore rounds never count toward the stop.
     assert flat_optimize_rounds({"generations": [generation("explore", 3, 3)] * 3}) == 0
+
+
+def test_function_tests_report_exact_demos_and_reuse_against_unsteered():
+    from telepathy.tasks.arc.curriculum_utils import function_tests
+
+    def row(accuracy, passed=False, error=None):
+        return {"error": error, "result": {"demonstration_accuracy": accuracy, "passed": passed}}
+
+    # One fold per demo: column 0 is unsteered, column 1 is the program learned on demo 1.
+    folds = [
+        [row(0.0), row(1.0, passed=True)],
+        [row(0.3), row(1.0, passed=True)],
+        [row(0.6), row(0.3)],
+    ]
+    test, = function_tests([("demo-1/p1", ("source", 0))], folds)
+    assert test == dict(source="source", learned_on=1, exact_on=[1, 2], helps=[2], hurts=[3])

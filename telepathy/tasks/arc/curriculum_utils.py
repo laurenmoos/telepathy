@@ -141,6 +141,34 @@ def migration_scores(entries, folds):
     return scores
 
 
+def function_tests(entries, folds):
+    """Run the two function tests on each migrated program, from the migration rollouts.
+
+    Exact test: on which demos the program reproduces the grid exactly, including the demo
+    it was learned on. Reuse test: on which other demos it gets more cells right than the
+    unsteered model, and on which it gets fewer.
+    """
+    tests = []
+    for column, (_, (source, origin)) in enumerate(entries, 1):
+        exact, helps, hurts = [], [], []
+        for index, fold in enumerate(folds):
+            row, baseline = fold[column], fold[0]
+            if row["error"]:
+                continue
+            if row["result"].get("passed") is True:
+                exact.append(index + 1)
+            if index == origin:
+                continue
+            delta = (row["result"].get("demonstration_accuracy", 0.0)
+                     - (baseline["result"].get("demonstration_accuracy", 0.0) if not baseline["error"] else 0.0))
+            if delta > 0:
+                helps.append(index + 1)
+            elif delta < 0:
+                hurts.append(index + 1)
+        tests.append(dict(source=source, learned_on=origin + 1, exact_on=exact, helps=helps, hurts=hurts))
+    return tests
+
+
 def migrate_patterns(tasks, candidates, state, evaluate, save):
     if not candidates:
         raise ValueError("ARC migration requires at least one learned candidate")
@@ -172,6 +200,8 @@ def migrate_patterns(tasks, candidates, state, evaluate, save):
         ],
         comparisons=[dict(demo=i + 1, **comparisons(task, rows[0], rows[best + 1]))
                      for i, (task, rows) in enumerate(zip(tasks, folds, strict=True)) if i != entries[best][1][1]],
+        function_tests=[dict(program=name, **test) for (name, _), test in zip(entries, function_tests(entries, folds),
+                                                                              strict=True)],
     )
     del state["visible_progress"]
     save()
@@ -287,6 +317,37 @@ class PuzzleStages:
         self.state["function_cache"] = str(self.generalization_cache.functions)
         self.state["cached_functions"] = len(self.generalization_cache.read_functions())
 
+    def record_function_tests(self, *, announce):
+        """Save each migrated function's test results in the library, and log the ones that pass."""
+        tests = self.state[CurriculumStage.MIGRATE].get("function_tests", [])
+        fields, passing = {}, []
+        for test in tests:
+            names = list(function_definitions(test["source"]))
+            if len(names) != 1:
+                continue
+            values = {key: test[key] for key in ("learned_on", "exact_on", "helps", "hurts")}
+            fields[names[0]] = values
+            if values["exact_on"] or values["helps"]:
+                passing.append((names[0], test["program"], values))
+        self.generalization_cache.annotate_functions(fields)
+        if not announce or not tests:
+            return
+        own = sum(test["learned_on"] in test["exact_on"] for test in tests)
+        other = sum(any(demo != test["learned_on"] for demo in test["exact_on"]) for test in tests)
+        reused = sum(bool(test["helps"]) for test in tests)
+        harmful = sum(bool(test["hurts"]) for test in tests)
+        self.report("Function tests", {"text": f"{len(tests)} functions · exact on own demo {own} · exact on another "
+                                               f"demo {other} · helps another demo {reused} · hurts another demo {harmful}"})
+
+        def demos(values):
+            return ", ".join(map(str, values)) or "none"
+
+        for name, program, values in passing:
+            self.report("Function tests", {"text": (
+                f"{name} ({program.split('/', 1)[-1]}) · learned on demo {values['learned_on']} · "
+                f"exact on {demos(values['exact_on'])} · helps {demos(values['helps'])} · "
+                f"hurts {demos(values['hurts'])}")})
+
     def stop_early(self, title, record):
         """Stop a search once enough optimize rounds in a row bring no gain in best cells."""
         limit = self.cfg.get("stop_after_flat_rounds", 0)
@@ -347,6 +408,9 @@ class PuzzleStages:
         options = dict(seeds=seeds, select=select, parent_pool=parent_pool)
         if generalizing:
             cfg.update(function_generation=number, function_statement=problem.statement)
+            # Reuse lowers what a function body costs: see instruction_count.
+            cfg["function_reuse"] = {name: len(entry.get("helps", ()))
+                                     for name, entry in self.generalization_cache.read_functions().items()}
             feedback = self.state[CurriculumStage.MIGRATE].get("parent_feedback", ())
             options["breed"] = partial(breed_functions, function_cache=self.generalization_cache,
                                        migration_feedback={item["source"]: item["demos"] for item in feedback})
@@ -428,6 +492,7 @@ class PuzzleStages:
         problem = self.problem(key, task)
         record = self.records.get(key)
         generate = evaluation.generate_arc_scored_rollouts
+        self.record_function_tests(announce=record is None)
         if record is None:
             baseline, = self.scored_rollouts(problem, generate, None, [None])
             if baseline["error"]:

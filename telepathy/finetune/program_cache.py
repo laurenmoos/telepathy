@@ -99,6 +99,18 @@ class ProgramCache:
             return {}
         return json.loads(self.functions.read_text(encoding="utf-8"))
 
+    def annotate_functions(self, fields):
+        """Set fields, such as test results, on functions already in the library."""
+        with self.locked():
+            functions = self.read_functions()
+            changed = False
+            for name, values in fields.items():
+                if name in functions and any(functions[name].get(key) != value for key, value in values.items()):
+                    functions[name].update(values)
+                    changed = True
+            if changed:
+                atomic_trace(self.functions, functions)
+
     def publish_functions(self, definitions, notes=()):
         if not definitions and not notes:
             return

@@ -37,16 +37,34 @@ from .program_cache import ProgramCache, atomic_trace, file_digest
 STRENGTH_SCALES = (0.8, 1.2)
 PROOF_WRAPPERS = {"have", "let", "show", "exact", "refine", "refine'"}
 SEARCH_VERSION = 7
-FITNESS_VERSION = 5
+FITNESS_VERSION = 6
 UNCHANGED_PROOF_COST = 0.05
 ARC_DIVERSITY_ALERT_ROUNDS = 3
 
 
-def instruction_count(source):
-    """Count the read and write calls written in a program. A call inside a function body counts once."""
+def instruction_count(source, reuse=None):
+    """Count the instructions a program pays for.
+
+    Each read, write, or function call written outside a function body counts 1. A function
+    body counts its reads and writes once, divided by 1 plus the number of other demos the
+    function helps (from `reuse`), so a function that generalizes costs less. This is the
+    library cost in DreamCoder: reuse spreads the cost of a body.
+    """
+    reuse = reuse or {}
     tree = ast.parse(source)
-    return sum(isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"read", "write"}
-               for node in ast.walk(tree))
+    defined = {node.name for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+    def calls(node, names):
+        return sum(isinstance(item, ast.Call) and isinstance(item.func, ast.Name) and item.func.id in names
+                   for item in ast.walk(node))
+
+    total = 0.0
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef):
+            total += calls(node, {"read", "write"}) / (1 + reuse.get(node.name, 0))
+        else:
+            total += calls(node, {"read", "write"} | defined)
+    return total
 
 
 def instruction_cost(bank):
@@ -100,12 +118,12 @@ def result_of(record):
 
 
 def individual(source, row, bank, robust, unchanged_writes=0, unchanged_proof_cost=UNCHANGED_PROOF_COST,
-               *, novelty_reward=0.0, reasoning_reward=0.0):
+               *, novelty_reward=0.0, reasoning_reward=0.0, function_reuse=None):
     writes = compile_program(source, bank)
     components = fitness_components(row, writes)
     generic = "result" in row
     if "target_logprob_gain" in components:
-        components["instruction_cost"] = -instruction_cost(bank) * instruction_count(source)
+        components["instruction_cost"] = -instruction_cost(bank) * instruction_count(source, function_reuse)
     if "demonstration_logprob" not in row.get("result", {}):
         if unchanged_writes and unchanged_proof_cost and "panel" not in row.get("result", {}):
             components["unchanged_state" if generic else "unchanged_proof"] = -unchanged_proof_cost * unchanged_writes
@@ -460,7 +478,8 @@ def generation_work(problem, bank, writer, cfg, rng, *, embed=None, seeds=(), se
                     result_of(row)["state"], (result_of(ref)["state"] for ref in references), embed)
         entry = individual(source, row, bank, source in stable, unchanged_writes,
                            cfg.get("unchanged_proof_cost", UNCHANGED_PROOF_COST),
-                           novelty_reward=novelty_reward, reasoning_reward=reasoning_reward)
+                           novelty_reward=novelty_reward, reasoning_reward=reasoning_reward,
+                           function_reuse=cfg.get("function_reuse"))
         if cfg.get("staged_fitness"):
             entry["staged_fitness"] = staged_grid_fitness(entry, baseline)
         if "proof_token_ids" in row:

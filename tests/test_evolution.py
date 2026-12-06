@@ -731,6 +731,9 @@ def test_every_read_and_write_pays_the_instruction_cost():
              "write('b@6', [1.0 if flag else 0 for flag in gate])\n"
              "write('c@6', [0 if flag else 1.0 for flag in gate])")
     assert instruction_count(gated) == 3
-    # A function body's writes count once, however many calls use it.
-    assert instruction_count("def f(x):\n    write('a@6', x)\nf(1.0)\nf(2.0)") == 1
+    # A function body's writes count once, and each call counts 1.
+    reused = "def f(x):\n    write('a@6', x)\n    write('b@6', x)\nf(1.0)\nf(2.0)"
+    assert instruction_count(reused) == 4
+    # A body that helps 3 other demos pays a quarter of its cost.
+    assert instruction_count(reused, {"f": 3}) == 2.5
     assert instruction_cost({name: None for name in range(216)}) == pytest.approx(5.375, abs=1e-3)
