@@ -9,7 +9,8 @@ from itertools import product, zip_longest
 import json
 
 from .functions import (
-    EVERYWHERE, call_kinds, conditions_for, crossover, function_definitions, input_colors, mutation,
+    EVERYWHERE, call_kinds, conditions_for, crossover, describe_footprint, footprint, function_definitions,
+    input_colors, mutation,
     parse_operation_reply, read_operation, restrict, statement_choices,
 )
 from ...programs.vector import call, compile_program, overlapping_writes
@@ -184,8 +185,10 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
                      for node in calls if node.lineno in kinds}
         except ValueError:
             types = {}
+        footprints = ({name: describe_footprint(footprint(definition["source"], bank))
+                       for name, definition in function_definitions(source).items()} if bank else {})
         item = dict(id=key, fitness=parent.get("fitness"), visible_results=migration_feedback.get(source, []),
-                    parameter_types=types,
+                    parameter_types=types, footprints=footprints,
                     current_query_prediction=result.get("state"),
                     current_query_cell_accuracy=result.get("demonstration_accuracy"))
         if operation == "crossover":

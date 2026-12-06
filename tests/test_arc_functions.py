@@ -432,3 +432,28 @@ def test_writer_sees_parameter_types_and_can_note_a_parameter(tmp_path):
                         "note": {"function": name, "parameter": "strength", "text": "Half strength was enough"}})
     child, note = read_operation(reply, "mutation", [source], bank)
     assert child.endswith("(everywhere, 0.5)") and note["parameter"] == "strength"
+
+
+def test_footprint_names_the_spots_a_function_can_write():
+    from telepathy.tasks.arc.functions import describe_footprint, footprint, outside
+
+    bank = {"cell@6": (6, None, 0.0, 1.0, (0, 1)), "color@6": (6, None, 0.0, 1.0), "cell@12": (12, None, 0.0, 1.0, (2, 2))}
+    definition = "def fn(where):\n    write('cell@6', [1.0 if here else 0 for here in where])\n    write('cell@12', 1.0)"
+    spots = footprint(definition, bank)
+    assert spots == {(6, (0, 1)), (12, (2, 2))}
+    assert describe_footprint(spots) == ["layer 6, cell (1, 2)", "layer 12, cell (3, 3)"]
+    # A direction that is not tied to a cell covers every cell at its layer.
+    assert outside(spots, {(6, None), (12, (2, 2))}) == set()
+    assert outside({(6, None)}, spots) == {(6, None)}
+
+
+def test_a_body_edit_must_stay_inside_the_function_footprint():
+    import numpy as np
+    from telepathy.tasks.arc.functions import mutation
+
+    bank = {"a@6": (6, np.ones(2, dtype=np.float32), 0.0, 1.0, (0, 0)),
+            "b@6": (6, np.ones(2, dtype=np.float32), 0.0, 1.0, (0, 1))}
+    parent = "def fn(strength):\n    write('a@6', strength)\nfn(1.0)"
+    mutation(parent, "def fn(strength):\n    write('a@6', 2 * strength)\nfn(1.0)", bank)
+    with pytest.raises(ValueError, match="outside the function's footprint: layer 6, cell \\(1, 2\\)"):
+        mutation(parent, "def fn(strength):\n    write('b@6', strength)\nfn(1.0)", bank)

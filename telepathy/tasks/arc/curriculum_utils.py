@@ -7,7 +7,7 @@ import json
 import random
 
 from .bound_instructions import extract_cell_instructions, initial_cell_programs
-from .functions import function_definitions, promote_function
+from .functions import describe_footprint, footprint, function_definitions, promote_function
 from .function_search import breed_functions
 from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
 from .profiling import ArcProfile
@@ -281,6 +281,8 @@ class PuzzleStages:
         definitions = {}
         for source in programs:
             definitions.update(function_definitions(source))
+        for definition in definitions.values():
+            definition["footprint"] = describe_footprint(footprint(definition["source"], self.bank))
         self.generalization_cache.publish_functions(definitions, notes)
         self.state["function_cache"] = str(self.generalization_cache.functions)
         self.state["cached_functions"] = len(self.generalization_cache.read_functions())

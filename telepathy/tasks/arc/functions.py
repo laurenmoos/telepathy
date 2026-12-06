@@ -54,6 +54,34 @@ def versioned(source):
     return ast.unparse(tree), {old: new for old, new in names.items() if old != new}
 
 
+def footprint(definition, bank):
+    """Where a function's writes can land: a set of (layer, cell) spots.
+
+    The cell is the (row, col) a cell-bound direction is tied to, or None for a direction that
+    any cell's condition can reach. A function's footprint is its contract: a later edit of
+    its body must write only inside it, so callers can rely on what the function touches.
+    """
+    node = ast.parse(definition).body[0] if isinstance(definition, str) else definition
+    spots = set()
+    for item in ast.walk(node):
+        if call(item, "write", 2) and isinstance(item.args[0], ast.Constant) and item.args[0].value in bank:
+            entry = bank[item.args[0].value]
+            spots.add((entry[0], tuple(entry[4]) if len(entry) > 4 else None))
+    return spots
+
+
+def outside(spots, contract):
+    """The spots that the contract footprint does not cover. (layer, None) covers every cell at that layer."""
+    return {(layer, cell) for layer, cell in spots
+            if (layer, cell) not in contract and (layer, None) not in contract}
+
+
+def describe_footprint(spots):
+    """Readable spots, with 1-based rows and columns like the direction names."""
+    return [f"layer {layer}, any cell" if cell is None else f"layer {layer}, cell ({cell[0] + 1}, {cell[1] + 1})"
+            for layer, cell in sorted(spots, key=lambda spot: (spot[0], spot[1] or (-1, -1)))]
+
+
 def fresh(taken, stem):
     """Choose a name that the program does not already use."""
     name, suffix = stem, 0
@@ -226,6 +254,11 @@ def mutation(parent, child, bank):
     if isinstance(before, ast.FunctionDef):
         if not isinstance(after, ast.FunctionDef) or before.name != after.name:
             raise ValueError("Keep the function name while editing its body")
+        if bank:
+            extra = outside(footprint(after, bank), footprint(before, bank))
+            if extra:
+                raise ValueError("The edited body writes outside the function's footprint: "
+                                 + "; ".join(describe_footprint(extra)))
     elif not all(isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
                  and isinstance(node.value.func, ast.Name) for node in (before, after)):
         raise ValueError("Mutation must change one function, call argument or raw write")

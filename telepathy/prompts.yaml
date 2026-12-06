@@ -19,6 +19,7 @@ shared:
 arc:
   function_mutation: |-
     Pick one parent from the shortlist using its feedback. A function's parameters can be of any type. "parameter_types" shows what each call passes: a condition (True or False per cell, saying which cells the function may write), a number, per-cell amounts, or a flag. Change one thing to address what went wrong.
+    "footprints" shows where each function may write, as layer and cell. An edited function body must stay inside its footprint.
     The usual change is to move one function call to a different condition. Reply with one JSON object with "parent" (the parent ID), "index" (the statement number of that call within the parent), and "condition" (a condition number from the list).
     You may instead replace one statement: a call with different arguments, one function body, or one raw write. Reply with "parent", "index", and "replacement" for the single replacement statement, keeping the function name. Available inputs include read(feature), reply_position, and input_color, the color at the corresponding input cell.
     In that same JSON object you may add a "note" with "function", optional "parameter", and "text". Add one only when the results make you confident about what that function or parameter does.
@@ -30,7 +31,7 @@ arc:
     {conditions}
   function_crossover: |-
     Pick two distinct parents from the shortlist using their feedback. Combine whole calls or raw writes from those parents. Keep every selected function unchanged.
-    A function's parameters can be of any type. "parameter_types" shows what each call passes. A condition parameter says which cells the function may write. Two calls must not write the same cell, so give calls that would collide conditions that cannot both hold, such as "has color 8" for one and "does not have color 8" for the other. Decide from the feedback which parent handles which cells well.
+    A function's parameters can be of any type. "parameter_types" shows what each call passes. A condition parameter says which cells the function may write. "footprints" shows where each function may write, as layer and cell. Two calls must not write the same cell, so give calls whose footprints share a spot conditions that cannot both hold, such as "has color 8" for one and "does not have color 8" for the other. Decide from the feedback which parent handles which cells well.
     Reply with one JSON object with "parents" (the two parent IDs) and "calls" (a list of [parent ID, call number, condition number] entries in order). The condition goes to that call's condition parameter. Leave the condition number out to keep a call as it is. Use at least one call or write from each selected parent. In that same JSON object you may add a "note" with "function", optional "parameter", and "text". Add one only when the results make you confident about what that function or parameter does.
     Shortlist, feedback, and visible examples:
     {context}
