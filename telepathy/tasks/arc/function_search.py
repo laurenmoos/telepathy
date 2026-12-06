@@ -1,11 +1,18 @@
-"""Breed generalization programs with cached functions and optional writer notes."""
+"""Breed generalization programs with cached functions and optional writer notes.
+
+Two functions share a program by taking conditions that never hold on the same token, so each
+address (a layer and a token) is written by at most one of them.
+"""
 
 import ast
-from itertools import product
+from itertools import product, zip_longest
 import json
 
-from .functions import crossover, function_definitions, mutation, parse_operation_reply, read_operation, statement_choices
-from ...programs.vector import call, compile_program
+from .functions import (
+    EVERYWHERE, call_kinds, conditions_for, crossover, function_definitions, input_colors, mutation,
+    parse_operation_reply, read_operation, restrict, statement_choices,
+)
+from ...programs.vector import call, compile_program, overlapping_writes
 
 
 def mutate_writes(source, bank, rng):
@@ -37,6 +44,77 @@ def mutate_writes(source, bank, rng):
             continue
 
 
+def call_arguments(source, bank, wanted):
+    """Every (statement index, argument position) where a call passes an argument of one type."""
+    statements = ast.parse(source).body
+    kinds = call_kinds(source, bank)
+    return statements, [(index, position) for index, node in enumerate(statements)
+                        for position, found in enumerate(kinds.get(node.lineno, ()))
+                        if isinstance(node, ast.Expr) and found == wanted]
+
+
+def replace_statement(source, statements, index, replacement, bank):
+    edited = [*statements[:index], *ast.parse(replacement).body, *statements[index + 1:]]
+    return mutation(source, ast.unparse(ast.Module(body=edited, type_ignores=[])), bank)[0]
+
+
+def mutate_conditions(source, bank, rng, conditions):
+    """Give one condition argument of one call a different condition. The function is unchanged."""
+    statements, sites = call_arguments(source, bank, "condition")
+    options = [(index, position, text) for index, position in sites
+               for text in [EVERYWHERE, *(condition["text"] for condition in conditions)]]
+    rng.shuffle(options)
+    for index, position, text in options:
+        try:
+            replacement = restrict(ast.unparse(statements[index]), text, position=position, replace=True)
+            yield replace_statement(source, statements, index, replacement, bank)
+        except ValueError:
+            continue
+
+
+def mutate_numbers(source, bank, rng):
+    """Scale one number argument of one call. The function is unchanged."""
+    statements, sites = call_arguments(source, bank, "number")
+    options = [(index, position, scale) for index, position in sites for scale in (0.5, 1.5, -1.0)]
+    rng.shuffle(options)
+    for index, position, scale in options:
+        node = ast.parse(ast.unparse(statements[index])).body[0]
+        argument = node.value.args[position]
+        try:
+            value = ast.literal_eval(argument)
+            scaled = repr(scale * value)
+        except ValueError:
+            scaled = f"{scale} * ({ast.unparse(argument)})"
+        node.value.args[position] = ast.parse(scaled, mode="eval").body
+        try:
+            yield replace_statement(source, statements, index, ast.unparse(node), bank)
+        except ValueError:
+            continue
+
+
+def cross_conditions(left, right, bank, rng, conditions):
+    """Give one call from each parent complementary conditions, so their writes cannot overlap."""
+    choices = statement_choices(left, right)
+    groups = [[i for i, (parent, _) in enumerate(choices) if parent == side] for side in (0, 1)]
+    options = list(product(*groups, conditions))
+    rng.shuffle(options)
+    for a, b, condition in options:
+        try:
+            source = crossover(left, right, [a, b], {a: condition["text"], b: condition["complement"]}, bank)
+            compile_program(source, bank)
+        except ValueError:
+            continue
+        if source not in (left, right):
+            yield source
+
+
+def interleave(*iterators):
+    """Take candidates from each operator in turn until all are used up."""
+    missing = object()
+    for group in zip_longest(*iterators, fillvalue=missing):
+        yield from (item for item in group if item is not missing)
+
+
 def cross_calls(left, right, bank, rng):
     choices = statement_choices(left, right)
     groups = [[i for i, (parent, _) in enumerate(choices) if parent == side] for side in (0, 1)]
@@ -53,7 +131,7 @@ def cross_calls(left, right, bank, rng):
                 yield source
 
 
-def read_selected_operation(reply, operation, shortlist, bank):
+def read_selected_operation(reply, operation, shortlist, bank, conditions=()):
     response = parse_operation_reply(reply)
     selected = [response.get("parent")] if operation == "mutation" else response.get("parents")
     count = 1 if operation == "mutation" else 2
@@ -72,17 +150,19 @@ def read_selected_operation(reply, operation, shortlist, bank):
             indices.setdefault(key, []).append(index)
         choices = []
         for item in calls:
-            if (not isinstance(item, list) or len(item) != 2 or not isinstance(item[0], str)
+            if (not isinstance(item, list) or len(item) not in (2, 3) or not isinstance(item[0], str)
                     or item[0] not in indices or type(item[1]) is not int
                     or not 0 <= item[1] < len(indices[item[0]])):
                 raise ValueError("Use existing call numbers from the selected parents")
-            choices.append(indices[item[0]][item[1]])
+            index = indices[item[0]][item[1]]
+            # An optional third entry is a condition number for that call.
+            choices.append([index, item[2]] if len(item) == 3 and item[2] is not None else index)
         response["calls"] = choices
-    source, note = read_operation(response, operation, sources, bank)
+    source, note = read_operation(response, operation, sources, bank, conditions)
     return selected, source, note
 
 
-def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback):
+def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback, conditions=(), bank=None):
     functions = function_cache.read_functions()
     notes = {name: functions[name]["notes"] for entry in shortlist.values()
              for name in function_definitions(entry["source"]) if name in functions and functions[name].get("notes")}
@@ -96,7 +176,16 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
             nodes = [line for _, line in statement_choices(source)]
         choices.append(f"{key}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(nodes)))
         result = parent["result"]
+        try:
+            calls = [node for node in ast.parse(source).body if isinstance(node, ast.Expr)]
+            kinds = call_kinds(source, bank) if bank else {}
+            types = {node.value.func.id: dict(zip(function_definitions(source)[node.value.func.id]["parameters"],
+                                                  kinds[node.lineno], strict=True))
+                     for node in calls if node.lineno in kinds}
+        except ValueError:
+            types = {}
         item = dict(id=key, fitness=parent.get("fitness"), visible_results=migration_feedback.get(source, []),
+                    parameter_types=types,
                     current_query_prediction=result.get("state"),
                     current_query_cell_accuracy=result.get("demonstration_accuracy"))
         if operation == "crossover":
@@ -107,8 +196,11 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
         "existing_notes": notes,
         "visible_examples_and_query": json.loads(cfg.get("function_statement", "{}")),
     }
+    numbered = "\n".join(f"{i}: {condition['label']}  {condition['text']}"
+                         for i, condition in enumerate(conditions))
     prompt = cfg["prompts"][f"function_{operation}"].format(
         context=json.dumps(context, ensure_ascii=False), choices="\n\n".join(choices),
+        conditions=numbered or "(none)",
     )
     return writer.generate([{"role": "user", "content": prompt}], max_tokens=cfg["program_tokens"],
                            temperature=cfg["temperature"], think=False)
@@ -121,6 +213,15 @@ def breed_functions(starter, partner, records, existing, bank, writer, cfg, rng,
     parents = {op: [records[key] for key in keys] for op, keys in inputs.items()}
     interval = cfg["function_writer_interval"]
     number = cfg["function_generation"]
+    statement = cfg.get("function_statement", "{}")
+    conditions = conditions_for(statement, bank, rng)
+    colors = [-1, *input_colors(statement)]
+    write_once = cfg.get("ban_overlapping_writes", False)
+
+    def overlap(source):
+        """With write-once on, drop a child before it spends a forward pass."""
+        return write_once and overlapping_writes(compile_program(source, bank), bank, colors) is not None
+
     writer_operation = None
     if (number - 1) % interval == 0:
         preferred = "mutation" if ((number - 1) // interval) % 2 == 0 else "crossover"
@@ -134,10 +235,13 @@ def breed_functions(starter, partner, records, existing, bank, writer, cfg, rng,
         if not limit:
             continue
         if operation == writer_operation:
-            reply = writer_candidate(operation, eligible, function_cache, writer, cfg, migration_feedback)
+            reply = writer_candidate(operation, eligible, function_cache, writer, cfg, migration_feedback, conditions,
+                                     bank)
             details = {"writer": True, "shortlist": list(eligible)}
             try:
-                selected, source, note = read_selected_operation(reply, operation, eligible, bank)
+                selected, source, note = read_selected_operation(reply, operation, eligible, bank, conditions)
+                if overlap(source):
+                    raise ValueError("Two calls write the same cells. Give them conditions that cannot both hold.")
             except (ValueError, TypeError, SyntaxError, RecursionError) as error:
                 yield operation, [], None, details | {"error": str(error)}
             else:
@@ -150,12 +254,16 @@ def breed_functions(starter, partner, records, existing, bank, writer, cfg, rng,
         if not group or not limit:
             continue
         sources = [parent["source"] for parent in group]
-        iterator = (mutate_writes(sources[0], bank, rng) if operation == "mutation"
-                    else cross_calls(*sources, bank, rng))
+        iterator = (interleave(mutate_conditions(sources[0], bank, rng, conditions),
+                               mutate_numbers(sources[0], bank, rng),
+                               mutate_writes(sources[0], bank, rng))
+                    if operation == "mutation"
+                    else interleave(cross_conditions(*sources, bank, rng, conditions),
+                                    cross_calls(*sources, bank, rng)))
         for source in iterator:
             if not limit:
                 break
-            if source in seen:
+            if source in seen or overlap(source):
                 continue
             seen.add(source)
             yield operation, inputs[operation], source, {}

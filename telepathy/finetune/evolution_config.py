@@ -300,7 +300,7 @@ def resolve_pipeline(path, overrides):
         if type(values["function_writer_interval"]) is not int or values["function_writer_interval"] < 2:
             raise ValueError("fitness_scoring.function_writer_interval must be at least two rounds")
         for name in ("function_mutation", "function_crossover"):
-            validate_prompt(name, prompts[name], ("context", "choices"))
+            validate_prompt(name, prompts[name], ("context", "choices", "conditions"))
         validate_prompt("isolated_copy", prompts["isolated_copy"], ("statement",))
     cfg = {key: values[key] for key in SEARCH_FIELDS}
     # Keep the stored execution keys stable across the instruction-set rename.
@@ -326,6 +326,8 @@ def resolve_pipeline(path, overrides):
                    initial_strengths=values["initial_strengths"])
         if values["try_unused_instructions"]:
             cfg["try_unused_instructions"] = True
+        if values["color_directions"]:
+            cfg["color_directions"] = True
         pipeline.pop("instruction_set", None)
     if task != "lean" or values["reply_prefix"] != adapter.REPLY_PREFIX:
         cfg["reply_prefix"] = values["reply_prefix"]

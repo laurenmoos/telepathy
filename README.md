@@ -69,6 +69,191 @@ telepathy/run.sh arc --print-config
 telepathy/run.sh arc --problem-file puzzle.json
 ```
 
+## Composing functions
+
+A steering program is built from functions. A function holds several writes and takes
+parameters. A parameter can be of any type. The four types are a condition (True or False for
+every token), a number, per-token amounts, and a flag. The type is read from what a call
+passes, so a function does not declare it.
+
+A function made from a learned program starts with two parameters. `where` is a condition:
+the function's writes land only where it is True. `strength` is a number that scales every
+write. The program that calls the function chooses both.
+
+### Addresses are written once
+
+An address is a layer plus a token. During an ARC reply, the token before each output cell is
+the address for that cell. With `tasks.arc.fitness_scoring.write_once: true` (the default), a
+program may make at most one active write to an address. A write is active where its amount
+is not zero.
+
+These two writes collide, because both are active at every output cell at layer 12:
+
+```python
+write('demo_1_color_3_to_4@12', 1.0)
+write('demo_2_color_8_to_9@12', 1.0)
+```
+
+These two do not, because no cell has input color 3 and input color 8 at once:
+
+```python
+write('demo_1_color_3_to_4@12', [1.0 if color == 3 else 0 for color in input_color])
+write('demo_2_color_8_to_9@12', [1.0 if color == 8 else 0 for color in input_color])
+```
+
+When every condition in a program is built from `input_color` and constants, the collision is
+found before any forward pass (`overlapping_writes` in
+[vector.py](telepathy/programs/vector.py)), and the child is dropped without running Qwen. A
+condition built from `read(...)` is only known during the pass, so the runtime check covers it.
+
+### What to write and where to write it
+
+The instruction bank holds two kinds of directions.
+
+- A cell direction such as `demo_1_cell_1_2@12` is bound to one output cell. It can only be
+  written at that cell.
+- A color direction such as `demo_1_color_3_to_4@12` is the mean over every cell of demo 1
+  where input color 3 became output color 4. It is not bound to a cell. The program says where
+  it goes with a condition. Set `tasks.arc.instruction_extraction.color_directions: false` to
+  leave these out.
+
+### A function with several writes
+
+Isolated learning on demo 1 of puzzle `0d3d703e` (3 becomes 4, 1 becomes 5, 2 becomes 6) starts
+from this seed. Each write has its own address, because each is active on a different input
+color:
+
+```python
+write('demo_1_color_3_to_4@12', [1.0 if color == 3 else 0 for color in input_color])
+write('demo_1_color_1_to_5@12', [1.0 if color == 1 else 0 for color in input_color])
+write('demo_1_color_2_to_6@12', [1.0 if color == 2 else 0 for color in input_color])
+```
+
+Before migration, each learned program becomes a function. The writes are kept. Every one is
+limited by the same `where` condition and scaled by the same `strength`. The first call uses
+`everywhere`, which is True at every token, and a strength of 1.0, so the function behaves
+exactly like the program it came from:
+
+```python
+def fn_7f50481aeba3(where, strength):
+    write('demo_1_color_3_to_4@12', [strength * (1.0 if color == 3 else 0) if here else 0 for color, here in zip(input_color, where)])
+    write('demo_1_color_1_to_5@12', [strength * (1.0 if color == 1 else 0) if here else 0 for color, here in zip(input_color, where)])
+    write('demo_1_color_2_to_6@12', [strength * (1.0 if color == 2 else 0) if here else 0 for color, here in zip(input_color, where)])
+fn_7f50481aeba3(everywhere, 1.0)
+```
+
+Demo 2 (2 becomes 6, 3 becomes 4, 8 becomes 9) gives a second function:
+
+```python
+def fn_b6d69f4dd59b(where, strength):
+    write('demo_2_color_2_to_6@12', [strength * (1.0 if color == 2 else 0) if here else 0 for color, here in zip(input_color, where)])
+    write('demo_2_color_3_to_4@12', [strength * (1.0 if color == 3 else 0) if here else 0 for color, here in zip(input_color, where)])
+    write('demo_2_color_8_to_9@12', [strength * (1.0 if color == 8 else 0) if here else 0 for color, here in zip(input_color, where)])
+fn_b6d69f4dd59b(everywhere, 1.0)
+```
+
+### Recombining two functions
+
+Calling both functions with `everywhere` collides: both write the cells with input color 2 and
+the cells with input color 3. Crossover gives the two calls conditions that cannot both hold.
+Here demo 2's function owns the cells with input color 8 and demo 1's function owns the rest:
+
+```python
+fn_7f50481aeba3([color != 8 for color in input_color], 1.0)
+fn_b6d69f4dd59b([color == 8 for color in input_color], 1.0)
+```
+
+The function bodies and names are unchanged, so the cached functions and their notes still
+apply. A later crossover adds to a call's condition. The call above, limited again to cells
+that do not have input color 2, becomes:
+
+```python
+fn_7f50481aeba3([color != 8 and color != 2 for color in input_color], 1.0)
+```
+
+Mutation changes one thing: one argument of one call, or one write inside one function.
+Moving demo 2's function from `everywhere` to the color-8 cells is one mutation:
+
+```python
+fn_b6d69f4dd59b([color == 8 for color in input_color], 1.0)
+```
+
+Halving its strength is another. Changing an argument leaves the function itself alone, so
+its name, its cache entry and its notes carry over:
+
+```python
+fn_b6d69f4dd59b([color == 8 for color in input_color], 0.5)
+```
+
+A condition can also come from the model's activations. The two calls below split the tokens
+by the sign of one read, so they cannot collide whatever the read turns out to be:
+
+```python
+fn_7f50481aeba3([value > 0 for value in read('demo_1_cell_1_1@6')], 1.0)
+fn_b6d69f4dd59b([value <= 0 for value in read('demo_1_cell_1_1@6')], 1.0)
+```
+
+### Parameters of any type
+
+The operators find a parameter by the type of what the call passes for it. The name and the
+position do not matter. This function was written with a number first, per-token amounts
+second and a condition last:
+
+```python
+def fn_1495877e8496(gain, signal, cells):
+    write('demo_1_color_3_to_4@12', [gain * amount if here else 0 for amount, here in zip(signal, cells)])
+fn_1495877e8496(2.0, read('demo_1_cell_1_1@6'), everywhere)
+```
+
+`mutate_conditions` changes `cells`, `mutate_numbers` scales `gain`, and a crossover puts its
+condition on `cells`. A function with no condition parameter can still be stacked with
+others. It is left out of the condition operators.
+
+What a parameter is for is recorded as a note. Any mutation or crossover reply from Qwen may
+carry one, naming the function and optionally one parameter. The prompt asks for a note only
+when the results make Qwen confident about what the function or parameter does. Notes are
+kept with the function in the cache, up to four per function, and shown to Qwen the next time
+that function is on the shortlist:
+
+```json
+{"parent": "p2", "index": 1, "replacement": "fn_b6d69f4dd59b([color == 8 for color in input_color], 0.5)",
+ "note": {"function": "fn_b6d69f4dd59b", "parameter": "strength", "text": "Half strength was enough on demo 3"}}
+```
+
+### What Qwen is asked
+
+Each held-out round builds a numbered list of conditions from the input colors in the puzzle,
+plus two read conditions from the earliest layer:
+
+```text
+0: the input cell has color 1  [color == 1 for color in input_color]
+1: the input cell does not have color 1  [color != 1 for color in input_color]
+...
+6: the input cell has color 8  [color == 8 for color in input_color]
+7: the input cell does not have color 8  [color != 8 for color in input_color]
+```
+
+Qwen sees each parent's numbered calls, the type each call passes for each parameter, its
+results on the visible demos, and this list. It replies with numbers. For a crossover it names two parents and gives each call a condition:
+
+```json
+{"parents": ["p1", "p2"], "calls": [["p1", 0, 7], ["p2", 0, 6]]}
+```
+
+For a mutation it names one parent, the statement number of a call, and the new condition:
+
+```json
+{"parent": "p2", "index": 1, "condition": 6}
+```
+
+The runner turns those numbers into the calls shown above, so the syntax always compiles. A
+reply whose calls would collide is recorded as an invalid proposal. Qwen may still replace one
+statement directly with `"replacement"`: a call with different arguments, or a function body.
+The deterministic operators in [function_search.py](telepathy/tasks/arc/function_search.py)
+draw from the same list. `mutate_conditions` moves one call to another condition,
+`mutate_numbers` scales one number argument, and `cross_conditions` pairs a call from each
+parent with a condition and its opposite.
+
 ## Lean
 
 Set `TELEPATHY_LEAN_ROOT` to a Lean checkout with Mathlib. A statement file
@@ -95,7 +280,9 @@ The trace records individual proposals and Lean feedback. View a saved trace wit
 
 `read(name)` returns standardized activation values for the current tokens.
 `write(name, amount)` adds a scalar or per-token value along that direction at
-its layer. By default, Lean identifies goal, binder, and subexpression spans.
+its layer. `everywhere` is True at every token and `in_reply` is True on reply
+tokens. On ARC, `input_color` is the input color at the output cell about to be
+written. By default, Lean identifies goal, binder, and subexpression spans.
 The extractor selects up to `max_spans` per theorem and uses that same set at
 every configured layer. One frozen Qwen prompt pass captures their activations,
 and the extractor contrasts each span with the rest of the statement. The saved labels describe

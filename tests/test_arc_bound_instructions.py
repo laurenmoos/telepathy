@@ -34,6 +34,31 @@ def test_initial_programs_cover_each_instruction_and_combine_cells():
     assert all("demo_2" not in source for source in programs)
 
 
+def test_color_directions_are_unbound_and_seed_one_write_per_input_color():
+    from telepathy.tasks.arc.bound_instructions import add_color_directions
+
+    bank, labels = {}, {}
+    pair = {"input": [[8, 5, 8]], "output": [[9, 1, 9]]}
+    deltas = {0: np.array([[1.0, 0.0], [0.0, 2.0], [3.0, 0.0]], dtype=np.float32)}
+    add_color_directions(bank, labels, 1, pair, [(0, 0), (0, 1), (0, 2)], deltas)
+    assert list(bank) == ["demo_1_color_8_to_9@0", "demo_1_color_5_to_1@0"]
+    layer, direction, mean, spread = bank["demo_1_color_8_to_9@0"]
+    assert (layer, direction.tolist(), mean, spread) == (0, [1.0, 0.0], 0.0, 2.0)
+    assert "2 output cell(s)" in labels["demo_1_color_8_to_9@0"]
+
+    bank["demo_2_color_8_to_9@0"] = bank["demo_1_color_8_to_9@0"]
+    programs = list(initial_cell_programs(bank, 1, (1.0,)))
+    assert len(programs) == 3 and all("demo_2" not in source for source in programs)
+    together = programs[-1]
+    assert together.count("write(") == 2
+    assert "if color == 8 else 0" in together and "if color == 5 else 0" in together
+    vector = VectorBatch([together], bank, 4.0, ban_overlapping_writes=True)
+    hook = vector.pass_([0], 0, 3, 0, 0, output_cells=[[(0, 0), (0, 1), (0, 2)]], input_colors=[[8, 5, 8]])
+    output = hook(0, mx.zeros((1, 3, 2)))
+    assert output.tolist() == [[[2.0, 0.0], [0.0, 2.0], [2.0, 0.0]]]
+    assert hook.finish(output, [{}]) == [(True, None)]
+
+
 def test_cache_scope_records_the_cell_extraction_limit(tmp_path):
     from telepathy.finetune.evolution import cache_scope
     from telepathy.finetune.evolution_config import resolve_pipeline

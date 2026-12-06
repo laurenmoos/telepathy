@@ -44,8 +44,21 @@ def expr(op, *args, boolean=False):
     return Expr(op, args, frozenset().union(*(arg.reads for arg in args)), boolean)
 
 
-def compile_program(code, table):
-    """Accept pure expressions and length-preserving list comprehensions. Never execute source."""
+PER_TOKEN = {"read", "in_reply", "reply_position", "input_color", "everywhere", "each"}
+
+
+def kind(value):
+    """Name the type of a compiled value: what a function argument turned out to be."""
+    if value.op in PER_TOKEN:
+        return "condition" if value.boolean else "amounts"
+    return "flag" if value.boolean else "number"
+
+
+def compile_program(code, table, calls=None):
+    """Accept pure expressions and length-preserving list comprehensions. Never execute source.
+
+    Pass a list as `calls` to also collect (line, function name, compiled arguments) per call.
+    """
     if len(code) > 4096:
         raise ValueError("steering program is too long")
     try:
@@ -54,7 +67,7 @@ def compile_program(code, table):
         raise ValueError(str(e)) from e
     if sum(1 for _ in ast.walk(tree)) > 1024:
         raise ValueError("steering program has too many operations")
-    interface = {"read", "write", "zip", "in_reply", "reply_position", "input_color"}
+    interface = {"read", "write", "zip", "in_reply", "reply_position", "input_color", "everywhere"}
     functions = {}
     for node in tree.body:
         if not isinstance(node, ast.FunctionDef):
@@ -117,6 +130,8 @@ def compile_program(code, table):
                 return Expr("reply_position", ())
             if node.id == "input_color":
                 return Expr("input_color", ())
+            if node.id == "everywhere":
+                return Expr("everywhere", (), boolean=True)
             if node.id in variables:
                 return variables[node.id]
         if isinstance(node, ast.ListComp) and len(node.generators) == 1:
@@ -133,7 +148,7 @@ def compile_program(code, table):
                         inputs = [vector(source, variables) for source in sources]
                         body = scalar(node.elt, variables | dict(zip(names, inputs)))
                         return expr("each", body, *inputs, boolean=body.boolean)
-        raise ValueError("use read, in_reply, reply_position, or a length-preserving list comprehension")
+        raise ValueError("use read, in_reply, everywhere, reply_position, or a length-preserving list comprehension")
 
     def value(node, variables):
         try:
@@ -163,6 +178,8 @@ def compile_program(code, table):
                     if len(params) != len(invocation.args):
                         raise ValueError("wrong number of arguments to steering function")
                     arguments = [value(arg, variables) for arg in invocation.args]
+                    if calls is not None:
+                        calls.append((statement.lineno, name, arguments))
                     used.add(name)
                     compile_statements(body, dict(zip(params, arguments, strict=True)), top_level=False)
                     continue
@@ -189,6 +206,86 @@ def compile_program(code, table):
     if code.strip() and not writes:
         raise ValueError("expected at least one write")
     return tuple(writes)
+
+
+UNKNOWN = object()
+STATIC_OPERATIONS = {
+    "add": operator.add, "sub": operator.sub, "mul": operator.mul, "neg": operator.neg,
+    "gt": operator.gt, "ge": operator.ge, "lt": operator.lt, "le": operator.le,
+    "eq": operator.eq, "ne": operator.ne, "not": operator.not_,
+}
+
+
+def static_value(value, color, in_reply):
+    """Work out an amount at one token from what is fixed before the forward pass.
+
+    `color` is the input color at the token's output cell (-1 when there is none). Activation
+    reads and reply positions depend on the pass, so anything built on them is UNKNOWN.
+    """
+    op, args = value.op, value.args
+    if op == "constant":
+        return args[0]
+    if op == "everywhere":
+        return True
+    if op == "in_reply":
+        return in_reply
+    if op == "input_color":
+        return float(color)
+    if op in ("read", "reply_position"):
+        return UNKNOWN
+    if op == "each":
+        return static_value(args[0], color, in_reply)
+    known = [static_value(arg, color, in_reply) for arg in args]
+    if op == "where":
+        condition, yes, no = known
+        if condition is UNKNOWN:
+            same = yes is not UNKNOWN and no is not UNKNOWN and yes == no
+            return yes if same else UNKNOWN
+        return yes if condition else no
+    decided = [item for item in known if item is not UNKNOWN]
+    if op == "and" and not all(decided):
+        return False
+    if op == "or" and any(decided):
+        return True
+    if op == "mul" and any(item == 0 for item in decided):
+        return 0.0
+    if len(decided) != len(known):
+        return UNKNOWN
+    if op in ("and", "or"):
+        return op == "and"
+    return STATIC_OPERATIONS[op](*known)
+
+
+def overlapping_writes(writes, table, colors=None):
+    """Find two writes that are certain to land on the same layer and token.
+
+    An address is a layer plus a token. A cell-bound direction only reaches the token before
+    its own output cell. The check uses input colors and constants only, so a pair it reports
+    would also be rejected by ban_overlapping_writes during the forward pass. Pairs that depend
+    on activation reads are left to that runtime check. Returns the two source lines, or None.
+    """
+    colors = range(-1, 10) if colors is None else colors
+
+    def site(name):
+        entry = table[name]
+        return entry[4] if len(entry) > 4 else None
+
+    for index, first in enumerate(writes):
+        for second in writes[index + 1:]:
+            if table[first.name][0] != table[second.name][0]:
+                continue
+            sites = site(first.name), site(second.name)
+            if None not in sites and sites[0] != sites[1]:
+                continue
+            bound = sites != (None, None)
+            for color in colors:
+                if color < 0 and bound:
+                    continue
+                in_reply = True if bound or color >= 0 else UNKNOWN
+                amounts = [static_value(write.amount, color, in_reply) for write in (first, second)]
+                if all(amount is not UNKNOWN and amount != 0 for amount in amounts):
+                    return first.line, second.line
+    return None
 
 
 class VectorBatch:
@@ -236,6 +333,7 @@ class VectorPass:
         self.mask = positions >= first
         self.in_reply = positions >= reply_from
         self.reply_position = positions - (reply_from - 1)
+        self.everywhere = mx.ones(length, dtype=mx.bool_)
         self.output_cells = output_cells
         self.input_colors = mx.array(input_colors) if input_colors is not None else None
         self.length = length
@@ -260,6 +358,8 @@ class VectorPass:
                 result = self.in_reply
             elif value.op == "reply_position":
                 result = self.reply_position
+            elif value.op == "everywhere":
+                result = self.everywhere
             elif value.op == "input_color":
                 result = self.input_colors[row] if self.input_colors is not None else -1
             elif value.op == "each":

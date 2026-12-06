@@ -243,7 +243,7 @@ class PuzzleStages:
         self.bank, self.labels = self.load_directions(tasks["held_out"]["train"])
         self.visible_folds = tasks["visible"]
         scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
-                     functions_version=2)
+                     functions_version=3)
         self.generalization_cache = ProgramCache(fields["cache_dir"] / "held-out", tasks["held_out"], scope)
 
     def load_directions(self, visible_demos):
@@ -252,6 +252,7 @@ class PuzzleStages:
         bank, labels = self.profile.call(
             "instruction_extraction", extract_cell_instructions, self.prover, visible_demos, self.cfg["layers"],
             self.cfg["max_cells_per_demo"], self.template,
+            color_directions=self.cfg.get("color_directions", False),
         )
         if len(bank) < 2:
             raise ValueError(f"{self.name}: too few usable directions in the visible demos")
@@ -438,7 +439,7 @@ def run_manifest(puzzles, fields, cfg, model):
     isolated_copy = prompts.pop("isolated_copy")
     # Existing traces already store this template in a separate manifest field.
     return dict(
-        curriculum_version=7, model=fields["model"], revision=fields["revision"],
+        curriculum_version=8, model=fields["model"], revision=fields["revision"],
         config=dict(cfg, prompts=prompts), isolated_prompt=isolated_copy,
         prover=ga.adapter_digest(prover_adapter), writer=ga.adapter_digest(writer_adapter),
         evaluator=ga.cache_scope(model, ga.adapter_digest(prover_adapter), cfg),

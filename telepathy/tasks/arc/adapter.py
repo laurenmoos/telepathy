@@ -9,7 +9,7 @@ NAME = "arc"
 
 
 def feature_version(_cfg):
-    return 5
+    return 6
 
 
 def evaluator_identity():
@@ -30,9 +30,11 @@ def load_puzzles(resolved_config):
 
 
 def configure(resolved_config, cfg, options):
-    fitness = resolved_config["fitness_scoring"]
+    fitness = dict(resolved_config["fitness_scoring"])
+    # Write-once: a layer and token takes at most one active write per program.
+    write_once = fitness.pop("write_once", False)
     cfg.update(staged_arc=True, staged_fitness=True, **fitness)
-    if options.get("ban_overlapping_writes"):
+    if write_once or options.get("ban_overlapping_writes"):
         cfg["ban_overlapping_writes"] = True
 
 

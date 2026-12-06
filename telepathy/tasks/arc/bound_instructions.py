@@ -1,4 +1,9 @@
-"""Extract write directions at individual ARC output cells."""
+"""Extract write directions at individual ARC output cells, and per color change.
+
+A cell direction is bound to one output cell: it says what to write and where. A color
+direction is the mean over every cell of one demo where input color A became output color B.
+It says only what to write. The program supplies where, with a condition on input_color.
+"""
 
 import json
 import re
@@ -8,6 +13,8 @@ import numpy as np
 from ...instructions.read import gather
 from ...instructions.table import prompt_view
 from .task import prompt_input
+
+COLOR_DIRECTION = re.compile(r"demo_(\d+)_color_(\d)_to_(\d)@")
 
 
 def next_output_cell(text, *, bare, include_grid=False):
@@ -42,7 +49,7 @@ def next_output_cell(text, *, bare, include_grid=False):
     return None
 
 
-def extract_cell_instructions(prover, visible_demos, layers, max_cells, template):
+def extract_cell_instructions(prover, visible_demos, layers, max_cells, template, *, color_directions=True):
     """Compare real demonstrations with identity demonstrations using the normal solver prompt."""
     bank, labels = {}, {}
     for demo, pair in enumerate(visible_demos, 1):
@@ -73,18 +80,59 @@ def extract_cell_instructions(prover, visible_demos, layers, max_cells, template
                 name = f"demo_{demo}_cell_{row + 1}_{col + 1}@{layer}"
                 bank[name] = (layer, (delta / norm).astype(np.float32), 0.0, norm, (row, col))
                 labels[name] = f"Demo {demo}, before output cell ({row + 1}, {col + 1})"
+        if color_directions:
+            add_color_directions(bank, labels, demo, pair, [cell for cell, _ in cells],
+                                 {layer: states[1][layer] - states[0][layer] for layer in layers})
     return bank, labels
 
 
+def add_color_directions(bank, labels, demo, pair, cells, deltas):
+    """Average the cell contrasts of one demo by color change, most cells first.
+
+    These directions are not bound to a cell, so a program can apply one to any cell it selects.
+    """
+    groups = {}
+    grid, target = pair["input"], pair["output"]
+    for index, (row, col) in enumerate(cells):
+        if row < len(grid) and col < len(grid[row]):
+            groups.setdefault((grid[row][col], target[row][col]), []).append(index)
+    for (before, after), members in sorted(groups.items(), key=lambda group: -len(group[1])):
+        for layer, delta in deltas.items():
+            mean = delta[members].mean(axis=0)
+            norm = float(np.linalg.norm(mean))
+            if not np.isfinite(norm) or norm <= 1e-6:
+                continue
+            name = f"demo_{demo}_color_{before}_to_{after}@{layer}"
+            bank[name] = (layer, (mean / norm).astype(np.float32), 0.0, norm)
+            labels[name] = (f"Demo {demo}, mean over {len(members)} output cell(s) "
+                            f"where input color {before} became {after}")
+
+
 def initial_cell_programs(bank, demo, strengths):
-    """Try each extracted instruction alone and the full set of cells at each layer."""
-    by_layer = {}
+    """Try each extracted instruction alone and the full set at each layer.
+
+    A set of cell directions writes one cell each. A set of color directions writes one input
+    color each. Either way every write in a set has its own address.
+    """
+    by_layer, by_color = {}, {}
     for name, feature in bank.items():
-        if name.startswith(f"demo_{demo}_"):
+        if not name.startswith(f"demo_{demo}_"):
+            continue
+        if len(feature) > 4:
             by_layer.setdefault(feature[0], []).append(name)
+        elif match := COLOR_DIRECTION.match(name):
+            # The first direction listed for an input color covers the most cells.
+            by_color.setdefault(feature[0], {}).setdefault(int(match[2]), name)
     for names in by_layer.values():
         for strength in strengths:
             writes = [f"write({name!r}, {strength})" for name in names]
+            yield from writes
+            if len(writes) > 1:
+                yield "\n".join(writes)
+    for names in by_color.values():
+        for strength in strengths:
+            writes = [f"write({name!r}, [{strength} if color == {before} else 0 for color in input_color])"
+                      for before, name in names.items()]
             yield from writes
             if len(writes) > 1:
                 yield "\n".join(writes)

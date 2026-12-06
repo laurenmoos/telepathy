@@ -16,6 +16,9 @@ tasks:
       log_genotype: true
       # A single optional writer proposal and note every fourth held-out round.
       function_writer_interval: 4
+      # Each layer and token takes at most one active write per program. Two functions
+      # share a program by taking conditions that never hold on the same token.
+      write_once: true
     instruction_extraction:
       implementation: demonstration_contrasts
       try_unused_instructions: true
@@ -23,6 +26,9 @@ tasks:
       layers: [6, 12, 18, 24, 27, 30]
       # Test each cell instruction by itself and combine writes at each layer.
       max_cells_per_demo: 64
+      # Also keep one direction per color change in a demo. These are not bound to a
+      # cell, so a condition on input_color decides where they are written.
+      color_directions: true
       initial_strengths: [0.5, 1.0, 2.0, -1.0]
 
 # How the shared search proposes and selects candidates.
