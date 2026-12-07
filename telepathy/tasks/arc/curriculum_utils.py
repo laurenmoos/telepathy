@@ -227,19 +227,15 @@ def exact_programs(record, population):
     return ga.survivors(individuals, exact, population, grid_first=True)
 
 
-def stalled(record, explore_rounds, limit):
-    """True when each of the last `limit` optimize rounds left the best cell score unchanged.
-
-    Explore rounds do not count: they look for new grids, not better ones. A limit of 0 never stops."""
-    rounds = record["generations"][explore_rounds + 1:]
-    if not limit or len(rounds) < limit:
-        return False
-    return all(_score(r["score_summary"]["best_cells"]) <= _score(r["score_summary"]["previous_best_cells"])
-               for r in rounds[-limit:])
-
-
-def _score(cells):
-    return -1 if cells is None else cells
+def flat_optimize_rounds(record):
+    """Count the latest optimize rounds in a row that did not raise the best cell score."""
+    count = 0
+    for generation in reversed(record["generations"]):
+        summary = generation.get("score_summary") or {}
+        if generation.get("phase") != "exploit" or summary.get("best_cells") != summary.get("previous_best_cells"):
+            break
+        count += 1
+    return count
 
 
 class PuzzleStages:
@@ -289,11 +285,13 @@ class PuzzleStages:
         self.state["function_cache"] = str(self.generalization_cache.functions)
         self.state["cached_functions"] = len(self.generalization_cache.read_functions())
 
-    def stop_early(self, record, explore_rounds, title):
+    def stop_early(self, title, record):
+        """Stop a search once enough optimize rounds in a row bring no gain in best cells."""
         limit = self.cfg.get("stop_after_flat_rounds", 0)
-        if not stalled(record, explore_rounds, limit):
+        flat = flat_optimize_rounds(record)
+        if not limit or flat < limit:
             return False
-        self.report(title, {"text": f"stopping: {limit} optimize rounds in a row without a better cell score"})
+        self.report(title, {"text": f"Stopping early · {flat} optimize rounds in a row with no gain in best cells"})
         return True
 
     def report(self, stage, summary):
@@ -369,8 +367,12 @@ class PuzzleStages:
         generation["score_summary"] = round_summary(problem, record, generation, explore_rounds)
         self.save()
         stage = problem.name.rsplit("/", 1)[-1]
-        title = "Held-out" if stage == "held-out" else "Demo " + stage.removeprefix("demo-")
-        self.report(title, generation["score_summary"])
+        if stage == "held-out":
+            # The held-out demo is the one after the visible demos.
+            title = f"Held-out · demo {len(problem.puzzle['train']) + 1}"
+        else:
+            title = "Learn · demo " + stage.removeprefix("demo-")
+        self.report(f"{title} · gen {number}", generation["score_summary"])
 
     def learn_patterns(self, isolated):
         explore_rounds = self.cfg["learn_explore_rounds"]
@@ -394,7 +396,7 @@ class PuzzleStages:
             while len(record["generations"]) <= self.fields["generations"]:
                 if len(record["generations"]) > explore_rounds and exact_programs(record, population):
                     break
-                if self.stop_early(record, explore_rounds, f"Demo {index}"):
+                if self.stop_early(f"Learn · demo {index}", record):
                     break
                 programs = tuple(initial_cell_programs(self.bank, index, self.cfg["initial_strengths"])) if not record["generations"] else ()
                 self.advance(problem, record, isolated_rollouts, explore_rounds=explore_rounds, seeds=programs)
@@ -433,7 +435,7 @@ class PuzzleStages:
             self.save()
 
         while len(record["generations"]) <= self.fields["generations"]:
-            if self.stop_early(record, self.cfg["held_out_explore_rounds"], "Held-out"):
+            if self.stop_early(f"Held-out · demo {len(task['train']) + 1}", record):
                 break
             self.advance(problem, record, generate, explore_rounds=self.cfg["held_out_explore_rounds"],
                          seeds=seeds[:self.cfg["population"]], generalizing=True)
