@@ -254,7 +254,9 @@ def make_crossover(ctx):
         # The writer's child uses one crossover slot even when it is invalid.
         remaining = None if budget is None else max(0, budget - len(children))
         a, b = entries[starter]["source"], entries[partner]["source"]
-        if _calls_functions(a) and _calls_functions(b):
+        # The function crossovers also take raw writes, so one function parent is enough.
+        # The conditional crossover reads plain write lines only.
+        if _calls_functions(a) or _calls_functions(b):
             candidates = interleave(cross_conditions(a, b, ctx.bank, rng, conditions), cross_calls(a, b, ctx.bank, rng))
             return children + _collect(ctx, candidates, "crossover", [starter, partner], remaining, seen, linked=True)
         cap = settings.get("conditional")

@@ -230,3 +230,14 @@ def test_an_invalid_writer_child_uses_a_crossover_slot():
     ctx = context(library, writer=FakeWriter("not json"))
     children = make_crossover(ctx)(record_at_generation(4, library), 5, Random(0))
     assert children[0].source is None and len(children) == 5
+
+
+def test_crossover_of_a_function_parent_and_an_instruction_parent_takes_calls_from_both():
+    library = library_with_one()
+    name, = library.functions
+    record = record_with([library.link(f"{name}(everywhere, 1.0)"), "write('b@0', 1.0)"], generations=3)
+    children = make_crossover(context(library))(record, 5, Random(0))
+    assert children
+    for child in children:
+        assert name in child.source and "b@0" in child.source
+        compile_program(child.source, library.bank(BANK))
