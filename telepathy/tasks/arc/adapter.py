@@ -50,8 +50,14 @@ def configure(resolved_config, cfg, options):
     regret = dict(resolved_config.get("regret", {}))
     if set(regret.get("search", ())) - {"instructions", "functions"}:
         raise ValueError("regret.search may list only instructions and functions")
-    if regret.get("derive", "none") not in ("write_color", "target_color", "none"):
-        raise ValueError("regret.derive must be write_color, target_color, or none")
+    if regret.get("derive", "none") not in ("fit", "write_color", "target_color", "none"):
+        raise ValueError("regret.derive must be fit, write_color, target_color, or none")
+    fit = regret.get("fit", {})
+    if set(fit) - {"layer", "strength", "programs", "steps"}:
+        raise ValueError("regret.fit takes only layer, strength, programs, and steps")
+    for key in ("programs", "steps"):
+        if key in fit and (type(fit[key]) is not int or fit[key] < 1):
+            raise ValueError(f"regret.fit.{key} must be a positive integer")
     if regret.get("derive") == "write_color" and not cfg.get("write_directions"):
         raise ValueError("regret.derive: write_color needs instruction_extraction.write_directions: true")
     if type(regret.get("proposals_per_round", 0)) is not int or regret.get("proposals_per_round", 0) < 0:

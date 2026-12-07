@@ -84,7 +84,12 @@ such as "(row *, col *, input 3) → 4".
 `tasks.arc.regret` is the backward pass. After each breeding round, the best
 program's wrong cells become needs, generalized the same way against the target.
 Regret proposes the best program plus an instruction or function whose named
-effect matches a need. If nothing matches, `derive: write_color` uses a seeded
+effect matches a need. If nothing matches, `derive: fit` fits a direction for the
+need under up to 16 programs from the stage's population, each running in the same
+pass (`telepathy/instructions/fit.py`). Gradient steps turn the direction so that,
+added to those programs, it raises the needed color on the need's cells and holds
+that color's chance on the other cells. Each need is fitted once per stage, and
+the result is saved beside the direction table. `derive: write_color` uses a seeded
 "write c" direction: the mean state just before the model writes c in the visible
 demos, minus the mean before other digits, read from the seeding passes
 (`instruction_extraction.write_directions`). `derive: target_color` instead averages

@@ -167,6 +167,14 @@ def color_names(missing, bank, rng, layers, stem):
     return derived
 
 
+def fitted_name(stage, need, layer):
+    def field(value):
+        return "x" if value is None else str(value)
+
+    return (f"fit_{stage}_r{field(need.row)}_c{field(need.col)}_i{field(need.input)}"
+            f"_to_{need.output}@{layer}")
+
+
 def target_color_directions(bank, visible_demos):
     """For each layer and output color, average the contrasts of demo cells with that output.
 
@@ -197,7 +205,7 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
     """Child programs: the best program plus one write or call aimed at a need.
 
     Matched instructions and functions come first, best coverage first. Then each need in
-    `derived` (need -> direction name and a note for the log) gets that direction at a random strength. A child
+    `derived` (need -> direction name, a note for the log, and optionally a strength) gets that direction at a random strength. A child
     that does not compile, overlaps another write under write-once, or was already
     evaluated is skipped.
     """
@@ -224,8 +232,8 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
         return f"{next(iter(function_definitions(key)))} ({covered} cells)"
 
     plans = [(need, key, label(key, covered)) for need, key, _, covered in found]
-    for need, (name, note) in derived.items():
-        key = (name, rng.choice(strengths))
+    for need, (name, note, *fixed) in derived.items():
+        key = (name, fixed[0] if fixed else rng.choice(strengths))
         plans.append((need, key, f"{name} at {key[1]} ({note})"))
     result, seen = [], set(known)
     for need, key, via in plans:

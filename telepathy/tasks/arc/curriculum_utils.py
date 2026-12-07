@@ -5,6 +5,10 @@ from functools import partial
 import hashlib
 import json
 import random
+import re
+import time
+
+import numpy as np
 
 from .bound_instructions import extract_cell_instructions, initial_cell_programs
 from .functions import function_definitions, promote_function
@@ -290,6 +294,13 @@ class PuzzleStages:
             derived, labels = regret.target_color_directions(self.bank, tasks["held_out"]["train"])
             self.bank.update(derived)
             self.labels.update(labels)
+        # Fitted regret directions live beside the table, so a resumed run can compile programs that use them.
+        self.fitted_path = path.parent / f"{name}-fitted-directions.npz"
+        self.fitted_bank, self.fitted_labels, self.fit_cache = {}, {}, {}
+        if self.fitted_path.exists():
+            self.fitted_bank, self.fitted_labels = load_table(self.fitted_path, with_labels=True)
+            self.bank.update(self.fitted_bank)
+            self.labels.update(self.fitted_labels)
         self.visible_folds = tasks["visible"]
         scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
                      functions_version=3)
@@ -400,7 +411,12 @@ class PuzzleStages:
         unmatched = [need for need in missing if need not in {item[0] for item in found}]
         derive = settings.get("derive", "none")
         stems = {"write_color": "write", "target_color": "to_color"}
-        derived = regret.color_names(unmatched, self.bank, rng, cfg["layers"], stems[derive]) if derive in stems else {}
+        if derive == "fit":
+            derived = self.fitted(problem, record, unmatched[:limit], settings.get("fit", {}))
+        elif derive in stems:
+            derived = regret.color_names(unmatched, self.bank, rng, cfg["layers"], stems[derive])
+        else:
+            derived = {}
         children = regret.children(
             entries[best]["source"], best, found, derived, self.bank, rng, limit, strengths=strengths,
             colors=[-1, *sorted({cell for row in pair["input"] for cell in row})],
@@ -414,6 +430,94 @@ class PuzzleStages:
             self.report(f"{title} · gen {len(record['generations'])} · Regret", {"text": (
                 f"{wrong} wrong cells · needs {' | '.join(map(regret.describe, missing[:3]))} · proposed {proposed}")})
         return children
+
+    def fitted(self, problem, record, needs, settings):
+        """A fitted direction per need, cached by stage and need.
+
+        The direction is fitted under up to `programs` programs from this stage's population,
+        spread over the grids they wrote: it should raise the needed color on the need's cells
+        and leave that color's chance on the other cells where each program alone put it.
+        """
+        found = {}
+        for need in needs:
+            key = (problem.name, need)
+            if key not in self.fit_cache:
+                self.fit_cache[key] = self.profile.call("regret_fit", self.fit_need, problem, record, need, settings)
+            if self.fit_cache[key] is not None:
+                found[need] = self.fit_cache[key]
+        return found
+
+    def fit_need(self, problem, record, need, settings):
+        from ...instructions import fit
+        from ...finetune.rollout import CAP
+        from ...programs.vector import VectorBatch
+
+        layer, strength = settings.get("layer", 27), settings.get("strength", 4.0)
+        tok = self.prover.tok
+        grid = problem.puzzle["test"][0]["output"]
+        text = json.dumps(grid, separators=(",", ":"))
+        encoded = tok(text, return_offsets_mapping=True, add_special_tokens=False)
+        offsets = {tuple(span): i for i, span in enumerate(encoded["offset_mapping"])}
+        digits = [offsets.get(match.span()) for match in re.finditer(r"[0-9]", text)]
+        color = tok.encode(str(need.output), add_special_tokens=False)
+        if None in digits or len(color) != 1:
+            return None
+        prefix = [] if problem.bare_output else tok.encode('{"outputs":[\n', add_special_tokens=False)
+        prompt = list(problem.ids) + prefix
+        target = list(encoded["input_ids"])
+        sequence = prompt + target[:-1]
+        reply_from = len(problem.ids)
+        contexts = [(None, -1)] * (reply_from - 1)
+        contexts += [problem.output_context(tok.decode(sequence[reply_from:end]))
+                     for end in range(reply_from, len(sequence) + 1)]
+        cells = [site for site, _ in contexts]
+        colors = [value for _, value in contexts]
+        width = len(grid[0])
+        wanted = {row * width + col for row, col, *_ in need.cover}
+        promote = [digits[i] for i in sorted(wanted)]
+        hold = [digits[i] for i in range(len(digits)) if i not in wanted]
+        where = [i >= problem.first and (need.input is None or colors[i] == need.input) for i in range(len(sequence))]
+
+        entries = record["individuals"]
+        by_grid = {}
+        for key in ga.survivors(entries, entries, len(entries), grid_first=True):
+            by_grid.setdefault(entries[key]["result"].get("state"), []).append(entries[key]["source"])
+        programs, depth = [], 0
+        while len(programs) < settings.get("programs", 16) and any(depth < len(group) for group in by_grid.values()):
+            programs += [group[depth] for group in by_grid.values() if depth < len(group)]
+            depth += 1
+        programs = list(dict.fromkeys(programs))[:settings.get("programs", 16)]
+        if not programs:
+            return None
+        batch = self.cfg["batch_size"]
+        batches = [programs[i:i + batch] for i in range(0, len(programs), batch)]
+
+        def hook_for(sources):
+            vector = VectorBatch(sources, self.bank, CAP, None)
+            return vector.pass_(list(range(len(sources))), 0, len(sequence), problem.first, reply_from,
+                                output_cells=[cells] * len(sources), input_colors=[colors] * len(sources))
+
+        output_from = len(prompt) - 1
+        states = fit.states_at(self.prover.model, batches, hook_for, sequence, layer,
+                               [output_from + i for i in promote + hold])
+        start = states[:, :len(promote)].mean(axis=(0, 1)) - states[:, len(promote):].mean(axis=(0, 1))
+        norm = float(np.linalg.norm(start))
+        if not np.isfinite(norm) or norm <= 1e-6:
+            return None
+        began = time.time()
+        unit, history = fit.fit_direction(
+            self.prover.model, batches, hook_for, sequence, output_from, where, layer, strength * norm, start,
+            promote=promote, hold=hold, token=color[0], steps=settings.get("steps", 12))
+        stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
+        name = regret.fitted_name(stage, need, layer)
+        self.fitted_bank[name] = (layer, unit, 0.0, norm)
+        self.fitted_labels[name] = f"Fitted for {regret.describe(need)} under {len(programs)} programs"
+        self.bank[name], self.labels[name] = self.fitted_bank[name], self.fitted_labels[name]
+        save_table(self.fitted_bank, self.fitted_path, labels=self.fitted_labels)
+        self.report(f"{self.stage_title(problem)} · Regret fit", {"text": (
+            f"{regret.describe(need)} · {len(programs)} programs · objective {history[0]:.2f} → {history[-1]:.2f}"
+            f" · {time.time() - began:.0f}s")})
+        return name, f"fitted under {len(programs)} programs", strength
 
     def label_regret(self, problem, record, generation):
         """Give each evaluated regret child its achieved label and a verdict, and log them."""
