@@ -138,7 +138,7 @@ def promote_function(source, bank=None):
     tree.body = [node for node in tree.body if not isinstance(node, ast.FunctionDef)]
     booleans = {op.line: op.amount.boolean for op in compile_program(source, bank)} if bank else {}
     kinds = call_kinds(source, bank) if bank else {}
-    taken = identifiers(tree) | {name for node in definitions for name in identifiers(node)}
+    taken = identifiers(tree)
     where, strength, here, value = (fresh(taken, stem) for stem in ("where", "strength", "here", "amount"))
     for statement in tree.body:
         if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
