@@ -167,12 +167,12 @@ def color_names(missing, bank, rng, layers, stem):
     return derived
 
 
-def fitted_name(stage, need, layer):
+def fitted_name(stage, need, layer, site):
     def field(value):
         return "x" if value is None else str(value)
 
     return (f"fit_{stage}_r{field(need.row)}_c{field(need.col)}_i{field(need.input)}"
-            f"_to_{need.output}@{layer}")
+            f"_to_{need.output}_cell_{site[0] + 1}_{site[1] + 1}@{layer}")
 
 
 def target_color_directions(bank, visible_demos):
@@ -217,6 +217,9 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
         return "everywhere" if need.input is None else f"[color == {need.input} for color in input_color]"
 
     def addition(need, key):
+        if isinstance(key, tuple) and isinstance(key[0], tuple):
+            # Several cell-bound entries for one need: one write each.
+            return "\n".join(f"write({name!r}, {key[1]})" for name in key[0])
         if isinstance(key, tuple):
             name, strength = key
             statement = f"write({name!r}, {strength})"
@@ -228,6 +231,8 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
         return "\n".join([*(item["source"] for item in definitions.values()), line])
 
     def label(key, covered):
+        if isinstance(key, tuple) and isinstance(key[0], tuple):
+            return f"{key[0][0]} and {len(key[0]) - 1} more at {key[1]}"
         if isinstance(key, tuple):
             return f"{key[0]} at {key[1]} ({covered} cells)"
         return f"{next(iter(function_definitions(key)))} ({covered} cells)"
@@ -235,7 +240,7 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
     plans = [(need, key, label(key, covered)) for need, key, _, covered in found]
     for need, (name, note, *fixed) in derived.items():
         key = (name, fixed[0] if fixed else rng.choice(strengths))
-        plans.append((need, key, f"{name} at {key[1]} ({note})"))
+        plans.append((need, key, f"{label(key, len(need.cover)).rsplit(' (', 1)[0]} ({note})"))
     result, seen = [], set(known)
     for need, key, via in plans:
         if len(result) == limit:
@@ -249,7 +254,7 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
             continue
         seen.add(source)
         details = dict(need=describe(need), need_cells=sorted(map(list, need.cover)), via=via)
-        if isinstance(key, tuple):
+        if isinstance(key, tuple) and isinstance(key[0], str):
             details["instruction"] = list(key)
         result.append(dict(source=source, parents=[best_key], details=details))
     return result

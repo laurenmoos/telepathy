@@ -436,8 +436,9 @@ class PuzzleStages:
         """A fitted direction per need, cached by stage and need.
 
         The direction is fitted under up to `programs` programs from this stage's population,
-        spread over the grids they wrote: it should raise the needed color on the need's cells
-        and leave that color's chance on the other cells where each program alone put it.
+        spread over the grids they wrote. It is added only at the need's own cells: it should
+        raise the needed output there and leave that output's chance on the other cells where
+        each program alone put it.
         """
         found = {}
         for need in needs:
@@ -477,7 +478,9 @@ class PuzzleStages:
         wanted = {row * width + col for row, col, *_ in need.cover}
         promote = [digits[i] for i in sorted(wanted)]
         hold = [digits[i] for i in range(len(digits)) if i not in wanted]
-        where = [i >= problem.first and (need.input is None or colors[i] == need.input) for i in range(len(sequence))]
+        # The push goes only to the need's own cells, so nothing here depends on how the need is described.
+        sites = sorted({(row, col) for row, col, *_ in need.cover})
+        where = [i >= problem.first and cells[i] in set(sites) for i in range(len(sequence))]
 
         entries = record["individuals"]
         by_grid = {}
@@ -510,15 +513,20 @@ class PuzzleStages:
             self.prover.model, batches, hook_for, sequence, output_from, where, layer, strength * norm, start,
             promote=promote, hold=hold, token=color[0], steps=settings.get("steps", 12))
         stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
-        name = regret.fitted_name(stage, need, layer)
-        self.fitted_bank[name] = (layer, unit, 0.0, norm)
-        self.fitted_labels[name] = f"Fitted for {regret.describe(need)} under {len(programs)} programs"
-        self.bank[name], self.labels[name] = self.fitted_bank[name], self.fitted_labels[name]
+        # One cell-bound entry per needed cell, all sharing the fitted direction.
+        names = []
+        for site in sites:
+            name = regret.fitted_name(stage, need, layer, site)
+            self.fitted_bank[name] = (layer, unit, 0.0, norm, site)
+            self.fitted_labels[name] = (f"Fitted for {regret.describe(need)} under {len(programs)} programs, "
+                                        f"at output cell ({site[0] + 1}, {site[1] + 1})")
+            self.bank[name], self.labels[name] = self.fitted_bank[name], self.fitted_labels[name]
+            names.append(name)
         save_table(self.fitted_bank, self.fitted_path, labels=self.fitted_labels)
         self.report(f"{self.stage_title(problem)} · Regret fit", {"text": (
             f"{regret.describe(need)} · {len(programs)} programs · objective {history[0]:.2f} → {history[-1]:.2f}"
             f" · {time.time() - began:.0f}s")})
-        return name, f"fitted under {len(programs)} programs", strength
+        return tuple(names), f"fitted under {len(programs)} programs", strength
 
     def label_regret(self, problem, record, generation):
         """Give each evaluated regret child its achieved label and a verdict, and log them."""

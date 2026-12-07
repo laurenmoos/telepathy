@@ -46,8 +46,9 @@ tasks:
     # needs. Regret proposes the best program plus a write or call whose named effect matches
     # a need. A need that nothing matches gets a direction toward its color:
     #   fit: fitted by gradient steps under programs from this stage's population, so it adds
-    #     to them: it raises the needed color on the need's cells and holds that color's chance
-    #     on the other cells. One fit per need per stage, cached and saved with the table.
+    #     to them. It is written only at the need's own cells: it raises the needed output there
+    #     and holds that output's chance on the other cells. One fit per need per stage, cached
+    #     and saved with the table.
     #   write_color: the seeded "write c" direction (needs write_directions above). No call.
     #   target_color: the mean extraction contrast of demo cells with the needed color. No call.
     # Its proposals replace mutations, so the number of evaluations per round does not change.

@@ -89,3 +89,20 @@ def test_write_directions_compare_states_before_one_digit_with_states_before_oth
     assert layer == 6 and np.allclose(direction * norm, [1.0, -1.0])
     assert np.allclose(bank["write_7@6"][1] * bank["write_7@6"][3], [-1.0, 1.0])
     assert labels["write_5@6"].startswith("Before writing 5, minus before other digits, over 2 and 1")
+
+
+def test_a_fitted_need_becomes_one_unconditioned_write_per_cell():
+    direction = np.ones(2, dtype=np.float32)
+    bank = {"a@1": (1, direction, 0.0, 1.0),
+            "fit_cell_1_2@0": (0, direction, 0.0, 1.0, (0, 1)),
+            "fit_cell_2_2@0": (0, direction, 0.0, 1.0, (1, 1))}
+    need = regret.Claim(None, 1, 1, 5, frozenset({(0, 1, 1, 5), (1, 1, 1, 5)}))
+    derived = {need: (("fit_cell_1_2@0", "fit_cell_2_2@0"), "fitted under 4 programs", 4.0)}
+    child, = regret.children("write('a@1', 0.5)", "p1", [], derived, bank, Random(0), 2,
+                             strengths=[1.0], colors=[-1, 1], write_once=True, known=set(),
+                             site_colors={(0, 1): 1, (1, 1): 1})
+    assert "write('fit_cell_1_2@0', 4.0)" in child["source"]
+    assert "write('fit_cell_2_2@0', 4.0)" in child["source"]
+    assert "input_color" not in child["source"]
+    assert child["details"]["via"] == "fit_cell_1_2@0 and 1 more at 4.0 (fitted under 4 programs)"
+    assert "instruction" not in child["details"]
