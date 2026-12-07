@@ -11,6 +11,7 @@ from telepathy.tasks.arc.curriculum_utils import IsolatedCopyProblem, is_identit
 from telepathy.tasks.arc.eval_stage import finalists, practice
 from telepathy.tasks.arc.fitness import genotype_summary
 from telepathy.tasks.arc.library import Function, Library
+from telepathy.tasks.arc.regret import fitted_name
 from telepathy.tasks.arc.reporting import round_summary
 from telepathy.tasks.arc.task import grade
 
@@ -40,6 +41,7 @@ class FakeRunner:
         self.init_bank = {f"demo_{demo}_cell_1_1@6": (6, None, 0, 1, (0, 0)) for demo in range(1, self.held_out)}
         self.fitted = {}                    # run key -> (bank, labels) of directions fitted in that run
         self.calls = []
+        self.reports = []
         self.evaluate_calls = Counter()
         self.batches = Counter()            # run key -> evaluated batches
         self.sources = {}                   # run key -> every source evaluated in that run
@@ -51,7 +53,7 @@ class FakeRunner:
         pass
 
     def report(self, stage, summary):
-        pass
+        self.reports.append((stage, summary["text"]))
 
     def fitted_for(self, run):
         return self.fitted.setdefault(tuple(run), ({}, {}))
@@ -77,8 +79,8 @@ class FakeRunner:
             bank = self.bank(library, run)
             entries = []
             for source in sources:
-                # As the compiler would: every written direction must be in this run's bank.
-                assert set(re.findall(r"write\('([^']+)'", source)) <= set(bank), source
+                # As the compiler would: every direction read or written must be in this run's bank.
+                assert set(re.findall(r"(?:read|write)\('([^']+)'", source)) <= set(bank), source
                 self.sources.setdefault(run, []).append(source)
                 gain = len(source) / 10
                 entries.append(dict(
@@ -92,7 +94,7 @@ class FakeRunner:
 
     def fit_need(self, run, record, need, settings):
         bank, labels = self.fitted_for(run)
-        name = f"fit_run{'_'.join(map(str, run))}_{len(bank)}@6"
+        name = fitted_name(f"run{'_'.join(map(str, run))}_{len(bank)}", need, 6, (0, 0))
         bank[name], labels[name] = (6, None, 0, 1, (0, 0)), f"fitted in run {run}"
         return (name,), "fitted", 1.0
 
@@ -210,14 +212,36 @@ def test_a_direction_fitted_in_one_run_reaches_another_only_through_the_library(
     carried = {name for function in library.functions.values() for name in function.directions}
     assert carried and carried <= set(runner.fitted[(1,)][0])
     for key, sources in runner.sources.items():
-        written = {name for source in sources for name in re.findall(r"write\('([^']+)'", source)}
-        from_run_1 = {name for name in written if re.fullmatch(r"fit_run1_\d+@6", name)}
+        written = {name for source in sources for name in re.findall(r"(?:read|write)\('([^']+)'", source)}
+        from_run_1 = {name for name in written if re.match(r"fit_run1_\d+_r", name)}
         if key == (1,):
             continue
         if key[0] != 1:
             assert not from_run_1, key            # runs (2,) and (2, 3) never see run (1,)'s fits
         else:
             assert from_run_1 <= carried, key     # runs (1, 2) and (1, 3) see them only through the library
+    # Probe labels a fitted direction in a later generation of the run that fitted it.
+    labelled = {key.rsplit("@", 1)[0] for record in runner.trace["problems"] for key in record["labels"]}
+    assert labelled & set(runner.fitted[(1,)][0])
+
+
+def test_a_survivor_that_fails_to_promote_is_skipped_and_reported(monkeypatch):
+    from telepathy.tasks.arc import curriculum
+
+    real, failed = curriculum.promote, []
+
+    def promote(source, library, bank, *, learned_on):
+        if not failed:
+            failed.append(source)
+            raise ValueError("steering program is too long")
+        return real(source, library, bank, learned_on=learned_on)
+
+    monkeypatch.setattr(curriculum, "promote", promote)
+    puzzle = puzzle_with(3)
+    runner, state = FakeRunner(puzzle), {}
+    run(puzzle, runner, state)
+    assert "final_evaluation" in state and state["runs"]["1"]["library"]["functions"]
+    assert any("steering program is too long" in text for _, text in runner.reports)
 
 
 def function(name, learned_on, gains):

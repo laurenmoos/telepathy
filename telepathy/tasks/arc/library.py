@@ -143,10 +143,11 @@ def promote(source, library, bank, *, learned_on):
     compile_program(linked, bank, calls)
     arguments = next(arguments for _, name, arguments in calls if name == final)
     names = [argument.arg for argument in definition.args.args]
-    writes = {node.args[0].value for node in ast.walk(definition)
-              if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "write"
+    # Every direction the body reads or writes, so the function compiles wherever the library goes.
+    used = {node.args[0].value for node in ast.walk(definition)
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in ("read", "write")
               and node.args and isinstance(node.args[0], ast.Constant)}
-    needed = {name: tuple(bank[name]) for name in sorted(writes) if name in bank}
+    needed = {name: tuple(bank[name]) for name in sorted(used) if name in bank}
     return Function(
         name=version(definition), definition=ast.unparse(definition),
         parameters=list(zip(names, map(kind, arguments), strict=True)),

@@ -72,3 +72,10 @@ def test_a_fitted_direction_survives_a_json_round_trip():
     layer, restored, mean, norm, site = Library.from_json(json.loads(text)).functions["fn_a"].directions["d"]
     assert (layer, mean, norm, site) == (27, 0.0, 2.0, (0, 1))
     assert restored.dtype == np.float32 and restored.tolist() == unit.tolist()
+
+
+def test_promote_carries_the_directions_a_function_reads_as_well_as_writes():
+    bank = {"a@0": (0, None, 0.0, 1.0, (0, 0)), "b@0": (0, None, 0.0, 1.0, (0, 0)), "c@0": (0, None, 0.0, 1.0, (0, 0))}
+    source = "gate = [value <= 0.5 for value in read('b@0')]\nwrite('a@0', [1.0 if flag else 0 for flag in gate])"
+    function = promote(source, Library({}), bank, learned_on=1)
+    assert set(function.directions) == {"a@0", "b@0"}

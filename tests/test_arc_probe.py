@@ -95,3 +95,17 @@ def test_color_direction_seed_gets_a_key_and_probe_builds_the_same_program():
     built = {c.details["probe_key"]: c.source for c in probe(empty, None, random.Random(0))}
     for child in single:
         assert built[child.details["probe_key"]] == child.source
+
+
+def test_least_known_lists_a_fitted_direction_by_its_real_name():
+    from telepathy.tasks.arc.regret import Claim, fitted_name, is_fitted_name
+
+    need = Claim(0, 0, None, 5, frozenset({(0, 0, 1, 5)}))
+    fitted = fitted_name("run1_3", need, 6, (0, 1))
+    assert is_fitted_name(fitted)
+    assert not is_fitted_name("demo_1_cell_1_1@6") and not is_fitted_name("fn_abc")
+    bank = dict(BANK, **{fitted: (6, None, 0, 1, (0, 1)), "demo_2_cell_1_1@6": (6, None, 0, 1, (0, 0))})
+    names = {name for name, _ in least_known({}, bank, Library({}), demo=1)}
+    assert fitted in names and "demo_2_cell_1_1@6" not in names
+    # A fitted direction the run's bank does not hold is never probed.
+    assert fitted not in {name for name, _ in least_known({}, BANK, Library({}), demo=1)}

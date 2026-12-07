@@ -78,7 +78,9 @@ def least_known(record, bank, library, demo, strengths=(1.0,)):
     labels = record.get("labels", {})
     items = []
     for name in bank:
-        if name.startswith(f"demo_{demo}_") or "fitted" in name:
+        # The run's own demo's directions, and the fitted directions in the run's bank: its own fits
+        # and those its library carries.
+        if name.startswith(f"demo_{demo}_") or regret.is_fitted_name(name):
             for strength in strengths:
                 key = f"{name}@{float(strength)}"
                 items.append((key in labels, len(_strengths_tried(labels, name)),

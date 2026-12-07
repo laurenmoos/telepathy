@@ -146,7 +146,11 @@ def promote_survivors(key, record, puzzle, runner, library, layout, cfg):
         entry = record["individuals"][name]
         if entry.get("error") or not entry.get("write_lines"):
             continue
-        function = promote(entry["source"], library, bank, learned_on=demo)
+        try:
+            function = promote(entry["source"], library, bank, learned_on=demo)
+        except (ValueError, SyntaxError) as error:
+            runner.report(f"Run {key_text(key)}", {"text": f"survivor {name} not promoted: {error}"})
+            continue
         if function.name in kept.functions or function.name in library.functions:
             continue
         function.gains[demo] = entry["own"]["gain"]

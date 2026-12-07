@@ -167,6 +167,14 @@ def color_names(missing, bank, rng, layers, stem):
     return derived
 
 
+FITTED_NAME = re.compile(r"fit_\w+?_r(\d+|x)_c(\d+|x)_i(\d+|x)_to_\d+_cell_\d+_\d+@\d+")
+
+
+def is_fitted_name(name):
+    """True for a name that `fitted_name` makes."""
+    return FITTED_NAME.fullmatch(name) is not None
+
+
 def fitted_name(stage, need, layer, site):
     def field(value):
         return "x" if value is None else str(value)
