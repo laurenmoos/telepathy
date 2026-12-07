@@ -80,3 +80,18 @@ def test_make_probe_adds_least_known_to_the_best_survivor_and_skips_overlap():
     two_at_one_site = {"demo_1_a@6": (6, None, 0, 1, (0, 0)), "demo_1_b@6": (6, None, 0, 1, (0, 0))}
     children = make_probe(two_at_one_site, Library({}), 1, [1.0], [[0]])(same, 2, random.Random(0))
     assert [c.source for c in children] == ["write('demo_1_a@6', 1.0)", "write('demo_1_b@6', 1.0)"]
+
+
+COLORS = {"demo_1_color_3_to_4@12": (12, None, 0, 1), "demo_1_color_5_to_6@12": (12, None, 0, 1)}
+
+
+def test_color_direction_seed_gets_a_key_and_probe_builds_the_same_program():
+    seeds = seed_children(COLORS, 1, [1], Library({}))
+    single = [c for c in seeds if "\n" not in c.source]
+    assert [c.details["probe_key"] for c in single] == ["demo_1_color_3_to_4@12@1.0", "demo_1_color_5_to_6@12@1.0"][:len(single)]
+    assert all(c.details.get("probe_key") for c in single) and single
+    probe = make_probe(COLORS, Library({}), 1, [1], [[0]], write_once=False)
+    empty = {"labels": {}, "baseline": {}, "individuals": {}, "generations": []}
+    built = {c.details["probe_key"]: c.source for c in probe(empty, None, random.Random(0))}
+    for child in single:
+        assert built[child.details["probe_key"]] == child.source
