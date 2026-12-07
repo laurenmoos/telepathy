@@ -58,3 +58,17 @@ def test_promoted_call_gets_the_condition_and_scaled_number_and_kinds():
     lib.add(outer)
     wrapper = promote(f"{outer.name}(everywhere, 1.0)", lib, BANK, learned_on=3)
     assert wrapper.parameters == outer.parameters and wrapper.calls == [outer.name]
+
+
+def test_a_fitted_direction_survives_a_json_round_trip():
+    import json
+
+    import numpy as np
+
+    unit = np.array([0.5, -1.0], dtype=np.float32)
+    function = Function("fn_a", "def fn_a(where, strength):\n    write('d', strength)", [], [], 1,
+                        directions={"d": (27, unit, 0.0, 2.0, (0, 1))}, direction_labels={"d": "fitted"})
+    text = json.dumps(Library({"fn_a": function}).to_json(), allow_nan=False)
+    layer, restored, mean, norm, site = Library.from_json(json.loads(text)).functions["fn_a"].directions["d"]
+    assert (layer, mean, norm, site) == (27, 0.0, 2.0, (0, 1))
+    assert restored.dtype == np.float32 and restored.tolist() == unit.tolist()

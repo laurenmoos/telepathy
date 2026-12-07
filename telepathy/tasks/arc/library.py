@@ -8,8 +8,24 @@ caches see one self-contained string. The writer model sees `Library.describe` l
 import ast
 from dataclasses import dataclass, field
 
+import numpy as np
+
 from ...programs.vector import compile_program, kind
 from .functions import promote_function, version
+
+
+def direction_to_json(value):
+    """A bank entry (layer, unit, mean, norm, *sites) as JSON: the unit vector becomes a list."""
+    return [item.tolist() if isinstance(item, np.ndarray) else list(item) if isinstance(item, tuple) else item
+            for item in value]
+
+
+def direction_from_json(value):
+    """The inverse of direction_to_json: the unit vector is float32 again and each site a tuple."""
+    items = list(value)
+    if len(items) > 1 and isinstance(items[1], list):
+        items[1] = np.asarray(items[1], dtype=np.float32)
+    return tuple(tuple(item) if index > 3 and isinstance(item, list) else item for index, item in enumerate(items))
 
 
 @dataclass
@@ -30,7 +46,7 @@ class Function:
             name=self.name, definition=self.definition, parameters=[list(p) for p in self.parameters],
             calls=list(self.calls), learned_on=self.learned_on, labels=list(self.labels),
             gains={str(demo): gain for demo, gain in self.gains.items()}, exact=list(self.exact),
-            directions={key: list(value) for key, value in self.directions.items()},
+            directions={key: direction_to_json(value) for key, value in self.directions.items()},
             direction_labels=dict(self.direction_labels))
 
     @classmethod
@@ -39,7 +55,7 @@ class Function:
             name=data["name"], definition=data["definition"], parameters=[tuple(p) for p in data["parameters"]],
             calls=list(data["calls"]), learned_on=data["learned_on"], labels=list(data["labels"]),
             gains={int(demo): gain for demo, gain in data["gains"].items()}, exact=list(data["exact"]),
-            directions={key: tuple(value) for key, value in data["directions"].items()},
+            directions={key: direction_from_json(value) for key, value in data["directions"].items()},
             direction_labels=dict(data["direction_labels"]))
 
 
