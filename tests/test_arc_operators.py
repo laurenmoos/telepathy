@@ -193,3 +193,40 @@ def test_function_views_read_the_library():
     shortlist = json.loads(writer.prompts[0].split("\n", 1)[0])["shortlist"]
     assert shortlist[0]["function_tests"] == {name: {"learned_on": 1, "exact_on": [], "gains": {"1": 12.0}}}
     assert shortlist[0]["effects"] == {name: ["(row *, col *, input 3) → 4 · 6 cells"]}
+
+
+def test_regret_proposes_a_function_whose_label_is_the_only_match():
+    library = library_with_one()
+    name, = library.functions
+    claim = regret.Claim(None, None, 3, 4, frozenset({(0, 0, 3, 4)}))
+    record = record_with(["write('a@0', 0.5)"], labels={name: [{"claims": [regret.claim_json(claim)], "context": None}]})
+    ctx = context(library, bank=regret_bank(), cfg=settings(derive="none"))
+    children = make_regret(ctx)(record, 2, Random(0))
+    assert len(children) == 1 and children[0].details["via"] == f"{name} (1 cells)"
+    assert f"{name}([color == 3 for color in input_color], 1.0)" in children[0].source
+    assert compile_program(children[0].source, ctx.bank)
+    # With functions left out of the search, nothing matches.
+    ctx.cfg["run"]["breed"]["regret"]["search"] = ["instructions"]
+    assert make_regret(ctx)(record, 2, Random(0)) == []
+
+
+def test_writer_sees_no_body_of_a_function_outside_the_library():
+    from telepathy.tasks.arc.functions import function_definitions, promote_function
+
+    writer = FakeWriter("{}")
+    library = library_with_one()
+    own = promote_function("write('b@0', 1.0)")
+    own_name, = function_definitions(own)
+    name, = library.functions
+    record = record_with([own, library.link(f"{name}(everywhere, 1.0)")], generations=4)
+    make_crossover(context(library, writer=writer))(record, 5, Random(0))
+    prompt = writer.prompts[0]
+    assert "def " not in prompt and "write(" not in prompt
+    assert f"{own_name}(where: condition, strength: number) · not in library" in prompt
+
+
+def test_an_invalid_writer_child_uses_a_crossover_slot():
+    library = library_with_one()
+    ctx = context(library, writer=FakeWriter("not json"))
+    children = make_crossover(ctx)(record_at_generation(4, library), 5, Random(0))
+    assert children[0].source is None and len(children) == 5

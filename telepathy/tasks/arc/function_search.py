@@ -9,11 +9,10 @@ from itertools import product, zip_longest
 import json
 
 from .functions import (
-    EVERYWHERE, call_kinds, conditions_for, crossover, input_colors, mutation,
+    EVERYWHERE, call_kinds, conditions_for, crossover, function_definitions, input_colors, mutation,
     parse_operation_reply, read_operation, restrict, statement_choices,
 )
 from .introspection import shortlist_views
-from .library import called_names
 from ...programs.vector import call, compile_program, overlapping_writes
 
 # The views the writer sees when the config does not list them.
@@ -166,23 +165,53 @@ def read_selected_operation(reply, operation, shortlist, bank, conditions=()):
     return selected, read_operation(response, operation, sources, bank, conditions)
 
 
-def without_library(source, library):
-    """The source with every `def` of a library function removed: only calls, writes and new functions stay."""
+def without_definitions(source):
+    """The source with every `def` removed: only top-level calls and writes stay."""
     tree = ast.parse(source)
-    tree.body = [node for node in tree.body
-                 if not (isinstance(node, ast.FunctionDef) and node.name in library.functions)]
+    tree.body = [node for node in tree.body if not isinstance(node, ast.FunctionDef)]
     return ast.unparse(tree)
+
+
+def function_lines(sources, library, bank=None):
+    """One line per function the sources call at top level, with no body.
+
+    A library function gets its `Library.describe` line. Any other function gets its name,
+    its parameters with kinds, and "not in library".
+    """
+    lines = {}
+    for source in sources:
+        definitions = function_definitions(source)
+        try:
+            kinds = call_kinds(source, bank) if bank else {}
+        except ValueError:
+            kinds = {}
+        for node in ast.parse(source).body:
+            if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
+                    and isinstance(node.value.func, ast.Name)):
+                continue
+            name = node.value.func.id
+            if name in lines:
+                continue
+            if name in library.functions:
+                lines[name] = library.describe(name)
+            elif name in definitions:
+                parameters = definitions[name]["parameters"]
+                found = kinds.get(node.lineno)
+                signature = ", ".join(f"{parameter}: {found[i]}" if found and i < len(found) else parameter
+                                      for i, parameter in enumerate(parameters))
+                lines[name] = f"{name}({signature}) · not in library"
+    return list(lines.values())
 
 
 def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback, conditions=(), bank=None,
                      library=None):
     """Ask the writer for one operation over the shortlist.
 
-    With `library`, the writer sees no library function bodies: each parent is shown without
-    them, and each library function the parents call is shown as its `Library.describe` line.
+    With `library`, the writer sees no function bodies: each parent is shown without its
+    `def`s, and each function it calls is shown as one line from `function_lines`.
     """
     def shown(source):
-        return source if library is None else without_library(source, library)
+        return source if library is None else without_definitions(source)
 
     choices = []
     for key, parent in shortlist.items():
@@ -208,10 +237,7 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
         "visible_examples_and_query": json.loads(cfg.get("function_statement", "{}")),
     }
     if library is not None:
-        called = dict.fromkeys(name for parent in shortlist.values()
-                               for name in called_names(ast.parse(shown(parent["source"])))
-                               if name in library.functions)
-        context["functions"] = [library.describe(name) for name in called]
+        context["functions"] = function_lines([parent["source"] for parent in shortlist.values()], library, bank)
     numbered = "\n".join(f"{i}: {condition['label']}  {condition['text']}"
                          for i, condition in enumerate(conditions))
     prompt = cfg["prompts"][f"function_{operation}"].format(

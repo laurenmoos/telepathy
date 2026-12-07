@@ -121,6 +121,26 @@ def instruction_labels(record, bank):
     return {key: claims for key, claims in named.items() if claims}
 
 
+def function_labels(record, library):
+    """The probe labels of library functions as {linked call source: [Claim]}.
+
+    The key is a program that calls the function once, which `regret.children` takes as a match.
+    """
+    named = {}
+    for key, items in record.get("labels", {}).items():
+        if key not in library.functions:
+            continue
+        claims = []
+        for item in items:
+            for value in item["claims"]:
+                claim = regret.claim_from_json(value)
+                if claim not in claims:
+                    claims.append(claim)
+        if claims:
+            named[library.link(f"{key}(everywhere, 1.0)")] = claims
+    return named
+
+
 def make_regret(ctx):
     """Children that add one write aimed at what the best survivor got wrong."""
 
@@ -135,8 +155,9 @@ def make_regret(ctx):
             return []
         general = ctx.cfg.get("annotation", {}).get("generalize", "least_general") == "least_general"
         search = settings.get("search", ())
-        # Library functions keep their labels as text, not claims, so only instructions can match a need.
         named = instruction_labels(record, ctx.bank) if "instructions" in search else {}
+        if "functions" in search:
+            named.update(function_labels(record, ctx.library))
         missing = regret.needs(ctx.pair["input"], ctx.pair["output"],
                                regret.grid_of(entries[best]["result"]["state"]), generalizing=general)
         found = regret.ranked_matches(missing, named)
@@ -232,7 +253,8 @@ def make_crossover(ctx):
                 seen.add(child.source)
         if partner is None:
             return children
-        remaining = None if budget is None else max(0, budget - sum(child.source is not None for child in children))
+        # The writer's child uses one crossover slot even when it is invalid.
+        remaining = None if budget is None else max(0, budget - len(children))
         a, b = entries[starter]["source"], entries[partner]["source"]
         if _calls_functions(a) and _calls_functions(b):
             candidates = interleave(cross_conditions(a, b, ctx.bank, rng, conditions), cross_calls(a, b, ctx.bank, rng))
