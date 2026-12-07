@@ -158,6 +158,8 @@ def compile_program(code, table, calls=None):
 
     writes = []
 
+    active = []
+
     def compile_statements(statements, variables, *, top_level):
         for statement in statements:
             if top_level and isinstance(statement, ast.FunctionDef):
@@ -171,17 +173,23 @@ def compile_program(code, table, calls=None):
                 continue
             if isinstance(statement, ast.Expr) and isinstance(statement.value, ast.Call):
                 invocation = statement.value
-                if (top_level and isinstance(invocation.func, ast.Name)
+                if (isinstance(invocation.func, ast.Name)
                         and invocation.func.id in functions and not invocation.keywords):
                     name = invocation.func.id
                     params, body = functions[name]
                     if len(params) != len(invocation.args):
                         raise ValueError("wrong number of arguments to steering function")
                     arguments = [value(arg, variables) for arg in invocation.args]
-                    if calls is not None:
+                    if name in active:
+                        raise ValueError("steering functions cannot call themselves")
+                    if len(active) >= 4:
+                        raise ValueError("steering functions nest too deeply")
+                    if calls is not None and top_level:
                         calls.append((statement.lineno, name, arguments))
                     used.add(name)
+                    active.append(name)
                     compile_statements(body, dict(zip(params, arguments, strict=True)), top_level=False)
+                    active.pop()
                     continue
                 if call(invocation, "write", 2):
                     name_node, amount_node = invocation.args
@@ -198,7 +206,7 @@ def compile_program(code, table, calls=None):
                     if len(writes) > 256:
                         raise ValueError("steering program expands to too many writes")
                     continue
-            raise ValueError("only feature assignments, write calls, and top-level steering function calls are supported")
+            raise ValueError("only feature assignments, write calls, and steering function calls are supported")
 
     compile_statements(tree.body, {}, top_level=True)
     if functions.keys() - used:

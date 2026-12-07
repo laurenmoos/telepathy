@@ -519,3 +519,11 @@ def test_every_read_and_write_pays_the_instruction_cost():
     # A body that helps 3 other demos pays a quarter of its cost.
     assert instruction_count(reused, {"f": 3}) == 2.5
     assert instruction_cost({name: None for name in range(216)}) == pytest.approx(5.375, abs=1e-3)
+
+
+def test_a_nested_call_costs_one_inside_the_body():
+    from telepathy.finetune.evolution import instruction_count
+    nested = ("def fn_inner(x):\n    write('a@6', x)\n"
+              "def fn_outer(x):\n    fn_inner(x)\n    write('b@6', x)\nfn_outer(1.0)")
+    assert instruction_count(nested) == 4          # inner body 1 + outer body 2 + top call 1
+    assert instruction_count(nested, {"fn_outer": 1}) == 3

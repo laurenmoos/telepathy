@@ -49,7 +49,7 @@ def instruction_count(source, reuse=None):
     """Count the instructions a program pays for.
 
     Each read, write, or function call written outside a function body counts 1. A function
-    body counts its reads and writes once, divided by 1 plus the number of other demos the
+    body counts its reads, writes, and calls to other functions once, divided by 1 plus the number of other demos the
     function helps (from `reuse`), so a function that generalizes costs less. This is the
     library cost in DreamCoder: reuse spreads the cost of a body.
     """
@@ -64,7 +64,7 @@ def instruction_count(source, reuse=None):
     total = 0.0
     for node in tree.body:
         if isinstance(node, ast.FunctionDef):
-            total += calls(node, {"read", "write"}) / (1 + reuse.get(node.name, 0))
+            total += calls(node, {"read", "write"} | defined) / (1 + reuse.get(node.name, 0))
         else:
             total += calls(node, {"read", "write"} | defined)
     return total

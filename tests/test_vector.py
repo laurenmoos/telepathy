@@ -84,3 +84,20 @@ def test_conditional_crossover_selects_the_correct_parent_at_each_token():
     turn = batch.pass_([0], start=0, length=2, first=0, reply_from=0)
     result = turn(1, turn(0, x))
     assert np.array(result) == pytest.approx(np.array([[[4., 0.], [-1., 3.]]]))
+
+
+BANK = {"a@0": (0,), "b@0": (0,)}
+
+
+def test_a_function_can_call_another_function():
+    code = ("def fn_inner(where, strength):\n    write('a@0', [strength if here else 0 for here in where])\n"
+            "def fn_outer(where, strength):\n    fn_inner(where, strength)\n    write('b@0', strength)\n"
+            "fn_outer(everywhere, 1.0)")
+    assert [op.name for op in vector.compile_program(code, BANK)] == ["a@0", "b@0"]
+
+
+def test_a_call_cycle_is_rejected():
+    code = ("def fn_one(x):\n    fn_two(x)\n    write('a@0', x)\n"
+            "def fn_two(x):\n    fn_one(x)\nfn_one(1.0)")
+    with pytest.raises(ValueError, match="cannot call themselves"):
+        vector.compile_program(code, BANK)
