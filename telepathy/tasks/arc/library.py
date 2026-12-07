@@ -121,11 +121,11 @@ def promote(source, library, bank, *, learned_on):
     """Turn a linked survivor into a Function that holds only its own `def`."""
     linked = promote_function(library.link(source), bank)
     tree = ast.parse(linked)
-    own = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name not in library.functions]
-    definition = own[-1]
+    final = tree.body[-1].value.func.id
+    definition = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == final)
     calls = []
     compile_program(linked, bank, calls)
-    arguments = calls[-1][2]
+    arguments = next(arguments for _, name, arguments in calls if name == final)
     names = [argument.arg for argument in definition.args.args]
     writes = {node.args[0].value for node in ast.walk(definition)
               if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "write"

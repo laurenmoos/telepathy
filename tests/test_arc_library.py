@@ -40,3 +40,21 @@ def test_describe_shows_no_body():
 def test_library_round_trips_through_json():
     lib, _ = library_with_one()
     assert Library.from_json(lib.to_json()).to_json() == lib.to_json()
+
+
+def test_promoting_a_program_that_matches_a_library_function_finds_it():
+    lib, fn = library_with_one()
+    again = promote("write('a@0', 1.0)", lib, BANK, learned_on=3)
+    assert again.name == fn.name and again.definition == fn.definition and again.calls == []
+
+
+def test_promoted_call_gets_the_condition_and_scaled_number_and_kinds():
+    lib, fn = library_with_one()
+    outer = promote(f"{fn.name}([c == 3 for c in input_color], 2.0)", lib, BANK, learned_on=2)
+    assert outer.calls == [fn.name]
+    assert outer.parameters == [("where", "condition"), ("strength", "number")]
+    assert "strength * 2.0" in outer.definition
+    assert "[c == 3 for c in input_color]" in outer.definition and "where" in outer.definition.split("\n")[1]
+    lib.add(outer)
+    wrapper = promote(f"{outer.name}(everywhere, 1.0)", lib, BANK, learned_on=3)
+    assert wrapper.parameters == outer.parameters and wrapper.calls == [outer.name]
