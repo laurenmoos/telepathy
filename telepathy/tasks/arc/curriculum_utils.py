@@ -10,7 +10,7 @@ from .bound_instructions import extract_cell_instructions, initial_cell_programs
 from .functions import function_definitions, promote_function
 from .function_search import breed_functions
 from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
-from .profiling import ArcProfile
+from .profiling import ArcProfile, TimedWriter
 from .reporting import best_cells, comparison_summary, migration_summary, round_summary
 from ...instructions.table import load_table, prompt_view, save_table
 from ...finetune.program_cache import ProgramCache
@@ -227,6 +227,21 @@ def exact_programs(record, population):
     return ga.survivors(individuals, exact, population, grid_first=True)
 
 
+def stalled(record, explore_rounds, limit):
+    """True when each of the last `limit` optimize rounds left the best cell score unchanged.
+
+    Explore rounds do not count: they look for new grids, not better ones. A limit of 0 never stops."""
+    rounds = record["generations"][explore_rounds + 1:]
+    if not limit or len(rounds) < limit:
+        return False
+    return all(_score(r["score_summary"]["best_cells"]) <= _score(r["score_summary"]["previous_best_cells"])
+               for r in rounds[-limit:])
+
+
+def _score(cells):
+    return -1 if cells is None else cells
+
+
 class PuzzleStages:
     """Bind one puzzle's stage operations to its models, directions, and trace."""
 
@@ -273,6 +288,13 @@ class PuzzleStages:
         self.generalization_cache.publish_functions(definitions, notes)
         self.state["function_cache"] = str(self.generalization_cache.functions)
         self.state["cached_functions"] = len(self.generalization_cache.read_functions())
+
+    def stop_early(self, record, explore_rounds, title):
+        limit = self.cfg.get("stop_after_flat_rounds", 0)
+        if not stalled(record, explore_rounds, limit):
+            return False
+        self.report(title, {"text": f"stopping: {limit} optimize rounds in a row without a better cell score"})
+        return True
 
     def report(self, stage, summary):
         log(f"{self.name} · {stage} · {summary['text']}")
@@ -372,6 +394,8 @@ class PuzzleStages:
             while len(record["generations"]) <= self.fields["generations"]:
                 if len(record["generations"]) > explore_rounds and exact_programs(record, population):
                     break
+                if self.stop_early(record, explore_rounds, f"Demo {index}"):
+                    break
                 programs = tuple(initial_cell_programs(self.bank, index, self.cfg["initial_strengths"])) if not record["generations"] else ()
                 self.advance(problem, record, isolated_rollouts, explore_rounds=explore_rounds, seeds=programs)
             exact = exact_programs(record, population)
@@ -409,6 +433,8 @@ class PuzzleStages:
             self.save()
 
         while len(record["generations"]) <= self.fields["generations"]:
+            if self.stop_early(record, self.cfg["held_out_explore_rounds"], "Held-out"):
+                break
             self.advance(problem, record, generate, explore_rounds=self.cfg["held_out_explore_rounds"],
                          seeds=seeds[:self.cfg["population"]], generalizing=True)
         cache = self.generalization_cache
@@ -498,7 +524,7 @@ def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
                 state.pop("waiting_for_isolated_solves", None)
             state["generation_budget"] = fields["generations"]
             save()
-            puzzle = PuzzleStages(name, stages, state, prover, writer, fields, cfg, trace, path, save,
+            puzzle = PuzzleStages(name, stages, state, prover, TimedWriter(writer, profile), fields, cfg, trace, path, save,
                                   mx.random.seed, profile)
             results[name] = run_curriculum(
                 stages, state, puzzle.learn_patterns, puzzle.evaluate, puzzle.evolve_held_out, save, report=puzzle.report,

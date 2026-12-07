@@ -94,6 +94,31 @@ def grade(reply, problem, *, demonstration_credit=False, measure_cells=False):
     return result
 
 
+_JSON = json.JSONDecoder()
+FENCE = "```"
+
+
+def reply_settled(text):
+    """True when more tokens cannot change how `grade` reads this reply.
+
+    `grade` parses the whole reply as one JSON value, and the decoder cuts the reply at a code
+    fence. So a reply is settled once it starts with something other than JSON, or once its JSON
+    value is complete and is followed by text that is neither whitespace nor the start of a fence.
+    A complete value followed only by whitespace is not settled: the next token could still spoil it.
+    """
+    text = text.lstrip()
+    if not text:
+        return False
+    if text[0] not in "[{":
+        return True
+    try:
+        _, end = _JSON.raw_decode(text)
+    except ValueError:
+        return False
+    rest = text[end:].strip()
+    return bool(rest) and not FENCE.startswith(rest[:len(FENCE)])
+
+
 def attempt(live, problem, template, tokens):
     messages = [{"role": "user", "content": template.format(statement=prompt_input(problem))}]
     reply = live.generate(messages, max_tokens=tokens, temperature=0.0, think=False)
@@ -131,6 +156,9 @@ class SteeringProblem:
     @staticmethod
     def parse_reply(text):
         return text.strip()
+
+    def reply_settled(self, reply):
+        return reply_settled(self.prefix + reply)
 
     def verify(self, rows, *, verdict_cache=None):
         for row in rows:

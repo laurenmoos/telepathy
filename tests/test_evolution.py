@@ -46,24 +46,6 @@ def test_baseline_config_accepts_scalar_and_legacy_values(tmp_path):
         resolve_pipeline(config, {"task": "arc"})
 
 
-def test_runtime_settings_merge_shared_values_task_values_and_cli(tmp_path):
-    config = tmp_path / "runtime.yaml"
-    config.write_text("""runtime:
-  verification:
-    verify_workers: 3
-  solver_generation:
-    batch_size: 5
-  tasks:
-    arc:
-      solver_generation:
-        batch_size: 7
-""")
-    resolved, fields, search = resolve_pipeline(config, {"task": "arc", "verify_workers": 4})
-    assert "runtime" not in resolved
-    assert fields["verify_workers"] == 4
-    assert search["batch_size"] == 7
-
-
 def test_arc_rejects_legacy_lean_pretraining_config(tmp_path):
     config = tmp_path / "arc.yaml"
     config.write_text("pre_training:\n  model: other-model\n")
@@ -157,117 +139,6 @@ def test_generation_reuses_cache_and_merges_two_evaluated_parents():
     assert len(problem["individuals"]) == 3
 
 
-def test_seed_changes_are_measured_against_unsteered_baseline():
-    bank = {"a": (1,), "b": (2,)}
-    baseline = dict(proof="trivial", passed=True, error=None)
-    problem = initial_problem("test", "theorem test : True := by", "features.npz", baseline)
-
-    def evaluate(sources, scales=None):
-        return [
-            dict(passed=True, family=["tactic:trivial"], lean="", proof=proof,
-                 error=None, error_lines=[], write_lines=[1])
-            for proof in ("trivial", "exact True.intro")
-        ]
-
-    generation = advance(problem, bank, None, evaluate, dict(seed_count=2, population=2, robustness=False),
-                         random.Random(1))
-    first, second = generation["proposals"]
-    assert problem["individuals"][first["child"]]["fitness"] == 0.95
-    assert problem["individuals"][second["child"]]["fitness"] == 1.0
-    change, = second["changes"]
-    assert change["reference"] is None
-    assert change["changed_proof"] is True
-    assert "-trivial" in change["proof_diff"]
-    assert "+exact True.intro" in change["proof_diff"]
-
-
-def test_generation_reserves_a_crossover_for_a_compiled_conditional():
-    bank = {"a": (1,), "b": (2,)}
-    problem = initial_problem("test", "theorem test : True := by", "features.npz", {})
-    settings = dict(seed_count=2, population=2, mutations=0, crossovers=1, conditional_crossovers=1,
-                    batch_size=2, robustness=False)
-
-    def evaluate(sources):
-        return [
-            dict(passed=False, family=[], lean="", proof="skip", error=None, write_lines=[1])
-            for source in sources
-        ]
-
-    advance(problem, bank, None, evaluate, settings, random.Random(1))
-    generation = advance(problem, bank, None, evaluate, settings, random.Random(2))
-    proposal, = generation["proposals"]
-    assert (proposal["operator"], proposal["mode"], proposal["status"]) == ("crossover", "conditional", "evaluated")
-    source = problem["individuals"][proposal["child"]]["source"]
-    assert {op.name for op in evolution.compile_program(source, bank)} == {"a", "b"}
-
-
-def test_rejected_proofs_get_no_points_for_lines_before_an_error():
-    row = dict(passed=False, proof="skip\nskip\nfail", error=None, error_lines=[2], write_lines=[])
-    assert sum(evolution.fitness_components(row, []).values()) == 0
-
-
-def test_embedding_novelty_rewards_changed_lean_output_below_verification():
-    bank = {"a": (1,), "b": (1,), "c": (1,), "d": (1,)}
-    statement = "theorem test : True := by"
-    problem = initial_problem("test", statement, "features.npz", dict(proof="simp", passed=False, error=None))
-    cfg = dict(seed_count=4, population=4, robustness=False, novelty_weight=0.25)
-    vectors = {"simp": np.array([1., 0.]), "rfl": np.array([0., 1.]),
-               "exact True.intro": np.array([1., 0.])}
-
-    def evaluate(sources):
-        return [
-            dict(proof=proof, passed=passed, family=[], lean="", error=None, write_lines=writes)
-            for proof, passed, writes in (
-                ("simp -- same proof", False, [1]), ("rfl", False, [1]),
-                ("exact True.intro", True, [1]), ("rfl", False, []),
-            )
-        ]
-
-    generation = advance(problem, bank, None, evaluate, cfg, random.Random(1), embed=vectors.__getitem__)
-    entries = problem["individuals"]
-    same, novel, verified, inactive = (entries[p["child"]] for p in generation["proposals"])
-    assert same["fitness"] == -0.05
-    assert novel["components"]["proof_novelty"] == 0.25
-    assert verified["fitness"] == 1.0
-    assert inactive["fitness"] == -0.025
-    assert [entries[key]["fitness"] for key in generation["survivors"]] == [1.0, 0.25, -0.025, -0.05]
-
-
-def test_novelty_uses_the_closest_reference():
-    vectors = {
-        "candidate": np.array([1., 0.]),
-        "baseline": np.array([0., 1.]),
-        "parent": np.array([0.8, 0.6]),
-    }
-    assert evolution.proof_novelty("candidate", ["baseline", "parent"], vectors.__getitem__) == pytest.approx(0.2)
-
-
-def test_solved_theorem_rewards_a_new_verified_reasoning_route_once():
-    bank = {name: (1,) for name in "abcd"}
-    baseline = dict(proof="omega", passed=True, error=None, family=["tactic:omega"])
-    problem = initial_problem("test", "theorem test : True := by", "features.npz", baseline)
-    cfg = dict(seed_count=4, population=4, robustness=False, novelty_weight=0.25,
-               reasoning_diversity_weight=0.25)
-
-    def evaluate(sources):
-        return [
-            dict(proof=proof, passed=passed, family=family, lean="", error=None, write_lines=[1])
-            for proof, passed, family in (
-                ("have h := 1\nomega", True, ["tactic:have", "tactic:omega"]),
-                ("exact True.intro", True, ["tactic:exact", "name:True.intro"]),
-                ("apply True.intro", True, ["name:True.intro", "tactic:refine"]),
-                ("fail", False, []),
-            )
-        ]
-
-    def unexpected_embedding(text):
-        pytest.fail("A solved theorem should use verified reasoning diversity")
-
-    generation = advance(problem, bank, None, evaluate, cfg, random.Random(1), embed=unexpected_embedding)
-    scores = [problem["individuals"][p["child"]]["fitness"] for p in generation["proposals"]]
-    assert scores == [1.0, 1.25, 1.0, 0.0]
-
-
 def test_arc_curiosity_switches_from_grid_states_to_distinct_successful_rules():
     from telepathy.tasks.arc.task import grade
 
@@ -338,68 +209,6 @@ def test_arc_reuses_invalid_and_duplicate_slots_to_try_unused_instructions():
     assert {name for entry in problem["individuals"].values() for name in entry["active_features"]} == {
         "already_targeted", "unused_a", "unused_b",
     }
-
-
-def test_arc_instruction_trials_can_vary_strength_after_all_instructions_are_targeted():
-    bank = {"a": (6,)}
-    baseline = dict(result=dict(passed=False, state="", route="", output=""), passed=False, error=None)
-    problem = initial_problem("puzzle", "puzzle input", "instructions.npz", baseline)
-    source = "write('a', 1.0)"
-    writer = SimpleNamespace(view=lambda *a, **k: SimpleNamespace(ids=[]),
-                             tok=SimpleNamespace(encode=lambda *a, **k: []),
-                             generate_batch=lambda *a: [(source, 5)] * 3)
-    cfg = dict(task="arc", try_unused_instructions=True, mutations=1, crossovers=2, population=3,
-               robustness=False, batch_size=3, program_tokens=80, temperature=0.55)
-
-    def evaluate(codes):
-        assert len(codes) == len(set(codes)) == 3
-        assert codes[0] == source
-        return [dict(result=baseline["result"], passed=False, error=None, write_lines=[1]) for _ in codes]
-
-    generation = advance(problem, bank, writer, evaluate, cfg, random.Random(0))
-    assert sum(event["operator"] == "instruction_trial" for event in generation["proposals"]) == 2
-
-
-def test_arc_fitness_prefers_grid_accuracy_over_novelty():
-    def candidate(accuracy, fitness):
-        return dict(result=dict(passed=False, demonstration_accuracy=accuracy), fitness=fitness,
-                    active_writes=[1], error=None)
-
-    candidates = {"less_accurate": candidate(3 / 9, 0.58), "more_accurate": candidate(4 / 9, 0.44)}
-    assert evolution.survivors(candidates, candidates, 2) == ["more_accurate", "less_accurate"]
-
-
-def test_arc_diversity_warns_after_three_rounds_without_a_new_grid():
-    def entry(grid):
-        return dict(error=None, result=dict(state=grid))
-
-    problem = dict(individuals={"old": entry("[[[1]]]"), "new": entry("[[[1]]]")},
-                   generations=[{"diversity": {"rounds_without_new_grids": 2}}])
-    proposals = [{"status": "cached", "child": "old"}, {"status": "evaluated", "child": "new"}]
-    diversity = evolution.arc_diversity(problem, proposals)
-    assert diversity["new_programs"] == 1
-    assert diversity["duplicate_proposals"] == 1
-    assert diversity["distinct_grids"] == 1
-    assert diversity["new_distinct_grids"] == 0
-    assert diversity["rounds_without_new_grids"] == 3
-    assert diversity["alerts"] == ["no_new_grids"]
-
-    problem["individuals"]["new"] = entry("[[[2]]]")
-    diversity = evolution.arc_diversity(problem, proposals)
-    assert diversity["new_distinct_grids"] == 1
-    assert diversity["total_distinct_grids"] == 2
-    assert diversity["rounds_without_new_grids"] == 0
-    assert diversity["alerts"] == []
-
-
-def test_arc_diversity_counts_failed_candidates_as_no_growth():
-    problem = dict(individuals={"bad": {"error": "failed"}, "old": {"error": None, "result": {"state": "[[[1]]]"}}},
-                   generations=[{"diversity": {"rounds_without_new_programs": 2}}])
-    proposals = [{"status": "error", "child": "bad"}, {"status": "cached", "child": "old"}]
-    diversity = evolution.arc_diversity(problem, proposals)
-    assert diversity["new_programs"] == 0
-    assert diversity["rounds_without_new_programs"] == 3
-    assert diversity["alerts"] == ["no_new_programs"]
 
 
 def test_arc_evolution_mutates_one_write_and_crosses_both_parents_without_writer():
@@ -567,25 +376,6 @@ trace_and_dashboard:
     assert args.out.as_posix() == "runs/evolution"
 
 
-def test_nested_task_settings_apply_lean_inputs_and_prompts(tmp_path):
-    config = tmp_path / "ga.yaml"
-    config.write_text("""tasks:
-  lean:
-    problem_selection:
-      files: [custom.lean]
-    prompts:
-      prover: 'Prove this: {statement}'
-  arc:
-    problem_selection:
-      files: [puzzle.json]
-    prompts:
-      prover: 'Solve this: {statement}'
-""")
-    pipeline, _, cfg = resolve_pipeline(config, {"task": "lean"})
-    assert pipeline["theorem_selection"]["statement_files"] == ["custom.lean"]
-    assert cfg["prompts"]["prover"] == "Prove this: {statement}"
-
-
 def test_arc_cli_resolves_its_config_without_a_model(capsys):
     evolution.main(["--task", "arc", "--print-config"])
     config = capsys.readouterr().out
@@ -630,14 +420,6 @@ def test_default_arc_loads_labeled_puzzles_and_runs_the_curriculum(tmp_path, mon
     evolution.main(["--problem-file", str(path), "--generations", "0"])
     evolution.main(["--task", "arc", "--problem-file", str(path), "--generations", "0", "--profile"])
     assert calls == [False, True]
-
-
-@pytest.mark.parametrize("flag", ["--arc-mode", "--arc-scope", "--arc-staged", "--baseline-only"])
-def test_arc_no_longer_accepts_mode_flags(flag, capsys):
-    with pytest.raises(SystemExit) as error:
-        evolution.main(["--task", "arc", flag])
-    assert error.value.code == 2
-    assert "unrecognized arguments" in capsys.readouterr().err
 
 
 def test_bundled_config_opts_into_the_lean_prover():

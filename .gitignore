@@ -13,3 +13,5 @@ cache/
 .venv
 /lean/
 data/
+build/
+*.egg-info/

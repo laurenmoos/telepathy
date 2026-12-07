@@ -60,6 +60,8 @@ def generate_rollouts(prover, problem, codes, bank, limit, batch, vectorized=Fal
             options["steering_scales"] = list(steering_scales[offset:offset + batch]) + [1.0] * padding
         if any(len(feature) > 4 for feature in bank.values()):
             options["output_context"] = problem.output_context
+        if hasattr(problem, "reply_settled"):
+            options["settled"] = problem.reply_settled
         outputs = generate_many(prover, problem.ids, wave, bank, problem.first, limit, cap=CAP, audits=audits,
                                 capture_tokens=record_tokens, **options)
         for code, audit, (proof, errors, stats) in zip(wave[:count], audits[:count], outputs[:count], strict=True):

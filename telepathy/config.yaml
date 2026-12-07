@@ -10,6 +10,9 @@ tasks:
       # These are breeding rounds after seeding; generation zero does not count.
       learn_explore_rounds: 2
       held_out_explore_rounds: 2
+      # End a stage after this many optimize rounds in a row with no better cell score
+      # (0 runs every generation). In past runs no stage improved after its first program round.
+      stop_after_flat_rounds: 4
       # Exploit: prioritize exact grid equality, then cell accuracy.
       # Migration: keep programs that transfer to different visible demos.
       # Final test: evaluate the cached held-out winner without changing it.

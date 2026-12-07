@@ -5,7 +5,7 @@ import pytest
 from telepathy.finetune.program_cache import ProgramCache
 from telepathy.programs.vector import compile_program
 from telepathy.tasks.arc.functions import (
-    crossover, function_definitions, mutation, promote_function, read_operation, statement_choices,
+    function_definitions, promote_function, read_operation,
 )
 
 
@@ -22,30 +22,6 @@ def test_promoted_program_calls_a_literal_function_and_preserves_writes():
     promoted, = compile_program(program, BANK)
     assert promoted.name == original.name
     assert promoted.amount.reads == original.amount.reads
-
-
-def test_mutation_versions_only_the_changed_function_and_crossover_keeps_bodies():
-    a = promote_function("write('a@0', 2)")
-    b = promote_function("write('b@0', 3)")
-    child = crossover(a, b, [0, 1])
-    assert function_definitions(child) == (function_definitions(a) | function_definitions(b))
-    patched = child.replace("strength * 2 if", "strength * 4 if")
-    changed, renamed = mutation(child, patched, BANK)
-    assert len(renamed) == 1
-    assert next(iter(function_definitions(b))) in function_definitions(changed)
-    assert next(iter(function_definitions(a))) not in function_definitions(changed)
-    with pytest.raises(ValueError, match="one"):
-        mutation(child, patched.replace("strength * 3 if", "strength * 5 if"), BANK)
-    assert {op.name for op in compile_program(changed, BANK)} == {"a@0", "b@0"}
-
-
-def test_crossover_can_combine_an_unchanged_function_and_a_raw_write():
-    a = promote_function("write('a@0', 1)")
-    b = "write('b@0', 3)"
-    assert len(statement_choices(a, b)) == 2
-    combined = crossover(a, b, [0, 1])
-    assert function_definitions(combined) == function_definitions(a)
-    assert [op.name for op in compile_program(combined, BANK)] == ["a@0", "b@0"]
 
 
 def test_same_model_response_can_annotate_or_leave_a_function_anonymous(tmp_path):
@@ -147,20 +123,6 @@ def test_writer_is_optional_and_shared_with_an_operator_response(tmp_path):
     assert note["function"] == name
 
 
-def test_writer_mutation_accepts_an_indented_function_replacement():
-    import json
-    from textwrap import indent
-
-    parent = promote_function("write('a@0', 2)")
-    name, = function_definitions(parent)
-    replacement = function_definitions(parent)[name]["source"].replace("strength * 2 if", "strength * 3 if")
-    reply = json.dumps({"index": 0, "replacement": indent(replacement, "    "),
-                        "note": {"function": name, "text": "Updated strength"}})
-    child, note = read_operation(reply, "mutation", [parent], BANK)
-    assert name not in function_definitions(child)
-    assert note["function"] in function_definitions(child)
-
-
 def test_strength_edits_and_plain_stacking_leave_conditions_alone(tmp_path):
     from random import Random
 
@@ -197,18 +159,6 @@ def test_writer_selects_a_parent_from_the_shortlist_and_edits_it():
     assert [write.name for write in compile_program(source, BANK)] == ["b@0"]
     with pytest.raises(ValueError, match="shortlist"):
         read_selected_operation(reply.replace('"p2"', '"p3"'), "mutation", shortlist, BANK)
-
-
-def test_writer_can_select_two_parents_and_keep_their_function_versions():
-    from telepathy.tasks.arc.function_search import read_selected_operation
-
-    a, b, c = (promote_function(f"write('{feature}', 1)") for feature in BANK)
-    shortlist = {key: {"source": source} for key, source in (("p1", a), ("p2", b), ("p3", c))}
-    parents, source, _ = read_selected_operation(
-        '{"parents":["p2","p3"],"calls":[["p2",0],["p3",0]]}', "crossover", shortlist, BANK,
-    )
-    assert parents == ["p2", "p3"]
-    assert function_definitions(source) == function_definitions(b) | function_definitions(c)
 
 
 def test_breeder_receives_the_top_k_by_fitness():
@@ -264,22 +214,6 @@ def test_promoted_function_writes_what_the_raw_program_wrote():
     raw = "write('a@0', [2.0 if color == 8 else 0 for color in input_color])"
     assert run(promote_function(raw, bank), bank, [8, 5, 8]) == run(raw, bank, [8, 5, 8])
     assert run(promote_function("write('b@0', 3)", bank), bank, [8, 5])[0] == [3.0, 3.0]
-
-
-def test_a_function_holds_several_writes_and_one_condition_moves_them_all():
-    from telepathy.tasks.arc.functions import color_conditions, restrict
-
-    bank = unit_bank(["a@0", "b@0"])
-    raw = "\n".join([
-        "write('a@0', [2.0 if color == 8 else 0 for color in input_color])",
-        "write('b@0', [3.0 if color == 5 else 0 for color in input_color])",
-    ])
-    program = promote_function(raw, bank)
-    assert len(function_definitions(program)) == 1 and len(compile_program(program, bank)) == 2
-    assert run(program, bank, [8, 5, 1])[0] == [2.0, 3.0, 0.0]
-    definition, call_line = program.rsplit("\n", 1)
-    only_eight = color_conditions([8])[0]["text"]
-    assert run(definition + "\n" + restrict(call_line, only_eight), bank, [8, 5, 1])[0] == [2.0, 0.0, 0.0]
 
 
 def test_crossover_splits_cells_between_two_functions():

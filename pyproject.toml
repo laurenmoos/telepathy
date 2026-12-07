@@ -1,0 +1,33 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "telepathy"
+version = "0.1.0"
+description = "Evolve programs that steer a frozen Qwen model on ARC-AGI puzzles."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "mlx-lm>=0.32",  # the model (Qwen3-8B 4-bit), its tokenizer, and mlx itself
+    "numpy",
+    "pyyaml",
+]
+
+[project.optional-dependencies]
+# Linux with an NVIDIA GPU. On a Mac, plain mlx already runs on the Apple GPU.
+cuda = ["mlx[cuda12]"]
+dev = ["pytest"]
+
+[project.scripts]
+telepathy = "telepathy.__main__:main"
+
+[tool.setuptools.packages.find]
+include = ["telepathy*"]
+
+[tool.setuptools.package-data]
+telepathy = ["*.yaml", "run.sh", "eval/*.html", "tasks/*/*.yaml", "tasks/*/*.lean"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["lean: needs the Lean toolchain (lake) on PATH; skipped without it"]

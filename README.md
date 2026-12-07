@@ -1,18 +1,33 @@
 # Telepathy
 
+![Telepathy](banner.webp)
+
 Telepathy evolves programs that steer a frozen Qwen model on ARC-AGI puzzles.
 A second frozen Qwen role proposes, mutates, and merges steering programs.
 The search ranks candidates on task feedback and retains the strongest programs.
 
-## Run locally
+## Install
 
-Set `TELEPATHY_PYTHON` to your Python environment if needed. The default model
-is the cached Qwen3-8B 4-bit model.
+The model runs on MLX. On a Mac, MLX uses the Apple GPU. On Linux, the `cuda`
+extra installs the NVIDIA build of MLX.
 
 ```sh
-telepathy/run.sh steering --print-config
-telepathy/run.sh steering --arc-scope puzzle --problem-file puzzle.json
+python3 -m venv .venv
+.venv/bin/pip install -e '.[dev]'          # Mac
+.venv/bin/pip install -e '.[cuda,dev]'     # Linux with an NVIDIA GPU
+.venv/bin/python -c "import mlx.core as mx; print(mx.default_device())"   # expect Device(gpu, 0)
+```
+
+## Run locally
+
+`telepathy/run.sh` uses `.venv/bin/python` when it exists. Set `TELEPATHY_PYTHON`
+to use another Python. The default model is the cached Qwen3-8B 4-bit model.
+
+```sh
+telepathy/run.sh arc --print-config
+telepathy/run.sh arc --problem-file puzzle.json --profile
 python3 -m telepathy.eval.evolution_dashboard runs/evolution-arc/evolution.json
+.venv/bin/pytest                            # the Lean tests skip without lake
 ```
 
 The [shared search defaults](telepathy/config.yaml) and the selected
