@@ -45,7 +45,7 @@ output directory when changing prompts or scoring settings.
 The shared steering runner handles model calls, candidate selection, cache
 records, and traces. Each package under `telepathy/tasks/` owns its inputs,
 prompts, feature extraction, and scoring. The registry loads the selected
-adapter's defaults. ARC runs a per-puzzle curriculum.
+adapter's defaults. ARC runs one search per demo, then an eval stage.
 Lean supplies its theorem verifier, data preparation, and LoRA training.
 `python -m telepathy` and `telepathy/run.sh` use the same command entry point.
 
@@ -57,67 +57,184 @@ Use `--cache-dir` to set the location.
 
 ## ARC
 
-Run the per-puzzle curriculum with `python -m telepathy arc --problem-file puzzle.json`.
-ARC's task adapter in `telepathy/tasks/arc/adapter.py` loads puzzle inputs and
-starts the curriculum after the shared CLI resolves the config.
-The ARC stage loop lives in `telepathy/tasks/arc/curriculum.py` and calls
-the shared evolution engine to advance one generation at a time.
-The curriculum learns a steering program for each visible demo, tests how well those programs
-migrate to other visible demos, and seeds a fresh search on a held-out demo with
-the best migrants. It freezes the top-ranked program in the held-out cache before
-running the original ARC test. The original test outputs are used only for scoring.
+Run the ARC search with `python -m telepathy arc --problem-file puzzle.json`.
+The task adapter in `telepathy/tasks/arc/adapter.py` loads the puzzle and starts the curriculum.
+`telepathy/tasks/arc/curriculum.py` holds the sequence.
+`telepathy/search/loop.py` holds the generation loop, and `telepathy/search/fitness.py` holds the fitness.
+Neither of those two files knows about ARC.
 
-For ARC, list labeled puzzle JSONs in `tasks.arc.problem_selection.files`
-or pass `--problem-file` once per puzzle. ARC extracts directions only from
-visible demonstrations. During each stage, it compares steered predictions
-against an unsteered baseline. Final success requires an exact match on every
-test grid.
+List labeled puzzle JSONs in `tasks.arc.problem_selection.files`, or pass `--problem-file` once per puzzle.
+ARC extracts directions only from the visible demos.
+The search never sees the output of the held-out demo or the real test, except in the two scoring steps named in the eval stage.
+The config, this README, the adapter docstring and the
+[design note](docs/superpowers/specs/2026-12-06-generic-evolution-loop-design.md) use the same outline.
+The outline is init, run, across runs, and eval stage.
+A run breeds with probe, regret, mutation and crossover. Then it evaluates, scores, keeps survivors, and stops.
 
-The `tasks.arc.fitness_scoring` settings count exploration breeding rounds after
-the initial population. Exploration keeps one program per predicted grid and
-prefers unseen grids. Exploitation starts from the best programs anywhere in
-that island's archive and ranks by exact grid equality first. Genotype logging
-counts distinct programs and write-target sets without affecting selection.
+### Init
 
-ARC fitness is a minimum description length score. It is the gain in target
-log probability over the whole grid, in nats, minus a cost for each `read`,
-`write`, or function call in the program. Each costs ln of the bank size, the
-nats needed to name one instruction. A function body pays for its reads and
-writes once, divided by 1 plus the number of other demos the function helps.
+`tasks.arc.init` sets the first step. One unsteered pass over the folded demos extracts directions at `layers`.
+Each direction is one instruction. A cell direction binds to one output cell.
+A color direction binds to one color change, and it is on when `color_directions` is true.
+A "write c" direction writes color c, and it is on when `write_directions` is true.
+`max_cells_per_demo` limits the cell directions.
+Init saves the directions as the instruction bank.
+Init also runs the unsteered model once on each demo. Those answers are the baselines.
+
+### Run
+
+A run is one search on one demo. The run sees that demo's input grid and output grid.
+Its prompt holds the one input grid alone.
+A run starts with the instruction bank and a library of functions.
+The library of the first run in a fold is empty.
+The code is in `telepathy/search/loop.py` and `telepathy/tasks/arc/curriculum.py`.
+
+Generation 0 is probe alone, with no budget limit.
+It tries each instruction of the run's own demo at each strength in `tasks.arc.run.breed.probe.strengths`.
+It tries all instructions of one layer together.
+It calls each library function once.
+Each try gives the instruction or function a label.
+
+Every later generation breeds, evaluates, scores and keeps survivors.
+Each operator has its own budget.
+The operators run in this order, and `check_breed` in the adapter enforces the order.
+
+**Breed: probe.** The config key is `tasks.arc.run.breed.probe` (budget 2).
+Probe is unsupervised and ignores the target.
+It picks the instructions and functions that are least known.
+Those are never tried, tried at one strength only, or labeled in ways that disagree.
+It adds one of them to the best program and runs it.
+It labels the instruction by the cells that changed from the parent's grid.
+The label records the parent as its context.
+The code is `telepathy/tasks/arc/probe.py`.
+
+With `tasks.arc.annotation`, a label names an instruction or function by what it did, and it makes no model call.
+An effect is one output cell: row, column, input color, and the color written.
+Least general generalization (anti-unification) merges effects into the most general claims
+that no observed cell contradicts, such as "(row *, col *, input 3) → 4".
+
+**Breed: regret.** The config key is `tasks.arc.run.breed.regret` (budget 2).
+Regret is the backward pass, and it uses the target of the run's own demo.
+The best program's wrong cells become needs, generalized the same way against the target.
+Regret adds to the best program an instruction or function whose label matches a need.
+`search` names where it looks: `instructions`, `functions`, or both.
+Regret makes no child when the best program is already exact.
+
+If nothing matches, `derive` decides what happens.
+With `derive: fit`, regret fits a direction for the need under up to `fit.programs` programs from the run, each running in the same pass.
+Gradient steps turn the direction so that, added only at the need's own cells, it raises the needed output there and holds the chance of the other cells.
+The child writes it with one cell-bound write per needed cell, so it depends on no input-color rule.
+The code is `telepathy/instructions/fit.py`.
+Each run fits each need once, and the result is saved beside the direction table.
+Probe labels the new direction in a later generation.
+With `derive: write_color`, regret uses a seeded "write c" direction (it needs `init.write_directions`).
+With `derive: target_color`, regret averages the extraction contrasts of the demo cells with the needed color.
+With `derive: none`, regret fits nothing.
+Neither `write_color` nor `target_color` makes a model call.
+The code is `telepathy/tasks/arc/regret.py`.
+
+Fitted directions stay inside the run that fits them.
+Their names carry the run key, so two runs never give one name to two vectors.
+A later run gets a fitted direction only through a library function that carries it.
+
+**Breed: mutation.** The config key is `tasks.arc.run.breed.mutation` (budget 3).
+Mutation changes one thing in the best program: one instruction, one argument of one call, or one write inside one function.
+
+**Breed: crossover.** The config key is `tasks.arc.run.breed.crossover` (budget 5).
+Crossover joins the best program with a second parent.
+When both parents call functions, it gives the calls conditions that cannot both hold.
+At most `conditional` children add such conditions.
+Every `writer_interval` generations, one crossover child comes from the writer model.
+That happens only when the run has a library, and the child uses one of the five slots.
+The code for mutation and crossover is `telepathy/tasks/arc/operators.py` and `telepathy/tasks/arc/function_search.py`.
+
+The writer model never sees a function body.
+For each library function it sees the name, the parameters and their kinds, the labels, and the gain on each demo.
+A function called outside the library shows as `name(param: kind) · not in library`.
+The compiler replaces each name with its body and checks the whole program.
+`tasks.arc.introspection.writer` lists the other views the writer sees for each shortlisted program.
+Code computes every view, and the prompt shows what each one means.
+Remove a view to test whether it helps.
+`introspection.trace` lists extra fields to record per program, such as `activation_coverage`.
+
+**Evaluate.** The run scores every new child on its own demo, with the isolated prompt.
+A child that gains on its own demo is also scored on each other folded demo.
+That score is one forward pass with the remaining folded demos as context.
+The code is `ArcRunner.evaluate_own` in `telepathy/tasks/arc/curriculum_utils.py`.
+
+**Score.** `tasks.arc.run.score` sets one fitness, in nats.
+The code is `telepathy/search/fitness.py`.
+
+```
+fitness = gain on own demo
+          + gain on each other folded demo
+          − ln(bank size) × instructions
+          − ln(programs in this run that predicted the same grid)
+```
+
+A gain is the rise in target log probability over the unsteered model.
+`transfer` and `transfer_needs_own_gain` turn the second term on and gate it.
+`parsimony` sets the size term.
+With `measure: instructions`, each `read`, `write` and function call costs ln of the bank size, the nats needed to name one instruction.
+A function body pays for its reads and writes once, divided by 1 plus the number of other folded demos the function helps.
+`reuse_discount` turns that division on or off.
 An instruction that raises the target by less than its cost lowers the score.
-Selection still ranks exact grids and cell accuracy first. `tasks.arc.parsimony`
-sets the measure (`instructions` or `none`) and turns the reuse discount on or
-off. Later we may try other size measures, such as cyclomatic complexity or an
-estimate of Kolmogorov complexity.
+With `measure: none`, the size term is zero.
+Later we may try other size measures, such as cyclomatic complexity or an estimate of Kolmogorov complexity.
+`crowding: same_grid` counts the current survivors, the new children and the unsteered grid.
+Genotype logging counts distinct programs and write-target sets and does not affect selection.
 
-`tasks.arc.annotation` names instructions and functions by what they were seen to
-do, with no extra model calls. An effect is one output cell: row, column, input
-color, and the color written. Least general generalization (anti-unification)
-merges effects into the most general claims that no observed cell contradicts,
-such as "(row *, col *, input 3) → 4".
+**Keep survivors.** `tasks.arc.run.survivors.population` is 10.
+The 10 programs with the highest fitness survive.
+A program that is exact on its own demo always survives.
 
-`tasks.arc.regret` is the backward pass. After each breeding round, the best
-program's wrong cells become needs, generalized the same way against the target.
-Regret proposes the best program plus an instruction or function whose named
-effect matches a need. If nothing matches, `derive: fit` fits a direction for the
-need under up to 16 programs from the stage's population, each running in the same
-pass (`telepathy/instructions/fit.py`). Gradient steps turn the direction so that,
-added only at the need's own cells, it raises the needed output there and holds
-that output's chance on the other cells. The child writes it with one cell-bound
-write per needed cell, so it depends on no input-color rule. Each need is fitted once per stage, and
-the result is saved beside the direction table. `derive: write_color` uses a seeded
-"write c" direction: the mean state just before the model writes c in the visible
-demos, minus the mean before other digits, read from the seeding passes
-(`instruction_extraction.write_directions`). `derive: target_color` instead averages
-the extraction contrasts of demo cells with the needed output color. Neither makes
-a model call.
-Regret's proposals replace mutations, so a round makes the same number of
-evaluations. Code for both is in `telepathy/tasks/arc/regret.py`.
+**Stop.** `tasks.arc.run.stop` sets three rules.
+A run stops after `generations` generations.
+It stops after `patience` generations in a row where the best fitness rises by less than `min_gain` nats.
+The best fitness leaves out the crowding term.
+It stops at once when one survivor is exact on its own demo and on every other folded demo.
+The `--generations` option overrides `run.stop.generations`.
 
-`tasks.arc.introspection.writer` lists the views the writer model sees for each
-shortlisted program. Code computes every view, and the prompt shows what each one
-means. Remove a view to test whether it helps. `introspection.trace` lists extra
-fields to record per program, such as `activation_coverage`.
+`tasks.arc.run.write_once` bans two active writes to one address, as the next section describes.
+
+When a run ends, each survivor becomes a function with `where` and `strength` parameters.
+The run tests each function once in full on the other folded demos.
+Those grids give the function its gain on each demo and its labels.
+A function carries every fitted direction it reads or writes.
+A survivor that calls library functions keeps those calls, so a function can call functions.
+A survivor that fails to promote is skipped, and the run reports it.
+The code is `telepathy/tasks/arc/library.py` and `promote_survivors` in `telepathy/tasks/arc/curriculum.py`.
+
+### Across runs
+
+`tasks.arc.across_runs` sets `held_out: last` and `folds: leave_one_out`.
+The last demo is the held-out demo. The other demos are folded.
+Each fold leaves one folded demo without a run.
+The runs of a fold go in demo order, and each run starts with the library that the earlier runs of the fold kept.
+A run with the same demo and the same library in two folds is done once.
+With four demos, there are five distinct runs: on 1; on 2; 1 then 2; 1 then 3; and 2 then 3.
+With three demos, two are folded and each fold is one run.
+With two demos, there is one run on demo 1 and no fold.
+The code is `telepathy/tasks/arc/folds.py`.
+
+### Eval stage
+
+`tasks.arc.eval.finalists` is 10.
+The eval stage never searches and never computes fitness.
+All functions from all runs go into one pool.
+The finalists are the 10 functions with the highest mean gain on the folded demos other than the one they came from.
+A function with no such gain ranks last.
+Each finalist runs once on the held-out input, with the folded demos as context.
+The held-out output then scores the finalists: exact grid first, then cell accuracy, then that mean gain.
+The best finalist is the winner. Nothing from the held-out demo goes back into a run.
+The winner then runs once, unchanged, on the real test input with all demos as context.
+The real test output is used only for the final score.
+Final success requires an exact match on every test grid.
+The code is `telepathy/tasks/arc/eval_stage.py`.
+
+The program cache keys a run by its demo and its library.
+The run manifest has `curriculum_version` 9, so the program refuses older run directories.
+Use a fresh output directory.
 
 ```sh
 telepathy/run.sh arc --print-config
@@ -131,14 +248,14 @@ parameters. A parameter can be of any type. The four types are a condition (True
 every token), a number, per-token amounts, and a flag. The type is read from what a call
 passes, so a function does not declare it.
 
-A function made from a learned program starts with two parameters. `where` is a condition:
+A function made from a survivor starts with two parameters. `where` is a condition:
 the function's writes land only where it is True. `strength` is a number that scales every
 write. The program that calls the function chooses both.
 
 ### Addresses are written once
 
 An address is a layer plus a token. During an ARC reply, the token before each output cell is
-the address for that cell. With `tasks.arc.fitness_scoring.write_once: true` (the default), a
+the address for that cell. With `tasks.arc.run.write_once: true` (the default), a
 program may make at most one active write to an address. A write is active where its amount
 is not zero.
 
@@ -169,12 +286,12 @@ The instruction bank holds two kinds of directions.
   written at that cell.
 - A color direction such as `demo_1_color_3_to_4@12` is the mean over every cell of demo 1
   where input color 3 became output color 4. It is not bound to a cell. The program says where
-  it goes with a condition. Set `tasks.arc.instruction_extraction.color_directions: false` to
+  it goes with a condition. Set `tasks.arc.init.color_directions: false` to
   leave these out.
 
 ### A function with several writes
 
-Isolated learning on demo 1 of puzzle `0d3d703e` (3 becomes 4, 1 becomes 5, 2 becomes 6) starts
+A run on demo 1 of puzzle `0d3d703e` (3 becomes 4, 1 becomes 5, 2 becomes 6) starts
 from this seed. Each write has its own address, because each is active on a different input
 color:
 
@@ -184,7 +301,7 @@ write('demo_1_color_1_to_5@12', [1.0 if color == 1 else 0 for color in input_col
 write('demo_1_color_2_to_6@12', [1.0 if color == 2 else 0 for color in input_color])
 ```
 
-Before migration, each learned program becomes a function. The writes are kept. Every one is
+When a run ends, each survivor becomes a function. The writes are kept. Every one is
 limited by the same `where` condition and scaled by the same `strength`. The first call uses
 `everywhere`, which is True at every token, and a strength of 1.0, so the function behaves
 exactly like the program it came from:
@@ -277,7 +394,7 @@ that function is on the shortlist:
 
 ### What Qwen is asked
 
-Each held-out round builds a numbered list of conditions from the input colors in the puzzle,
+Each writer proposal builds a numbered list of conditions from the input colors in the puzzle,
 plus two read conditions from the earliest layer:
 
 ```text

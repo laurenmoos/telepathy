@@ -1,6 +1,6 @@
 # Generic evolution loop
 
-Status: design, waiting for approval. Nothing here is built.
+Status: built.
 
 The search looks for a steering program: a short list of `write(...)` lines and function
 calls that add directions to the frozen Qwen's internal state while it writes an output grid.
@@ -20,7 +20,8 @@ of functions. The library is empty for the first run of a fold.
 
 Generation 0 is probe alone, with no budget limit. It tries every instruction of the run's
 own demo at each starting strength, and all instructions of one layer together. It also
-calls each library function once. This gives every instruction and function a label.
+calls each library function once. This gives every instruction and function a label. A
+generation after 0 starts only when no stop rule has fired.
 
 Every later generation does four things.
 
@@ -28,15 +29,19 @@ Every later generation does four things.
    - **Probe** (unsupervised, 2 children). It picks the instructions and functions that are
      least known: never tried, tried at one strength only, or with labels that disagree. It
      adds one to the best program and runs it. It labels the instruction by the cells that
-     changed from the parent's grid. It ignores the target. The label records the context.
+     changed from the parent's grid. It ignores the target. The label records the parent as
+     its context. Probe labels stay in the run's record.
    - **Regret** (supervised, 2 children). It finds the best program's wrong cells. It adds
      an instruction or function whose label fixes those cells. If nothing matches, it fits a
      new direction by gradient steps. Probe labels the new direction in a later generation.
+     Regret makes no child when the best program is already exact. A fitted direction stays
+     inside the run that fits it. Its name carries the run key.
    - **Mutation** (3 children). It changes one thing: one instruction, one argument of one
      call, or one write inside one function.
    - **Crossover** (5 children). It joins two parents. When both parents call functions, it
      gives the calls conditions that cannot both hold. Every fourth generation, one of the
-     five children comes from the writer model.
+     five children comes from the writer model. It takes one of the five slots, even when its
+     reply is invalid.
 2. **Evaluate** every new child on the run's own demo.
 3. **Score** every child with one fitness function, in nats:
 
@@ -50,23 +55,27 @@ Every later generation does four things.
    A gain is the rise in target log probability over the unsteered model. A child is scored
    on the other folded demos only if it gains on its own demo. Scoring on another demo uses
    the puzzle prompt, with the remaining folded demos as context. Fitness is the whole rank.
-   There are no explore and exploit phases.
+   The crowding term counts the survivors, the new children, and the unsteered grid.
 4. **Keep survivors.** The 10 programs with the highest fitness survive. A program that is
    exact on its own demo always survives.
 
-**Stopping.** A run stops at generation 10. It stops after 3 generations in a row where the
-best fitness rises by less than 0.5 nats. It stops at once when one program is exact on its
-own demo and on every other folded demo. The count of flat generations starts after
-generation 0.
+**Stopping.** A run stops after 10 generations that follow generation 0. It stops after 3
+generations in a row where the best fitness rises by less than 0.5 nats. The best fitness
+leaves out the crowding term. It stops at once when one survivor is exact on its own demo and
+on every other folded demo. The count of flat generations starts after generation 0. The
+`--generations` option overrides `run.stop.generations`.
 
 When a run ends, its survivors become functions with `where` and `strength` parameters. They
-join the library with their labels and their gain on each demo. A survivor that calls library
-functions keeps those calls, so a function can call functions. The library records which
-functions each one is built from.
+join the library with their labels and their gain on each demo. A function carries every
+fitted direction it reads or writes. A later run gets a fitted direction only through the
+function that carries it. A survivor that fails to promote is skipped, and the run reports
+it. A survivor that calls library functions keeps those calls, so a function can call
+functions. The library records which functions each one is built from.
 
-The writer model never sees a function body. For each function it sees the name, the
-parameters and their types, the label, and the gain on each demo. It refers to a function by
-name only. The compiler resolves each name to its body, expands nested calls, and checks the
+The writer model never sees a function body. For each library function it sees the name, the
+parameters and their types, the labels, and the gain on each demo. A called function outside
+the library shows as `name(param: kind) · not in library`. It refers to a function by name
+only. The compiler resolves each name to its body, expands nested calls, and checks the
 whole expanded program: write-once, footprints, and the instruction count.
 
 ## Across runs
@@ -94,13 +103,15 @@ cannot compute fitness, and it cannot run regret or probe. It reuses what the ru
 behind.
 
 1. **Practice on the held-out demo.** All functions from all folds go into one pool. The 10
-   with the highest gain on folded demos other than their own are the finalists. Each
+   with the highest mean gain on folded demos other than their own are the finalists. A
+   function with no such gain ranks last. Ties go by name. Each
    finalist runs once on the held-out input, with the folded demos as context. Then the
-   held-out output scores them: exact grid first, then cell accuracy, then gain on the other
-   folded demos. The best finalist is the winner. Nothing from the held-out demo goes back
+   held-out output scores them: exact grid first, then cell accuracy, then that mean gain. The best finalist is the winner. Nothing from the held-out demo goes back
    into a run.
 2. **Real test.** The winner runs once, unchanged, on the real test input, with all demos as
    context. The real test output is used only for the final score.
+
+The run manifest has `curriculum_version` 9, so the program refuses older run directories.
 
 ---
 
@@ -177,17 +188,24 @@ search does not fit.
   without the crowding term, so the watched number cannot fall by itself.
 - Lean stays on today's `generation_work`. The new loop is written for ARC, with its
   operators passed in. Lean can move to it later as separate work.
-- Directions fitted by regret, and probe labels, travel with the library: a library entry
-  carries the directions and labels its functions use. A run with an empty library sees only
-  the init bank. So a run depends only on its demo and its library, and that pair is the run's
-  cache key.
+- Directions fitted by regret stay inside the run that fits them, and their names carry the
+  run key. They travel only through the library: a library function carries every fitted
+  direction it reads or writes. Probe labels stay in the run's record. A function's labels
+  come from its full pass on the other folded demos when its run ends. A run with an empty
+  library sees only the init bank. So a run depends only on its demo and its library, and that
+  pair is the run's cache key. (changed in build)
 - Per generation, transfer scoring uses the target log probability only: one forward pass per
   other demo. "Exact on another demo" is read from the same pass: every target token is the
   most likely token. Full generations on the other demos happen once, when a run ends, for its
   survivors. Those grids give the library its per-demo results, the function labels, and the
   writer model's view.
 - The writer model keeps today's rate: one proposal every fourth generation, only in a run
-  that has a library.
+  that has a library. The proposal takes one crossover slot. (changed in build)
+- The writer sees no function body at all. A called function outside the library shows as
+  `name(param: kind) · not in library`. (changed in build)
+- A survivor that fails to promote is skipped and reported. (changed in build)
+- A finalist ranks by its mean gain on the folded demos other than its own. (changed in build)
+- `--generations` overrides `run.stop.generations`. (changed in build)
 - Config shape, under `tasks.arc`:
 
   ```yaml
