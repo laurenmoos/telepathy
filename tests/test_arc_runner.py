@@ -33,11 +33,18 @@ def demos_in(task):
     return [pair["output"][0][0] for pair in [*task["train"], *task["test"]]]
 
 
+def score_block(**changes):
+    """The bundled run.score block, with `changes` applied. Parsimony changes go in `parsimony`."""
+    parsimony = {"measure": "instructions", "reuse_discount": True, **changes.pop("parsimony", {})}
+    return dict(dict(transfer=True, transfer_needs_own_gain=True, crowding="same_grid"), parsimony=parsimony,
+                **changes)
+
+
 @pytest.fixture
 def fake_runner(monkeypatch, tmp_path):
     runner = ArcRunner.__new__(ArcRunner)
     runner.name, runner.demos, runner.held_out = "toy", DEMOS, 4
-    runner.cfg = dict(batch_size=4)
+    runner.cfg = dict(batch_size=4, run=dict(score=score_block()))
     runner.prover, runner.profile = None, SimpleNamespace(call=lambda label, fn, *args, **kw: fn(*args, **kw))
     runner.state, runner.save = {}, lambda: None
     runner.init_bank, runner.fitted = {}, {}
@@ -208,3 +215,86 @@ def test_baseline_and_evaluate_own_refuse_the_held_out_demo(fake_runner):
         fake_runner.baseline(4)
     with pytest.raises(ValueError, match="held-out"):
         fake_runner.evaluate_own(4, Library({}), folded=[1, 2, 3])
+
+
+def helped_function_program():
+    from telepathy.tasks.arc.library import Function
+
+    body = "def fn_a(where: Cells):\n    write('d', 1.0)"
+    helper = Function("fn_a", body, [("where", "cells")], [], learned_on=2, gains={1: 0.5, 3: 2.0, 4: 9.0})
+    return Library({"fn_a": helper}), body + "\nfn_a(everywhere)"
+
+
+def test_parsimony_measure_none_gives_a_size_of_zero(fake_runner):
+    library, source = helped_function_program()
+    entry, = fake_runner.evaluate_own(1, library, folded=[1, 2, 3],
+                                      score=score_block(parsimony=dict(measure="none")))([source])
+    assert entry["instructions"] == 0.0
+
+
+def test_no_reuse_discount_charges_a_function_body_in_full(fake_runner):
+    library, source = helped_function_program()
+    entry, = fake_runner.evaluate_own(1, library, folded=[1, 2, 3],
+                                      score=score_block(parsimony=dict(reuse_discount=False)))([source])
+    assert entry["instructions"] == pytest.approx(2.0)
+
+
+def test_transfer_off_scores_no_transfer(fake_runner):
+    gaining, losing = fake_runner.evaluate_own(1, Library({}), folded=[1, 2, 3],
+                                               score=score_block(transfer=False))(["gains", "loses"])
+    assert gaining["transfer"] is None and losing["transfer"] is None
+    assert fake_runner.scored_tasks == []
+
+
+def test_transfer_without_own_gain_scores_every_child_without_an_error(fake_runner):
+    gaining, losing = fake_runner.evaluate_own(1, Library({}), folded=[1, 2, 3],
+                                               score=score_block(transfer_needs_own_gain=False))(["gains", "loses"])
+    assert set(gaining["transfer"]) == {2, 3} and set(losing["transfer"]) == {2, 3}
+
+
+class CharTokenizer:
+    """One token per character, with the character's code as its id."""
+
+    def __call__(self, text, return_offsets_mapping=False, add_special_tokens=False):
+        return {"input_ids": [ord(char) for char in text], "offset_mapping": [(i, i + 1) for i in range(len(text))]}
+
+    def encode(self, text, add_special_tokens=False):
+        return [ord(char) for char in text]
+
+    def decode(self, ids):
+        return "".join(map(chr, ids))
+
+
+def loop_entry(source, *, fitness, exact=False, error=None, state="[[[1]]]"):
+    """An entry in the shape `own_entry` and the loop make: no active_writes."""
+    return dict(source=source, error=error, result=dict(state=state), write_lines=[],
+                own=dict(gain=fitness, exact=exact, cells=0.0), transfer=None, instructions=0.0,
+                components={"own": fitness}, fitness=fitness)
+
+
+def test_fit_need_direction_orders_loop_entries_by_the_loops_own_rank(monkeypatch):
+    import numpy as np
+    from telepathy.instructions import fit
+
+    seen = []
+
+    def states_at(model, batches, hook_for, sequence, layer, positions):
+        seen.extend(source for batch in batches for source in batch)
+        states = np.zeros((1, len(positions), 4), dtype=np.float32)
+        states[:, 0] = 1.0
+        return states
+
+    monkeypatch.setattr(fit, "states_at", states_at)
+    monkeypatch.setattr(fit, "fit_direction", lambda *args, **kwargs: (np.ones(4, dtype=np.float32), [1.0, 0.5]))
+    problem = SimpleNamespace(puzzle={"test": [{"input": [[1, 2]], "output": [[5, 2]]}]}, bare_output=True,
+                              ids=[1, 2, 3], first=3, output_context=lambda reply: (None, -1))
+    prover = SimpleNamespace(tok=CharTokenizer(), model=None)
+    record = {"individuals": {
+        "p00001": loop_entry("high", fitness=5.0),
+        "p00002": loop_entry("exact", fitness=1.0, exact=True),
+        "p00003": loop_entry("broken", fitness=9.0, error="boom"),
+        "p00004": loop_entry("middle", fitness=3.0),
+    }}
+    fitted = curriculum_utils.fit_need_direction(prover, problem, record, need(), {"programs": 16}, {}, 8)
+    assert seen == ["exact", "high", "middle"]
+    assert fitted["programs"] == 3

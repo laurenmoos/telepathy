@@ -106,3 +106,14 @@ def test_a_fitted_need_becomes_one_unconditioned_write_per_cell():
     assert "input_color" not in child["source"]
     assert child["details"]["via"] == "fit_cell_1_2@0 and 1 more at 4.0 (fitted under 4 programs)"
     assert "instruction" not in child["details"]
+
+
+def test_two_needs_that_differ_only_in_cover_get_different_fitted_names():
+    from telepathy.tasks.arc.regret import Claim, fitted_name, is_fitted_name
+
+    one = Claim(None, 0, 1, 5, frozenset({(0, 0, 1, 5)}))
+    two = Claim(None, 0, 1, 5, frozenset({(0, 0, 1, 5), (1, 0, 1, 5)}))
+    first, second = fitted_name("run1", one, 6, (0, 0)), fitted_name("run1", two, 6, (0, 0))
+    assert first != second
+    assert is_fitted_name(first) and is_fitted_name(second)
+    assert fitted_name("run1", one, 6, (0, 0)) == first

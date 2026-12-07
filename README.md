@@ -49,12 +49,20 @@ adapter's defaults. ARC runs one search per demo, then an eval stage.
 Lean supplies its theorem verifier, data preparation, and LoRA training.
 `python -m telepathy` and `telepathy/run.sh` use the same command entry point.
 
-The shared program cache reuses activation directions, unsteered baselines,
+Lean's program cache reuses activation directions, unsteered baselines,
 and evaluated steering programs across runs with matching problem inputs and
-evaluator settings. Imported programs can seed generation zero. ARC uses
-`runs/arc-cache` by default, and Lean uses `runs/theorem-cache`. The ARC cache holds the
-instruction bank, the baselines, and the scored programs of each run, keyed by the run's demo and library.
-Use `--cache-dir` to set the location.
+evaluator settings. Imported programs can seed Lean's generation zero.
+Lean uses `runs/theorem-cache` by default. Use `--cache-dir` to set the location.
+
+ARC has no shared cache. It ignores `--cache-dir`.
+ARC writes everything to its output directory, which `--out` sets.
+The trace is `evolution.json` in that directory.
+`staged_arc` in the trace holds each puzzle's state.
+The state holds the unsteered baselines, the fit outcomes, each run's stop reason and each run's library.
+Each run's record, with its programs and generations, is in the trace's `problems` list.
+The instruction bank read from the visible demos is `<puzzle>-visible-directions.npz`, beside the trace.
+The directions fitted in one run are in `<puzzle>-fitted-run-<run>.npz`, also beside the trace.
+`<run>` is the run key, such as `1-2`.
 
 ## ARC
 
@@ -192,7 +200,6 @@ Later we may try other size measures, such as cyclomatic complexity or an estima
 The crowding cost is the last term of the fitness.
 It charges a program for each program in the run that predicted the same grid.
 `crowding: same_grid` counts the current survivors, the new children and the unsteered grid.
-Genotype logging counts distinct programs and write-target sets and does not affect selection.
 
 **Keep survivors.** `tasks.arc.run.survivors.population` is 10.
 The 10 programs with the highest fitness survive.
@@ -243,7 +250,6 @@ The real test output is used only for the final score.
 Final success requires an exact match on every test grid.
 The code is `telepathy/tasks/arc/eval_stage.py`.
 
-The program cache keys a run by its demo and its library.
 The run manifest has `curriculum_version` 9.
 So the program refuses older run directories.
 Use a fresh output directory.

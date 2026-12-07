@@ -104,7 +104,7 @@ def one_run(key, puzzle, runner, cfg, library, layout, *, save, report):
         if lines:
             report(f"{title} · gen {generation['number']} · Regret labels", {"text": " ‖ ".join(lines)})
 
-    reason = loop.run(record, operators_for, runner.evaluate_own(demo, library, layout.folded, run=key),
+    reason = loop.run(record, operators_for, runner.evaluate_own(demo, library, layout.folded, run=key, score=run["score"]),
                       bank_size=lambda: len(ctx.bank), population=run["survivors"]["population"],
                       stop=run["stop"], seed=cfg.get("seed", 0), save=save, after=after)
     report(title, {"text": f"stopped: {reason}"})

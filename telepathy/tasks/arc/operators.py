@@ -210,16 +210,14 @@ def _writer_child(ctx, record, survivors, conditions):
     entries = record["individuals"]
     shortlist = {key: entries[key] for key in survivors}
     cfg = dict(ctx.cfg, function_statement=_statement(ctx))
-    reply = writer_candidate("crossover", shortlist, None, ctx.writer, cfg, {}, conditions, ctx.bank,
-                             library=ctx.library)
+    reply = writer_candidate(shortlist, None, ctx.writer, cfg, conditions, ctx.bank, library=ctx.library)
     details = {"writer": True, "shortlist": list(shortlist)}
     try:
         response = parse_operation_reply(reply)
         for field in ("replacement", "source"):
             if isinstance(response.get(field), str):
                 ctx.library.link(response[field])
-        selected, source = read_selected_operation(json.dumps(response), "crossover", shortlist, ctx.bank,
-                                                   conditions)
+        selected, source = read_selected_operation(json.dumps(response), shortlist, ctx.bank, conditions)
         source = ctx.library.link(source)
         compile_program(source, ctx.bank)
         if _overlaps(ctx, source):

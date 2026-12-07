@@ -62,27 +62,20 @@ tasks:
       functions: observed_effects      # or none
       generalize: least_general        # or none
     # Writer views: what the writer is told about each shortlisted program. Code computes every
-    # view. Views: fitness, visible_results, parameter_types, footprints, query_prediction,
+    # view. Views: fitness, parameter_types, footprints, query_prediction,
     # function_tests, effects. trace lists extra fields to record per program. Known:
     # activation_coverage.
     introspection:
-      writer: [fitness, visible_results, parameter_types, footprints, query_prediction]
+      writer: [fitness, parameter_types, footprints, query_prediction]
       trace: []
 
-# How the shared search proposes and selects candidates.
+# How the shared search proposes and selects candidates. Lean's mutation, crossover,
+# and survivor counts live in telepathy/tasks/lean/evolution.yaml. ARC's live in tasks.arc.run.
 baseline: greedy_unsteered
 parent_selection:
   implementation: best_with_diverse_partner
 writer_context:
   temperature: 0.55
-mutation:
-  mutations: 3
-crossover:
-  crossovers: 5
-  conditional_crossovers: 3
-survivor_selection:
-  population: 10
-  generations: 6
 
 # Execution defaults and per-task resource budgets.
 runtime:

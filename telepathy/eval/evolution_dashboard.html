@@ -213,6 +213,7 @@
   }
 
   function renderStagedOutputs(trace) {
+    // staged_arc[name] holds baselines, fits, runs, practice, and final_evaluation.
     const records = new Map((trace.problems || []).map(problem => [problem.id, problem]));
     const blocks = [];
     const text = (tag, value) => {
@@ -220,38 +221,21 @@
       element.textContent = value;
       return element;
     };
-    const curriculum = trace.manifest?.curriculum_version >= 2;
-    const noveltySearch = Number.isInteger(trace.manifest?.config?.learn_explore_rounds);
-    const titles = curriculum
-      ? ["Learn isolated patterns", "Migrate across visible demos", "Evolve on held-out demo", "Final test"]
-      : ["Isolated demo training", "Visible demo reuse", "Held-out demo transfer", "Final test evaluation"];
-    const statusLabels = {complete: "Complete", active: "In progress", blocked: "Budget reached",
-                          failed: "Control failed", waiting: "Waiting"};
-    const signedCells = value => (value > 0 ? "+" : "") + format.format(value * 100) + " pp";
-    const phaseLabels = {seed: "First programs", explore: "Explore unseen grids", exploit: "Optimize grid match"};
-    function generationDetail(generation) {
-      if (generation.score_summary?.text) return generation.score_summary.text;
-      const parts = ["Generation " + generation.number, phaseLabels[generation.phase]];
-      const grids = generation.diversity?.new_distinct_grids;
-      if (Number.isFinite(grids)) parts.push(grids + " new grids");
-      if (generation.genotype) {
-        parts.push(generation.genotype.distinct_programs + " evaluated programs, "
-          + generation.genotype.distinct_write_target_sets + " distinct write-target sets");
-      }
-      return parts.filter(Boolean).join(" · ");
-    }
+    const statusLabels = {complete: "Complete", active: "In progress", waiting: "Waiting"};
+    const reasons = {solved: "solved", limit: "generation limit", flat: "gain stayed flat"};
+    const signed = value => (value > 0 ? "+" : "") + format.format(value);
     function badge(status) {
       const chip = text("span", statusLabels[status]);
       chip.className = "stage-status " + status;
       return chip;
     }
-    function stage(prefix, index, status, detail) {
+    function stage(id, title, status, detail) {
       const block = document.createElement("section");
       block.className = "stage";
-      block.id = prefix + "-" + (index + 1);
+      block.id = id;
       const header = document.createElement("div");
       header.className = "stage-header";
-      header.append(text("h3", (index + 1) + ". " + titles[index]), badge(status));
+      header.append(text("h3", title), badge(status));
       block.append(header, text("p", detail));
       blocks.push(block);
       return block;
@@ -277,26 +261,20 @@
       }
     }
     function showHistory(record) {
+      // The best cell accuracy among each generation's survivors.
       const points = (record?.generations || []).flatMap(generation => {
-        const results = generation.survivors
-          .map(id => record.individuals[id]?.result)
-          .filter(result => Number.isFinite(result?.demonstration_accuracy));
-        if (!results.length) return [];
-        const best = noveltySearch
-          ? results.reduce((a, b) => a.demonstration_accuracy >= b.demonstration_accuracy ? a : b)
-          : results[0];
-        return [{generation, number: generation.number, accuracy: best.demonstration_accuracy,
-                 gain: best.demonstration_logprob?.gain}];
+        const accuracies = (generation.survivors || [])
+          .map(id => record.individuals[id]?.result?.demonstration_accuracy)
+          .filter(Number.isFinite);
+        return accuracies.length ? [{number: generation.number, accuracy: Math.max(...accuracies)}] : [];
       });
       if (!points.length) return null;
       const first = points[0].number, last = points.at(-1).number;
       const x = point => first === last ? 76 : 8 + (point.number - first) / (last - first) * 136;
       const y = point => 36 - point.accuracy * 28;
-      const label = point => generationDetail(point.generation) + " · " + percent.format(point.accuracy) + " cells"
-        + (Number.isFinite(point.gain) ? ", likelihood gain " + format.format(point.gain) + " nats/token" : "");
+      const label = point => "Generation " + point.number + " · " + percent.format(point.accuracy) + " cells";
       const chart = svg("svg", {viewBox: "0 0 152 44", role: "img",
-        "aria-label": (noveltySearch ? "Best surviving grid accuracy" : "Grid accuracy") + " over generations. "
-        + points.map(label).join(". ")});
+        "aria-label": "Best surviving grid accuracy over generations. " + points.map(label).join(". ")});
       for (const tick of [8, 22, 36]) chart.append(svg("line", {x1: 4, x2: 148, y1: tick, y2: tick, class: "gridline"}));
       chart.append(svg("polyline", {class: "series", points: points.map(point => [x(point), y(point)].join(",")).join(" ")}));
       for (const point of points) {
@@ -306,150 +284,68 @@
       }
       return chart;
     }
-    function showCandidates(block, reuse, totalVisible) {
-      const details = document.createElement("details");
-      const table = document.createElement("table");
+    function table(headers, rows) {
+      const element = document.createElement("table");
+      const head = document.createElement("thead"), body = document.createElement("tbody");
       const header = document.createElement("tr");
-      const relative = reuse.score != null;
-      const labels = relative
-        ? ["Candidate", "Helped", "Hurt", "Exact", "Mean cell change", "Likelihood gain"]
-        : ["Candidate", "Exact", "Cells", "Likelihood gain"];
-      for (const label of labels) {
+      for (const label of headers) {
         const cell = text("th", label);
         cell.scope = "col";
         header.append(cell);
       }
-      const head = document.createElement("thead"), body = document.createElement("tbody");
       head.append(header);
-      const candidates = [...reuse.candidates].sort((a, b) =>
-        (relative ? b.helped - a.helped || a.hurt - b.hurt || b.exact - a.exact || b.cell_gain - a.cell_gain
-          : b.exact - a.exact || b.cell_accuracy - a.cell_accuracy)
-          || (b.logprob_gain ?? -Infinity) - (a.logprob_gain ?? -Infinity));
-      for (const candidate of candidates) {
+      for (const values of rows) {
         const row = document.createElement("tr");
-        row.append(text("td", candidate.program + (candidate.program === reuse.program ? " (selected)" : "")));
-        if (relative) {
-          const helped = candidate.helped_examples?.length
-            ? candidate.helped + " (demos " + candidate.helped_examples.join(", ") + ")" : candidate.helped;
-          row.append(text("td", helped), text("td", candidate.hurt));
-        }
-        const total = candidate.helped_examples ? totalVisible - 1 : reuse.comparisons.length;
-        row.append(text("td", total ? candidate.exact + "/" + total : "—"),
-          text("td", total ? (relative ? signedCells(candidate.cell_gain / total)
-            : percent.format(candidate.cell_accuracy)) : "—"),
-          text("td", candidate.logprob_gain == null ? "Unavailable" : format.format(candidate.logprob_gain)));
+        row.append(...values.map(value => text("td", value)));
         body.append(row);
       }
-      table.append(head, body);
-      details.append(text("summary", "Compare " + candidates.length + " candidate programs"), table);
-      block.append(details);
+      element.append(head, body);
+      return element;
     }
     for (const [index, [name, state]] of Object.entries(trace.staged_arc || {}).entries()) {
       const prefix = "staged-" + index;
-      const isolated = state.isolated.map(demo => {
-        const record = records.get(demo.record);
-        const gen = record?.generations.at(-1);
-        const leader = gen?.survivors?.[0];
-        const programs = noveltySearch ? Object.values(record?.individuals || {})
-          : (gen?.survivors || []).map(id => record.individuals[id]);
-        const solved = programs.some(entry => !entry?.error && entry?.result?.passed && entry.active_writes?.length);
-        return {demo, record, gen, leader, solved, entry: record?.individuals?.[leader], baseline: record?.baseline?.result};
-      });
-      const solved = isolated.filter(entry => entry.solved).length;
-      const reused = state.visible_reuse, heldOut = state.held_out_transfer, final = state.final_evaluation;
-      const progress = state.visible_progress;
-      const isolatedComplete = noveltySearch ? Boolean(reused || progress) : solved === state.visible_demo_count;
-      const statuses = [
-        isolatedComplete ? "complete" : state.identity_control_failed ? "failed"
-          : state.waiting_for_isolated_solves ? "blocked" : "active",
-        reused ? "complete" : isolatedComplete ? "active" : "waiting",
-        heldOut ? "complete" : reused ? "active" : "waiting",
-        final ? "complete" : heldOut ? "active" : "waiting",
-      ];
-      const steps = document.createElement("ol");
-      steps.className = "stage-steps";
-      statuses.forEach((status, i) => {
-        const item = document.createElement("li"), link = document.createElement("a");
-        link.setAttribute("href", "#" + prefix + "-" + (i + 1));
-        if (["active", "blocked", "failed"].includes(status)) link.setAttribute("aria-current", "step");
-        link.append(text("strong", (i + 1) + ". " + titles[i]), badge(status));
-        item.append(link);
-        steps.append(item);
-      });
-      const current = statuses.findIndex(status => ["active", "blocked", "failed"].includes(status));
-      blocks.push(text("p", name + " · " + (current === -1 ? "All four stages recorded" : titles[current])), steps);
-      const first = stage(prefix, 0, statuses[0],
-        (state.learning_pause_summary ? state.learning_pause_summary + ". " :
-          solved + " of " + state.visible_demo_count + " visible demos solved. ")
-        + (Number.isInteger(state.generation_budget) ? "Up to generation " + state.generation_budget + " per demo. " : "")
-        + (state.identity_control_failed ? "Unsteered Qwen failed to copy demo " + state.identity_control_failed + "."
-          : noveltySearch ? "Explore unseen grids first, then optimize exact matches. Exact programs stay in the archive."
-          : trace.manifest?.isolated_prompt ? "Both versions see the input grid alone. Verify that unsteered Qwen copies it, then advance once each steered guess matches its target."
-            : "Each program sees one input grid. Advance after each demo has an exact guess from a steering program."));
-      for (const {demo, record, gen, leader, entry, baseline} of isolated) {
-        const result = entry?.result;
-        const guess = result?.state ? JSON.parse(result.state)[0] : null;
-        const baseGuess = baseline?.state ? JSON.parse(baseline.state)[0] : null;
-        const progress = document.createElement("div");
-        progress.className = "demo-progress";
-        const gain = result?.demonstration_logprob?.gain;
-        progress.append(text("p", gen ? generationDetail(gen)
-          + (result ? (gen.score_summary ? "" : " · " + leader
-            + (Number.isFinite(gain) ? " · likelihood gain " + format.format(gain) + " nats/token" : ""))
-            : " · no surviving program") : "Waiting for a candidate program."));
-        if (entry?.staged_fitness) {
-          const measured = Object.values(record.individuals).filter(candidate => !candidate.error && candidate.staged_fitness);
-          const changed = measured.filter(candidate => candidate.staged_fitness.changed).length;
-          const improved = measured.filter(candidate => candidate.staged_fitness.cell_gain > 0).length;
-          first.append(text("p", "Demo " + demo.demo + ": " + changed + " of " + measured.length
-            + " programs changed the guess · " + improved + " improved it · leader "
-            + signedCells(entry.staged_fitness.cell_gain) + " vs unsteered."));
-        }
+      const runs = state.runs || {};
+      blocks.push(text("p", name));
+      // One block per finished run, then any run still in progress.
+      const finished = new Set(Object.values(runs).map(run => run.record));
+      const started = (trace.problems || []).filter(record =>
+        record.id.startsWith(name + "/run-") && !finished.has(record.id));
+      const rows = [...Object.entries(runs).map(([key, run]) => [key, run, records.get(run.record)]),
+                    ...started.map(record => [(record.run || []).join("-"), null, record])];
+      for (const [key, run, record] of rows) {
+        const generations = record?.generations?.length ?? 0;
+        const functions = Object.keys(run?.library?.functions || {}).length;
+        const detail = "Record " + (run?.record ?? record?.id) + " · demo " + (record?.demo ?? key.split("-").at(-1))
+          + " · " + generations + " generations"
+          + (run ? " · stopped: " + (reasons[run.reason] ?? run.reason) + " · " + functions
+            + (functions === 1 ? " library function" : " library functions") : "");
+        const block = stage(prefix + "-run-" + key, "Run " + key, run ? "complete" : "active", detail);
         const chart = showHistory(record);
-        if (chart) progress.append(chart);
-        const example = demoExample("Demo " + demo.demo, [
-          ["Input", demo.input],
-          ["Target", demo.output],
-          [(record?.baseline_identity ? "Unsteered copy" : "Unsteered") + gridScore(baseGuess, demo.output), baseGuess, "No valid grid."],
-          ["Steered" + gridScore(guess, demo.output), guess, "No valid grid yet."],
-        ]);
-        example.insertBefore(progress, example.lastChild);
-        first.append(example);
+        if (chart) block.append(chart);
       }
-      const second = stage(prefix, 1, statuses[1], reused
-        ? reused.summary ? reused.program + " · " + reused.summary.text
-          : reused.program + (curriculum ? " led migration · " : " selected · ") + reused.comparisons.filter(row => row.steered.exact).length + " of "
-          + reused.comparisons.length + " exact with steering · "
-          + reused.comparisons.filter(row => row.baseline.exact).length + " exact unsteered"
-          + (reused.score ? " · helped " + reused.score.helped + " demos · hurt " + reused.score.hurt : "")
-          + (noveltySearch && reused.seeds ? " · " + reused.seeds.length + " ranked migration candidates" : "")
-        : isolatedComplete ? (progress
-          ? progress.completed + " of " + progress.total + " visible demos evaluated across " + progress.candidates + " programs."
-          : "Evaluating the same candidate programs across the visible demos.")
-          : "Waiting for isolated learning to finish.");
-      if (reused) {
-        showCandidates(second, reused, state.visible_demo_count);
-        reused.comparisons.forEach((row, i) => showComparison(second, "Visible demo " + (row.demo ?? i + 1) + " (target hidden during prediction)", row));
+      if (!rows.length) stage(prefix + "-runs", "Runs", "waiting", "Waiting for the first run.");
+      const practice = state.practice;
+      const practiceBlock = stage(prefix + "-practice", "Practice on the held-out demo",
+        practice ? "complete" : rows.length ? "active" : "waiting",
+        practice ? "Winner " + practice.winner + " of " + practice.results.length + " finalists."
+          : "Waiting for the runs to finish.");
+      if (practice) {
+        practiceBlock.append(table(
+          ["Finalist", "Exact", "Cells", "Transfer gain", "Likelihood gain"],
+          practice.results.map(result => [
+            result.name + (result.name === practice.winner ? " (winner)" : ""),
+            result.error ? "Error" : result.exact ? "Yes" : "No",
+            result.error ? "—" : percent.format(result.cell_accuracy),
+            result.transfer_gain == null ? "—" : signed(result.transfer_gain),
+            result.logprob_gain == null ? "—" : signed(result.logprob_gain),
+          ])));
       }
-      [heldOut, final].forEach((result, i) => {
-        const block = stage(prefix, i + 2, statuses[i + 2], result
-          ? (curriculum && i === 0 ? "Best cached program " : "Frozen program ") + result.program
-            + " · " + (result.summary?.text ?? ((result.steered.exact ? "Exact match" :
-            percent.format(result.steered.cell_accuracy) + " cells") + " with steering · "
-            + percent.format(result.baseline.cell_accuracy) + " cells unsteered"))
-          : statuses[i + 2] === "active" ? (curriculum && i === 0 ? "Evolving the migrated programs." : "Running the frozen program.")
-          : "Waiting for the preceding stage.");
-        if (curriculum && i === 0) {
-          const record = records.get(state.held_out_record);
-          const generation = record?.generations.at(-1);
-          if (generation) block.append(text("p", generationDetail(generation)));
-          const history = record && showHistory(record);
-          if (history) block.append(history);
-        }
-        if (result) showComparison(block, i === 0 ? "Held-out demo" : "Original ARC test", result);
-      });
+      const final = state.final_evaluation;
+      const finalBlock = stage(prefix + "-final", "Final test", final ? "complete" : practice ? "active" : "waiting",
+        final ? "Program " + final.program + " · " + final.summary.text : "Waiting for practice.");
+      if (final) showComparison(finalBlock, "Original ARC test", final);
     }
-    byId("demo-output-title").textContent = curriculum ? "ARC curriculum" : "Staged ARC search";
+    byId("demo-output-title").textContent = "ARC curriculum";
     byId("demo-output").hidden = !blocks.length;
     byId("demo-comparisons").replaceChildren(...blocks);
   }
@@ -609,14 +505,12 @@
   function renderSettings(manifest = {}, panel, isArc, runtime = {}, stages = {}) {
     const pipeline = manifest.pipeline || {};
     const checkpoints = pipeline.checkpoints || {};
-    const config = {...pipeline.survivor_selection, ...pipeline.fitness_scoring, ...pipeline.crossover, ...manifest.config};
+    const config = {...pipeline.survivor_selection, ...pipeline.crossover, ...manifest.config};
     const gridSearch = config.arc_mode === "grid_programs";
     const sharedSearch = config.fitness_scope === "panel";
     const puzzleLikelihood = manifest.config?.puzzle_metric === "target_logprob_gain";
-    const curriculum = Number.isInteger(config.learn_explore_rounds);
-    const savedBudgets = Object.values(stages).map(state => state.generation_budget).filter(Number.isInteger);
-    const generationLimit = runtime.generation_limit ?? config.generations
-      ?? (savedBudgets.length ? Math.max(...savedBudgets) : null);
+    const curriculum = config.staged_arc === true;
+    const generationLimit = runtime.generation_limit ?? config.run?.stop?.generations ?? config.generations;
     const extraction = pipeline.instruction_extraction || {};
     const perLayer = extraction.max_spans ?? extraction.features_per_layer ?? config.max_spans ?? config.features_per_layer;
     const layerCount = (extraction.layers ?? config.layers)?.length;
@@ -644,13 +538,9 @@
       ["Conditional crossovers", gridSearch || curriculum ? null : config.conditional_crossovers],
       [gridSearch ? "Direct Qwen / program token budget" : "Solver / writer token budget", config.proof_tokens != null && config.program_tokens != null
         ? config.proof_tokens + " / " + config.program_tokens : null],
-      ["Learn exploration rounds", curriculum ? config.learn_explore_rounds : null],
-      ["Held-out exploration rounds", curriculum ? config.held_out_explore_rounds : null],
-      ["Genotype logging", curriculum ? (config.log_genotype ? "On · program and write-target counts" : "Off") : null],
       ["Evaluation batch size", curriculum ? config.batch_size : null],
       ["Tokens per test grid", curriculum ? config.tokens_per_test_grid : null],
-      ["Program cache", curriculum ? runtime.cache_dir : null],
-      ["Fitness", curriculum ? "Explore unseen grids, then optimize exact match and cell accuracy."
+      ["Fitness", curriculum ? "Own gain, transfer gain to the other folded demos, size cost, and crowding cost."
         : config.staged_fitness ? "Exact match, cell improvement, then a changed grid. Reuse ranks by helped and hurt demos."
         : config.grid_first ? "Exact grid match, then cell accuracy, then target log-probability gain"
         : puzzleLikelihood ? "Target log-probability gain over unsteered Qwen" : null],
@@ -698,7 +588,7 @@
     const puzzleLikelihood = trace.manifest?.config?.puzzle_metric === "target_logprob_gain";
     const gridFirst = trace.manifest?.config?.grid_first === true;
     const staged = trace.manifest?.config?.staged_arc === true;
-    const curriculum = staged && Number.isInteger(trace.manifest.config.learn_explore_rounds);
+    const curriculum = staged;
     document.title = gridSearch ? "ARC grid programs · Puzzle results"
       : isArc ? "ARC evolution · Puzzle results" : "Telepathy Evolution · Aggregate fitness";
     const points = curriculum ? [] : gridFirst ? gridFirstFitness(trace.problems || [])

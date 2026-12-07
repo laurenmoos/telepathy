@@ -53,10 +53,16 @@ def _own_exact(entry):
 
 def keep(entries, keys, population):
     """Every own-exact entry first, then the rest by fitness. Cut at population, but keep all own-exact."""
-    by_fitness = sorted(keys, key=lambda key: entries[key]["fitness"], reverse=True)
+    by_fitness = sorted(keys, key=lambda key: entries[key].get("fitness", ERROR_FITNESS), reverse=True)
     exact = [key for key in by_fitness if _own_exact(entries[key])]
     rest = [key for key in by_fitness if not _own_exact(entries[key])]
     return (exact + rest)[:max(population, len(exact))]
+
+
+def ranked(entries):
+    """Every key whose entry has no error: own-exact first, then by fitness."""
+    keys = [key for key, entry in entries.items() if not entry.get("error")]
+    return keep(entries, keys, len(keys))
 
 
 def _solved(entry):

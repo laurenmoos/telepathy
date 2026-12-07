@@ -16,6 +16,7 @@ the needed color from seeding. Nothing here calls the model.
 """
 
 from collections import namedtuple
+import hashlib
 import json
 import re
 
@@ -91,28 +92,6 @@ def describe(claim):
     return f"({where}) → {claim.output} · {len(claim.cover)} cell{'s' * (len(claim.cover) != 1)}"
 
 
-def instruction_effects(records, tasks, *, generalizing=True):
-    """Name each instruction tried alone in generation 0 by what it changed, per strength."""
-    names = {}
-    pattern = re.compile(r"^write\('([^']+)', (-?[0-9.]+)\)$")
-    for key, record in records.items():
-        if "/demo-" not in key or not record["generations"]:
-            continue
-        task = tasks[key]
-        input_grid = task["test"][0]["input"]
-        reference = grid_of(record["baseline"]["result"]["state"])
-        for event in record["generations"][0]["proposals"]:
-            entry = record["individuals"].get(event.get("child"))
-            match = pattern.match(entry["source"].strip()) if entry else None
-            if not match or entry["error"]:
-                continue
-            output = grid_of(entry["result"]["state"])
-            effects = changed(input_grid, output, reference)
-            if effects:
-                names[(match[1], float(match[2]))] = generalize(effects, cells(input_grid, output), enabled=generalizing)
-    return names
-
-
 def function_effects(feedback, unsteered, inputs, *, generalizing=True):
     """Name each migrated program by what it changed across the visible demos.
 
@@ -167,7 +146,7 @@ def color_names(missing, bank, rng, layers, stem):
     return derived
 
 
-FITTED_NAME = re.compile(r"fit_\w+?_r(\d+|x)_c(\d+|x)_i(\d+|x)_to_\d+_cell_\d+_\d+@\d+")
+FITTED_NAME = re.compile(r"fit_\w+?_r(\d+|x)_c(\d+|x)_i(\d+|x)_to_\d+_[0-9a-f]{8}_cell_\d+_\d+@\d+")
 
 
 def is_fitted_name(name):
@@ -176,11 +155,17 @@ def is_fitted_name(name):
 
 
 def fitted_name(stage, need, layer, site):
+    """A direction name for one fitted need at one cell.
+
+    The name ends its need part with a short hash of the need's cover. Two needs with the same
+    fields and different covers are fitted apart, so they must not share a name.
+    """
     def field(value):
         return "x" if value is None else str(value)
 
+    cover = hashlib.sha256(json.dumps(sorted(map(list, need.cover))).encode()).hexdigest()[:8]
     return (f"fit_{stage}_r{field(need.row)}_c{field(need.col)}_i{field(need.input)}"
-            f"_to_{need.output}_cell_{site[0] + 1}_{site[1] + 1}@{layer}")
+            f"_to_{need.output}_{cover}_cell_{site[0] + 1}_{site[1] + 1}@{layer}")
 
 
 def target_color_directions(bank, visible_demos):

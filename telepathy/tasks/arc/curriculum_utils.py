@@ -19,7 +19,7 @@ from ...log import log
 from . import evaluation, task as arc
 from ...model.live import load_frozen_model
 from ...finetune import evolution as ga
-from ...search.fitness import ERROR_FITNESS
+from ...search.fitness import ERROR_FITNESS, ranked
 
 
 def isolated_prompt(task, template):
@@ -69,11 +69,6 @@ def isolated_rollouts(prover, problem, codes, bank, cfg, scales=None):
     return rows
 
 
-def is_identity_baseline(row, task):
-    state = row["result"]["state"]
-    return bool(not row["error"] and state and json.loads(state) == [pair["input"] for pair in task["test"]])
-
-
 def prediction(row):
     result = row["result"]
     return dict(
@@ -87,32 +82,6 @@ def prediction(row):
 
 def comparisons(task, baseline, steered):
     return dict(examples=task["test"], baseline=prediction(baseline), steered=prediction(steered))
-
-
-def function_tests(feedback, unsteered, origins):
-    """Run the two function tests on each migrated program, from its visible results.
-
-    Exact test: on which demos the program reproduces the grid exactly, including the demo
-    it was learned on. Reuse test: on which other demos it gets more cells right than the
-    unsteered model, and on which it gets fewer.
-    """
-    tests = []
-    for item, origin in zip(feedback, origins, strict=True):
-        exact, helps, hurts = [], [], []
-        for demo, reference in zip(item["demos"], unsteered, strict=True):
-            if demo["error"]:
-                continue
-            if demo["exact"]:
-                exact.append(demo["demo"])
-            if demo["demo"] == origin + 1:
-                continue
-            delta = demo["cell_accuracy"] - (0.0 if reference["error"] else reference["cell_accuracy"])
-            if delta > 0:
-                helps.append(demo["demo"])
-            elif delta < 0:
-                hurts.append(demo["demo"])
-        tests.append(dict(source=item["source"], learned_on=origin + 1, exact_on=exact, helps=helps, hurts=hurts))
-    return tests
 
 
 def initial_directions(name, table_path, visible_demos, prover, cfg, profile):
@@ -199,7 +168,7 @@ def fit_need_direction(prover, problem, record, need, settings, bank, batch):
 
     entries = record["individuals"]
     by_grid = {}
-    for key in ga.survivors(entries, entries, len(entries), grid_first=True):
+    for key in ranked(entries):
         by_grid.setdefault(entries[key]["result"].get("state"), []).append(entries[key]["source"])
     programs, depth = [], 0
     while len(programs) < settings.get("programs", 16) and any(depth < len(group) for group in by_grid.values()):
@@ -321,11 +290,14 @@ class ArcRunner:
             self.save()
         return baselines[str(demo)]
 
-    def evaluate_own(self, demo, library, folded, *, run=None):
+    def evaluate_own(self, demo, library, folded, *, run=None, score=None):
         """The loop's `evaluate` for a run on `demo`: own score, then transfer to the other folded demos.
 
         `run` is the run's key, which ends with `demo`. It defaults to `(demo,)`.
+        `score` is the run.score block. It defaults to the configured one.
         """
+        score = score if score is not None else self.cfg["run"]["score"]
+        parsimony = score["parsimony"]
         run = tuple(run or (demo,))
         if run[-1] != demo:
             raise ValueError(f"{self.name}: run {run_text(run)} is not a run on demo {demo}")
@@ -336,15 +308,19 @@ class ArcRunner:
         others = [other for other in folded if other != demo]
         reuse = {name: sum(1 for other, gain in function.gains.items()
                            if other in folded and other != function.learned_on and gain > 0)
-                 for name, function in library.functions.items()}
+                 for name, function in library.functions.items()} if parsimony["reuse_discount"] else {}
 
         def evaluate(sources):
             bank = self.bank(library, run)
             mean = self.baseline(demo)["result"]["demonstration_logprob"]["mean"]
             rows = scored_rollouts(self.profile, self.prover, self.isolated(demo), isolated_rollouts, mean,
                                    list(sources), bank, self.cfg)
-            entries = [own_entry(source, row, reuse) for source, row in zip(sources, rows, strict=True)]
-            gaining = [entry for entry in entries if not entry["error"] and entry["own"]["gain"] > 0]
+            entries = [own_entry(source, row, reuse, measure=parsimony["measure"])
+                       for source, row in zip(sources, rows, strict=True)]
+            gaining = [entry for entry in entries if not entry["error"]
+                       and (entry["own"]["gain"] > 0 or not score["transfer_needs_own_gain"])]
+            if not score["transfer"]:
+                gaining = []
             for entry in gaining:
                 entry["transfer"] = {}
             for other in others if gaining else ():
@@ -415,12 +391,15 @@ class ArcRunner:
         return tuple(names), f"fitted under {fitted['programs']} programs", fitted["strength"]
 
 
-def own_entry(source, row, reuse):
-    """A loop entry from a verified own-demo row. Transfer is filled later, for children that gain."""
+def own_entry(source, row, reuse, *, measure="instructions"):
+    """A loop entry from a verified own-demo row. Transfer is filled later, for children that gain.
+
+    `instructions` is the program's size under `measure`. With measure "none" it is 0, so size costs nothing.
+    """
     result = row["result"]
     logprob = result.get("demonstration_logprob")
     try:
-        instructions = ga.instruction_count(source, reuse)
+        instructions = ga.instruction_count(source, reuse) if measure == "instructions" else 0.0
     except SyntaxError:
         instructions = 0.0
     return dict(
@@ -477,7 +456,7 @@ def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
             raise ValueError("Staged run inputs or settings changed. Use a new output directory.")
 
         trace["run_settings"] = dict(
-            generation_limit=fields["generations"], cache_dir=str(fields["cache_dir"]),
+            generation_limit=fields["generations"],
             prover_adapter=str(prover_adapter) if prover_adapter else None,
             writer_adapter=str(writer_adapter) if writer_adapter else None,
             require_bf16=fields["require_bf16"],

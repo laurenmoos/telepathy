@@ -71,13 +71,13 @@ def generation(record, operators, evaluate, *, bank_size, population, rng):
         proposal["child"] = by_source[source]
         cached_keys.append(proposal["child"])
     survivors_before = list(previous["survivors"]) if previous else []
-    counted = _ordered_unique(survivors_before + new_keys)
+    # A cached child joins the count, so it is scored again with this generation's crowding.
+    counted = _ordered_unique(survivors_before + new_keys
+                              + [key for key in cached_keys if not individuals[key].get("error")])
     baseline = record.get("baseline") or {}
     score_generation(individuals, counted, bank_size,
                      baseline_grid=(baseline.get("result") or {}).get("state"))
-    candidates = _ordered_unique(counted + [key for key in cached_keys
-                                            if not individuals[key].get("error")])
-    survivors = keep(individuals, candidates, population)
+    survivors = keep(individuals, counted, population)
     if survivors:
         best = max(watched(individuals[key]) for key in survivors)
     else:

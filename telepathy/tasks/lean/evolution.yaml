@@ -32,3 +32,13 @@ fitness_scoring:
 
 instruction_set:
   instruction_count: 6
+
+# How many children each generation makes, and which programs survive.
+mutation:
+  mutations: 3
+crossover:
+  crossovers: 5
+  conditional_crossovers: 3
+survivor_selection:
+  population: 10
+  generations: 6

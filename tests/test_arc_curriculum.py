@@ -4,16 +4,13 @@ from collections import Counter
 
 import pytest
 
-from telepathy.finetune import evolution
 from telepathy.finetune.evolution_config import resolve_pipeline
 from telepathy.tasks.arc.curriculum import run_curriculum
-from telepathy.tasks.arc.curriculum_utils import IsolatedCopyProblem, is_identity_baseline, isolated_prompt
+from telepathy.tasks.arc.curriculum_utils import IsolatedCopyProblem, isolated_prompt
 from telepathy.tasks.arc.eval_stage import finalists, practice
-from telepathy.tasks.arc.fitness import genotype_summary
 from telepathy.tasks.arc.library import Function, Library
 from telepathy.tasks.arc.regret import fitted_name
 from telepathy.tasks.arc.reporting import round_summary
-from telepathy.tasks.arc.task import grade
 
 HELD_OUT = {"input": [[0]], "output": [[7]]}     # 7 marks the held-out output
 TEST = {"input": [[0]], "output": [[9]]}
@@ -69,7 +66,7 @@ class FakeRunner:
                     result=dict(state=json.dumps([[[0]]]), passed=False, demonstration_accuracy=0.0,
                                 demonstration_logprob=dict(mean=-2.0, total_gain=0.0)))
 
-    def evaluate_own(self, demo, library, folded, *, run):
+    def evaluate_own(self, demo, library, folded, *, run, score):
         assert demo != self.held_out and self.held_out not in folded and run[-1] == demo
         self.seen("evaluate_own", [self.demos[other - 1] for other in folded])
         self.evaluate_calls[demo] += 1
@@ -290,14 +287,10 @@ def test_identity_control_uses_input_not_the_target_as_its_reference():
     assert grid == "[[1,2]]"
     assert prompt.endswith("Input grid:\n[[1,2]]\nOutput grid:")
     assert "[[3,4]]" not in prompt and "Copy" not in prompt
-    copied = {"error": None, "result": grade("[[[1,2]]]", task, demonstration_credit=True)}
-    solved = {"error": None, "result": grade("[[[3,4]]]", task, demonstration_credit=True)}
-    assert is_identity_baseline(copied, task)
-    assert not is_identity_baseline(solved, task)
     problem = IsolatedCopyProblem.__new__(IsolatedCopyProblem)
     problem.puzzle, problem.demonstration_credit, problem.measure_cells = task, True, False
     bare, = problem.verify([{"proof": "[[1,2]]", "error": None}])
-    assert is_identity_baseline(bare, task)
+    assert json.loads(bare["result"]["state"]) == [[[1, 2]]]
     assert bare["result"]["output"] == "[[1,2]]"
 
 
@@ -320,11 +313,9 @@ def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
         {"status": "evaluated", "child": "same_grid"},
         {"status": "cached", "child": "previous"},
     ]}
-    # The new-grid count comes from the one diversity count.
-    generation["diversity"] = evolution.arc_diversity(record, generation["proposals"])
     score = round_summary(target, record, generation)
-    assert score["text"].startswith("Generation 1 · 1 new grids from 2 valid guesses")
-    assert (score["new_grids"], score["valid_guesses"], score["duplicates"]) == (1, 2, 1)
+    assert score["text"].startswith("Generation 1 · best this round 3/4 cells")
+    assert (score["valid_guesses"], score["duplicates"]) == (2, 1)
     assert (score["round_best_cells"], score["previous_best_cells"], score["unsteered_cells"]) == (3, 2, 1)
     assert "best so far 3/4 vs 1/4 unsteered (+2 cells)" in score["text"]
     assert "up 1 this round" in score["text"]
@@ -334,27 +325,6 @@ def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
     assert score["round_best_cells"] is None
     assert score["best_cells"] == 3
     assert "no improvement this round" in score["text"]
-
-
-def test_genotype_summary_distinguishes_source_changes_from_write_targets():
-    entries = [{"source": source, "error": None}
-               for source in ["write('a', 1)", "write('a', 2)", "write('b', 1)"]]
-    assert genotype_summary(entries, {"a": (6,), "b": (6,)}) == {
-        "distinct_programs": 3, "distinct_write_target_sets": 2,
-    }
-
-
-def test_function_tests_report_exact_demos_and_reuse_against_unsteered():
-    from telepathy.tasks.arc.curriculum_utils import function_tests
-
-    def demo(number, accuracy, exact=False):
-        return dict(demo=number, cell_accuracy=accuracy, exact=exact, error=None)
-
-    unsteered = [demo(1, 0.0), demo(2, 0.3), demo(3, 0.6)]
-    feedback = [dict(source="source", demos=[demo(1, 1.0, True), demo(2, 1.0, True), demo(3, 0.3)])]
-    # The program was learned on demo 1 (origin 0).
-    test, = function_tests(feedback, unsteered, [0])
-    assert test == dict(source="source", learned_on=1, exact_on=[1, 2], helps=[2], hurts=[3])
 
 
 def test_a_reply_is_settled_only_when_more_tokens_cannot_change_its_grade():

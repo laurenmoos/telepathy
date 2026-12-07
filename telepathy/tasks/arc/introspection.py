@@ -62,8 +62,6 @@ def effects(entry, _bank, context):
 VIEWS = {
     "fitness": ("Target log-probability gain in nats, minus the cost of the program's instructions.",
                 lambda entry, _bank, _context: entry.get("fitness")),
-    "visible_results": ("The program's predicted grid, exactness, and cell accuracy on each visible demo.",
-                        lambda entry, _bank, context: context["visible_results"].get(entry["source"], [])),
     "parameter_types": ("What each call passes per parameter: a condition (True or False per cell, saying "
                         "which cells the function may write), a number, per-cell amounts, or a flag.",
                         parameter_types),

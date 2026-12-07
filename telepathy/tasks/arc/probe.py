@@ -1,4 +1,5 @@
 """Probe: try instructions and library functions without the target, and label each by what it changed."""
+import ast
 import re
 
 from telepathy.programs.vector import compile_program, overlapping_writes
@@ -18,15 +19,20 @@ def write_line(name, strength):
     return f"write({name!r}, {strength})"
 
 
+def normalized(source):
+    """The source as the other operators write it, so one program has one source string."""
+    return ast.unparse(ast.parse(source))
+
+
 def seed_children(bank, demo, strengths, library):
     """Generation 0: each instruction alone, each set of writes, then each library function."""
     children = []
     for source in initial_cell_programs(bank, demo, strengths):
         single = SINGLE_WRITE.match(source) or COLOR_WRITE.match(source)
         details = {"probe_key": f"{single[1]}@{float(single[2])}"} if single else {}
-        children.append(Child(source, "probe", [], details))
+        children.append(Child(normalized(source), "probe", [], details))
     for name in library.functions:
-        children.append(Child(library.link(f"{name}(everywhere, 1.0)"), "probe", [], {"probe_key": name}))
+        children.append(Child(normalized(library.link(f"{name}(everywhere, 1.0)")), "probe", [], {"probe_key": name}))
     return children
 
 
@@ -111,6 +117,7 @@ def make_probe(bank, library, demo, strengths, input_grid, *, write_once=True):
                 if line in base.splitlines():
                     continue
             try:
+                source = normalized(source)
                 program = compile_program(source, bank)
             except Exception:
                 continue

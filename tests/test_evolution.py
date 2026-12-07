@@ -625,3 +625,28 @@ def test_a_nested_call_costs_one_inside_the_body():
               "def fn_outer(x):\n    fn_inner(x)\n    write('b@6', x)\nfn_outer(1.0)")
     assert instruction_count(nested) == 4          # inner body 1 + outer body 2 + top call 1
     assert instruction_count(nested, {"fn_outer": 1}) == 3
+
+
+def test_a_copy_of_the_bundled_config_resolves_for_arc_and_lean(tmp_path):
+    import shutil
+
+    copy = tmp_path / "config.yaml"
+    shutil.copy(DEFAULT_PIPELINE, copy)
+    _, arc_fields, arc_cfg = resolve_pipeline(copy, {"task": "arc"})
+    _, _, bundled_arc_cfg = resolve_pipeline(None, {"task": "arc"})
+    assert arc_cfg["run"] == bundled_arc_cfg["run"]
+    assert arc_fields["generations"] == arc_cfg["run"]["stop"]["generations"]
+    assert arc_cfg["population"] == arc_cfg["run"]["survivors"]["population"]
+    lean, _, lean_cfg = resolve_pipeline(copy, {"task": "lean"})
+    bundled_lean, _, bundled_lean_cfg = resolve_pipeline(DEFAULT_PIPELINE, {"task": "lean"})
+    assert lean_cfg == bundled_lean_cfg
+    for section in ("mutation", "crossover", "survivor_selection"):
+        assert lean[section] == bundled_lean[section]
+    assert lean["survivor_selection"]["generations"] == 6 and lean_cfg["mutations"] == 3
+
+
+def test_arc_still_rejects_top_level_search_counts(tmp_path):
+    config = tmp_path / "arc.yaml"
+    config.write_text("mutation:\n  mutations: 7\n")
+    with pytest.raises(ValueError, match="tasks.arc.run.breed.mutation.budget"):
+        resolve_pipeline(config, {"task": "arc"})

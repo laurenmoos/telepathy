@@ -89,3 +89,29 @@ def test_run_resumes_after_a_failed_save():
     kwargs["save"] = lambda: None
     assert run(*args, **kwargs) == "limit"
     assert [g["number"] for g in record["generations"]] == [0, 1, 2, 3, 4, 5]
+
+
+def test_a_cached_child_is_scored_again_with_this_generations_crowding():
+    import math
+
+    states = {"aaaaa": "S", "bb": "T", "c": "T"}
+
+    def evaluate(sources):
+        entries = fake_evaluate(sources)
+        for entry in entries:
+            entry["result"]["state"] = states[entry["source"]]
+        return entries
+
+    record = fresh()
+    first = lambda rec, budget, rng: [Child("aaaaa", "m", []), Child("bb", "m", [])]
+    record["generations"].append(generation(record, [("m", first, None)], evaluate, bank_size=2, population=1,
+                                            rng=Random(0)))
+    by_source = {entry["source"]: key for key, entry in record["individuals"].items()}
+    assert record["generations"][0]["survivors"] == [by_source["aaaaa"]]
+    assert record["individuals"][by_source["bb"]]["components"]["crowding"] == 0.0
+    # "bb" comes back cached next to a new child with the same grid, so the two crowd each other.
+    second = lambda rec, budget, rng: [Child("bb", "m", []), Child("c", "m", [])]
+    generation(record, [("m", second, None)], evaluate, bank_size=2, population=10, rng=Random(0))
+    cached = record["individuals"][by_source["bb"]]
+    assert cached["components"]["crowding"] == pytest.approx(-math.log(2))
+    assert cached["fitness"] == pytest.approx(sum(cached["components"].values()))

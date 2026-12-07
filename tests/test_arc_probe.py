@@ -109,3 +109,15 @@ def test_least_known_lists_a_fitted_direction_by_its_real_name():
     assert fitted in names and "demo_2_cell_1_1@6" not in names
     # A fitted direction the run's bank does not hold is never probed.
     assert fitted not in {name for name, _ in least_known({}, BANK, Library({}), demo=1)}
+
+
+def test_probe_children_have_the_normalized_source():
+    import ast
+
+    # A survivor written with double quotes: the probe child must not keep that spelling.
+    record = {"labels": {}, "baseline": {}, "individuals": {"p1": {"source": 'write("demo_1_cell_1_1@6", 1.0)'}},
+              "generations": [{"survivors": ["p1"]}]}
+    children = make_probe(BANK, Library({}), 1, [1.0], [[0, 0]])(record, 2, random.Random(0))
+    assert [c.source for c in children] == ["write('demo_1_cell_1_1@6', 1.0)\nwrite('demo_1_cell_1_2@6', 1.0)"]
+    seeds = seed_children(BANK, 1, [1.0], Library({}))
+    assert all(c.source == ast.unparse(ast.parse(c.source)) for c in [*children, *seeds])

@@ -1,4 +1,4 @@
-"""Edit and combine programs that call functions, and ask the writer for one operation.
+"""Edit and combine programs that call functions, and ask the writer for one crossover.
 
 Two functions share a program by taking conditions that never hold on the same token, so each
 address (a layer and a token) is written by at most one of them.
@@ -16,7 +16,7 @@ from .introspection import shortlist_views
 from ...programs.vector import call, compile_program
 
 # The views the writer sees when the config does not list them.
-DEFAULT_WRITER_VIEWS = ("fitness", "visible_results", "parameter_types", "footprints", "query_prediction")
+DEFAULT_WRITER_VIEWS = ("fitness", "parameter_types", "footprints", "query_prediction")
 
 
 def mutate_writes(source, bank, rng):
@@ -135,34 +135,33 @@ def cross_calls(left, right, bank, rng):
                 yield source
 
 
-def read_selected_operation(reply, operation, shortlist, bank, conditions=()):
+def read_selected_operation(reply, shortlist, bank, conditions=()):
+    """Read the writer's crossover reply: two parents from the shortlist and the calls to combine."""
     response = parse_operation_reply(reply)
-    selected = [response.get("parent")] if operation == "mutation" else response.get("parents")
-    count = 1 if operation == "mutation" else 2
-    if (not isinstance(selected, list) or len(selected) != count
+    selected = response.get("parents")
+    if (not isinstance(selected, list) or len(selected) != 2
             or any(not isinstance(key, str) or key not in shortlist for key in selected)
-            or len(set(selected)) != count):
-        raise ValueError(f"Select {count} distinct parent programs from the shortlist")
+            or len(set(selected)) != 2):
+        raise ValueError("Select 2 distinct parent programs from the shortlist")
     sources = [shortlist[key]["source"] for key in selected]
-    if operation == "crossover":
-        calls = response.get("calls")
-        if not isinstance(calls, list):
-            raise ValueError("List the existing calls to combine")
-        indices = {}
-        for index, (parent, _) in enumerate(statement_choices(*sources)):
-            key = selected[parent]
-            indices.setdefault(key, []).append(index)
-        choices = []
-        for item in calls:
-            if (not isinstance(item, list) or len(item) not in (2, 3) or not isinstance(item[0], str)
-                    or item[0] not in indices or type(item[1]) is not int
-                    or not 0 <= item[1] < len(indices[item[0]])):
-                raise ValueError("Use existing call numbers from the selected parents")
-            index = indices[item[0]][item[1]]
-            # An optional third entry is a condition number for that call.
-            choices.append([index, item[2]] if len(item) == 3 and item[2] is not None else index)
-        response["calls"] = choices
-    return selected, read_operation(response, operation, sources, bank, conditions)
+    calls = response.get("calls")
+    if not isinstance(calls, list):
+        raise ValueError("List the existing calls to combine")
+    indices = {}
+    for index, (parent, _) in enumerate(statement_choices(*sources)):
+        key = selected[parent]
+        indices.setdefault(key, []).append(index)
+    choices = []
+    for item in calls:
+        if (not isinstance(item, list) or len(item) not in (2, 3) or not isinstance(item[0], str)
+                or item[0] not in indices or type(item[1]) is not int
+                or not 0 <= item[1] < len(indices[item[0]])):
+            raise ValueError("Use existing call numbers from the selected parents")
+        index = indices[item[0]][item[1]]
+        # An optional third entry is a condition number for that call.
+        choices.append([index, item[2]] if len(item) == 3 and item[2] is not None else index)
+    response["calls"] = choices
+    return selected, read_operation(response, "crossover", sources, bank, conditions)
 
 
 def without_definitions(source):
@@ -203,9 +202,9 @@ def function_lines(sources, library, bank=None):
     return list(lines.values())
 
 
-def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback, conditions=(), bank=None,
+def writer_candidate(shortlist, function_cache, writer, cfg, conditions=(), bank=None,
                      library=None):
-    """Ask the writer for one operation over the shortlist.
+    """Ask the writer for one crossover over the shortlist.
 
     With `library`, the writer sees no function bodies: each parent is shown without its
     `def`s, and each function it calls is shown as one line from `function_lines`.
@@ -215,11 +214,7 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
 
     choices = []
     for key, parent in shortlist.items():
-        source = shown(parent["source"])
-        if operation == "mutation":
-            nodes = [ast.unparse(node) for node in ast.parse(source).body]
-        else:
-            nodes = [line for _, line in statement_choices(source)]
+        nodes = [line for _, line in statement_choices(shown(parent["source"]))]
         choices.append(f"{key}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(nodes)))
     names = cfg.get("introspection", {}).get("writer", DEFAULT_WRITER_VIEWS)
     if library is None:
@@ -227,10 +222,9 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
     else:
         functions = {}
     parents, views = shortlist_views(names, shortlist, bank,
-                                     dict(visible_results=migration_feedback, functions=functions, library=library))
-    if operation == "crossover":
-        for item in parents:
-            item["source"] = shown(shortlist[item["id"]]["source"])
+                                     dict(functions=functions, library=library))
+    for item in parents:
+        item["source"] = shown(shortlist[item["id"]]["source"])
     context = {
         "views": views,
         "shortlist": parents,
@@ -240,7 +234,7 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
         context["functions"] = function_lines([parent["source"] for parent in shortlist.values()], library, bank)
     numbered = "\n".join(f"{i}: {condition['label']}  {condition['text']}"
                          for i, condition in enumerate(conditions))
-    prompt = cfg["prompts"][f"function_{operation}"].format(
+    prompt = cfg["prompts"]["function_crossover"].format(
         context=json.dumps(context, ensure_ascii=False), choices="\n\n".join(choices),
         conditions=numbered or "(none)",
     )

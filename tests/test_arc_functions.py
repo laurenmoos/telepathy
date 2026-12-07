@@ -57,23 +57,6 @@ def test_strength_edits_and_plain_stacking_leave_conditions_alone():
     assert automatic and all("input_color" not in program for program in automatic)
 
 
-def test_writer_selects_a_parent_from_the_shortlist_and_edits_it():
-    import json
-
-    from telepathy.tasks.arc.function_search import read_selected_operation
-
-    a = promote_function("write('a@0', 1)")
-    b = promote_function("write('b@0', 2)")
-    shortlist = {"p1": {"source": a}, "p2": {"source": b}}
-    replacement = next(iter(function_definitions(b).values()))["source"].replace("strength * 2 if", "strength * 3 if")
-    reply = json.dumps({"parent": "p2", "index": 0, "replacement": replacement})
-    parents, source = read_selected_operation(reply, "mutation", shortlist, BANK)
-    assert parents == ["p2"]
-    assert [write.name for write in compile_program(source, BANK)] == ["b@0"]
-    with pytest.raises(ValueError, match="shortlist"):
-        read_selected_operation(reply.replace('"p2"', '"p3"'), "mutation", shortlist, BANK)
-
-
 def test_breeder_receives_the_top_k_by_fitness():
     from random import Random
 
@@ -187,17 +170,13 @@ def test_writer_picks_numbered_conditions_and_the_code_writes_the_syntax():
     shortlist = {"p1": {"source": a}, "p2": {"source": b}}
     conditions = color_conditions([8])
     reply = json.dumps({"parents": ["p1", "p2"], "calls": [["p1", 0, 0], ["p2", 0, 1]]})
-    _, source = read_selected_operation(reply, "crossover", shortlist, BANK, conditions)
+    _, source = read_selected_operation(reply, shortlist, BANK, conditions)
     assert "([color == 8 for color in input_color], 1.0)" in source
     assert "([color != 8 for color in input_color], 1.0)" in source
     kept = json.dumps({"parents": ["p1", "p2"], "calls": [["p1", 0, 0], ["p2", 0]]})
-    assert read_selected_operation(kept, "crossover", shortlist, BANK, conditions)[1].endswith("(everywhere, 1.0)")
-    moved = json.dumps({"parent": "p2", "index": 1, "condition": 1})
-    _, source = read_selected_operation(moved, "mutation", shortlist, BANK, conditions)
-    assert source.endswith("([color != 8 for color in input_color], 1.0)")
-    assert function_definitions(source) == function_definitions(b)
-    with pytest.raises(ValueError, match="condition number"):
-        read_selected_operation(moved.replace('"condition": 1', '"condition": 9'), "mutation", shortlist, BANK, conditions)
+    assert read_selected_operation(kept, shortlist, BANK, conditions)[1].endswith("(everywhere, 1.0)")
+    with pytest.raises(ValueError, match="shortlist"):
+        read_selected_operation(reply.replace('"p2"', '"p3"'), shortlist, BANK, conditions)
 
 
 def test_parameters_can_be_of_any_type_and_each_operator_finds_its_own():
@@ -244,23 +223,23 @@ def test_writer_sees_the_configured_views_and_what_they_mean(tmp_path):
     name, = function_definitions(source)
     prompts = []
     writer = SimpleNamespace(generate=lambda messages, **_: prompts.append(messages[0]["content"]) or "{}")
-    cfg = dict(prompts={"function_mutation": "{context}"}, program_tokens=8, temperature=0.5)
-    writer_candidate("mutation", {"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
-                     writer, cfg, {}, (), bank)
+    cfg = dict(prompts={"function_crossover": "{context}"}, program_tokens=8, temperature=0.5)
+    writer_candidate({"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
+                     writer, cfg, (), bank)
     context = json.loads(prompts[0])
     assert context["shortlist"][0]["parameter_types"] == {name: {"where": "condition", "strength": "number"}}
-    assert set(context["views"]) == {"fitness", "visible_results", "parameter_types", "footprints", "query_prediction"}
+    assert set(context["views"]) == {"fitness", "parameter_types", "footprints", "query_prediction"}
     # A view left out of the config is neither computed nor described.
     cfg["introspection"] = {"writer": ["footprints"]}
-    writer_candidate("mutation", {"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
-                     writer, cfg, {}, (), bank)
+    writer_candidate({"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
+                     writer, cfg, (), bank)
     context = json.loads(prompts[1])
     assert list(context["views"]) == ["footprints"]
-    assert context["shortlist"] == [{"id": "p1", "footprints": {name: ["layer 0, any cell"]}}]
+    assert context["shortlist"] == [{"id": "p1", "footprints": {name: ["layer 0, any cell"]}, "source": source}]
     with pytest.raises(ValueError, match="Unknown introspection view: notes"):
         cfg["introspection"] = {"writer": ["notes"]}
-        writer_candidate("mutation", {"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
-                         writer, cfg, {}, (), bank)
+        writer_candidate({"p1": dict(source=source, result={})}, ProgramCache(tmp_path, "puzzle", {}),
+                         writer, cfg, (), bank)
 
 
 def test_footprint_names_the_spots_a_function_can_write():

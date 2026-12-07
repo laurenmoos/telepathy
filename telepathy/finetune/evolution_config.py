@@ -34,11 +34,16 @@ TASK_COMPONENTS = {
         "unchanged_solution_cost": "unchanged_proof_cost", "state_novelty_weight": "novelty_weight",
         "scope": "fitness_scope",
     }),
+    # Lean's search counts. ARC reads its own from tasks.arc.run.
+    "mutation": ("mutation", {}),
+    "crossover": ("crossover", {}),
+    "survivor_selection": ("survivor_selection", {}),
 }
 # ARC's blocks follow its outline: init, run, across runs, and the eval stage.
 ARC_COMPONENTS = {
     **{section: entry for section, entry in TASK_COMPONENTS.items()
-       if section not in ("instruction_extraction", "fitness_scoring")},
+       if section not in ("instruction_extraction", "fitness_scoring", "mutation", "crossover",
+                          "survivor_selection")},
     "init": ("init", {}),
     "run": ("run", {}),
     "across_runs": ("across_runs", {}),
@@ -276,6 +281,10 @@ def resolve_pipeline(path, overrides):
                     raise ValueError(f"Unknown GA setting: {section}.{key}")
                 merge_setting(f"{section}.{key}", pipeline[target], field, value)
 
+    if task == "arc":
+        # ARC fills these sections from its run block below.
+        for (section, _), _ in ARC_RUN_FIELDS.values():
+            pipeline.setdefault(section, {})
     components = [entries for name, entries in pipeline.items() if name != "baseline"]
     for entries in components:
         for key in entries.keys() & overrides.keys():

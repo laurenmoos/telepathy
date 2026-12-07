@@ -1,4 +1,5 @@
 import json
+import pytest
 import hashlib
 from pathlib import Path
 
@@ -113,3 +114,71 @@ def test_dashboard_uses_the_matching_held_out_demo_target(tmp_path):
     puzzle["train"][-1]["input"] = [[7]]
     puzzle_path.write_text(json.dumps(puzzle))
     assert "practice_demo" not in snapshot(trace_path, tmp_path)["problems"][0]
+
+
+def staged_trace(tmp_path):
+    """A trace in the shape the generic loop writes, from a full curriculum run with the fake runner."""
+    from tests.test_arc_curriculum import FakeRunner, puzzle_with, run
+
+    puzzle = puzzle_with(4)
+    runner, state = FakeRunner(puzzle), {}
+    run(puzzle, runner, state)
+    trace = {"version": 1, "manifest": {"config": {"task": "arc", "staged_arc": True, "grid_first": True,
+                                                    "run": {"stop": {"generations": 2}}}},
+             "problems": runner.trace["problems"], "staged_arc": {"toy": state}}
+    path = tmp_path / "evolution.json"
+    path.write_text(json.dumps(trace))
+    return path
+
+
+def test_dashboard_snapshot_reads_a_trace_from_the_generic_loop(tmp_path):
+    result = snapshot(staged_trace(tmp_path))
+    assert result["status"] == "ready", result.get("message")
+    state = result["staged_arc"]["toy"]
+    assert set(state) >= {"runs", "practice", "final_evaluation"}
+    assert {run["record"] for run in state["runs"].values()} <= {record["id"] for record in result["problems"]}
+
+
+# A minimal DOM: enough for the dashboard script to build its page without a browser.
+DOM_STUB = r"""
+class Node {
+  constructor(tag) { this.tag = tag; this.children = []; this.attributes = {}; this.textContent = ""; this.hidden = false; }
+  append(...nodes) { this.children.push(...nodes); }
+  replaceChildren(...nodes) { this.children = nodes; }
+  insertBefore(node) { this.children.unshift(node); }
+  setAttribute(name, value) { this.attributes[name] = value; }
+  get lastChild() { return this.children.at(-1); }
+  get text() { return [this.textContent, ...this.children.map(child => child.text)].join(" "); }
+}
+const nodes = {};
+globalThis.document = {
+  createElement: tag => new Node(tag),
+  createElementNS: (_, tag) => new Node(tag),
+  getElementById: id => nodes[id] ??= new Node(id),
+  set title(value) {},
+};
+globalThis.fetch = () => new Promise(() => {});
+globalThis.setTimeout = () => {};
+"""
+
+
+def test_dashboard_script_renders_a_trace_from_the_generic_loop(tmp_path):
+    import shutil
+    import subprocess
+
+    if shutil.which("node") is None:
+        pytest.skip("node is not installed")
+    html = (Path(__file__).parents[1] / "telepathy/eval/evolution_dashboard.html").read_text()
+    script = html[html.index("<script>") + len("<script>"):html.rindex("</script>")]
+    data = tmp_path / "snapshot.json"
+    data.write_text(json.dumps(snapshot(staged_trace(tmp_path))))
+    runner = tmp_path / "render.js"
+    runner.write_text(DOM_STUB + script + f"""
+render(JSON.parse(require("fs").readFileSync({json.dumps(str(data))}, "utf8")));
+console.log(nodes["demo-comparisons"].text);
+""")
+    result = subprocess.run(["node", str(runner)], capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    for words in ("Run 1-2", "toy/run-1-2", "stopped:", "library function", "Practice on the held-out demo",
+                  "Winner", "Final test", "Original ARC test"):
+        assert words in result.stdout
