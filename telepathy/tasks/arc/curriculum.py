@@ -93,11 +93,11 @@ def one_run(key, puzzle, runner, cfg, library, layout, *, save, report):
         report(title, {"text": f"start with {len(library.functions)} library functions"})
 
     def fit(need, record):
-        result = runner.fit_need(demo, record, need, breed["regret"]["fit"])
-        ctx.bank.update(runner.bank(library))
+        result = runner.fit_need(key, record, need, breed["regret"]["fit"])
+        ctx.bank.update(runner.bank(library, key))
         return result
 
-    ctx = RunContext(demo, pair, runner.bank(library), library, runner.writer, dict(cfg, run=run), fit)
+    ctx = RunContext(demo, pair, runner.bank(library, key), library, runner.writer, dict(cfg, run=run), fit)
     strengths = breed["probe"]["strengths"]
     write_once = cfg.get("ban_overlapping_writes", False)
     operators = dict(
@@ -120,7 +120,7 @@ def one_run(key, puzzle, runner, cfg, library, layout, *, save, report):
         if lines:
             report(f"{title} · gen {generation['number']} · Regret labels", {"text": " ‖ ".join(lines)})
 
-    reason = loop.run(record, operators_for, runner.evaluate_own(demo, library, layout.folded),
+    reason = loop.run(record, operators_for, runner.evaluate_own(demo, library, layout.folded, run=key),
                       bank_size=lambda: len(ctx.bank), population=run["survivors"]["population"],
                       stop=run["stop"], seed=cfg.get("seed", 0), save=save, after=after)
     report(title, {"text": f"stopped: {reason}"})
@@ -138,7 +138,9 @@ def promote_survivors(key, record, puzzle, runner, library, layout, cfg):
     """Turn the run's survivors into functions, and run each fully once on the other folded demos."""
     demo = key[-1]
     survivors = record["generations"][-1]["survivors"] if record["generations"] else []
-    bank = runner.bank(library)
+    bank = runner.bank(library, key)
+    # Only the directions fitted in this run travel with its functions; later runs see them through the library.
+    fitted_bank, fitted_labels = runner.fitted_for(key)
     kept = Library()
     for name in survivors:
         entry = record["individuals"][name]
@@ -151,8 +153,8 @@ def promote_survivors(key, record, puzzle, runner, library, layout, cfg):
         if entry["own"]["exact"]:
             function.exact.append(demo)
         function.directions = {direction: value for direction, value in function.directions.items()
-                               if direction in runner.fitted_bank}
-        function.direction_labels = {direction: runner.labels.get(direction, "") for direction in function.directions}
+                               if direction in fitted_bank}
+        function.direction_labels = {direction: fitted_labels.get(direction, "") for direction in function.directions}
         kept.add(function)
     others = [other for other in layout.folded if other != demo]
     if not kept.functions or not others:

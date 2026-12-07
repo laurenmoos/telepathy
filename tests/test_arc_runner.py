@@ -34,13 +34,14 @@ def demos_in(task):
 
 
 @pytest.fixture
-def fake_runner(monkeypatch):
+def fake_runner(monkeypatch, tmp_path):
     runner = ArcRunner.__new__(ArcRunner)
     runner.name, runner.demos, runner.held_out = "toy", DEMOS, 4
     runner.cfg = dict(batch_size=4)
     runner.prover, runner.profile = None, SimpleNamespace(call=lambda label, fn, *args, **kw: fn(*args, **kw))
     runner.state, runner.save = {}, lambda: None
-    runner.init_bank, runner.fitted_bank, runner.fit_cache = {}, {}, {}
+    runner.init_bank, runner.fitted = {}, {}
+    runner.path = tmp_path / "evolution.json"
     runner.libraries, runner.transfer_baselines = {}, {}
     runner.isolated = lambda demo: FakeProblem(f"toy/demo-{demo}", {"train": [], "test": [DEMOS[demo - 1]]})
     runner.problem = lambda name, task: FakeProblem(name, task)
@@ -127,11 +128,8 @@ def test_score_rows_report_exact_when_every_target_token_is_the_argmax():
     assert exact["exact"] is True and near["exact"] is False
 
 
-def test_a_fitted_direction_joins_the_bank_and_is_cached_by_demo_and_need(fake_runner, monkeypatch, tmp_path):
+def fit_once(monkeypatch, calls):
     import numpy as np
-    from telepathy.tasks.arc.regret import Claim
-
-    calls = []
 
     def fit(prover, problem, record, need, settings, bank, batch):
         calls.append(problem.name)
@@ -139,11 +137,49 @@ def test_a_fitted_direction_joins_the_bank_and_is_cached_by_demo_and_need(fake_r
                     history=[1.0, 0.5], seconds=0.0)
 
     monkeypatch.setattr(curriculum_utils, "fit_need_direction", fit)
-    fake_runner.fitted_labels, fake_runner.fitted_path = {}, tmp_path / "fitted.npz"
-    need = Claim(0, 0, None, 5, ((0, 0, 1, 5),))
-    names, note, strength = fake_runner.fit_need(1, {}, need, {})
-    assert fake_runner.fit_need(1, {}, need, {})[0] == names and calls == ["toy/demo-1"]
-    assert set(names) <= set(fake_runner.bank(Library({}))) and strength == 4.0
+
+
+def need():
+    from telepathy.tasks.arc.regret import Claim
+
+    return Claim(0, 0, None, 5, frozenset({(0, 0, 1, 5)}))
+
+
+def test_a_fitted_direction_joins_only_its_own_runs_bank_and_is_cached_by_run_and_need(fake_runner, monkeypatch):
+    calls = []
+    fit_once(monkeypatch, calls)
+    names, note, strength = fake_runner.fit_need((1,), {}, need(), {})
+    assert fake_runner.fit_need((1,), {}, need(), {})[0] == names and calls == ["toy/demo-1"]
+    assert all(name.startswith("fit_run1_") for name in names) and strength == 4.0
+    assert set(names) <= set(fake_runner.bank(Library({}), (1,)))
+
+
+def test_a_run_sees_a_fitted_direction_of_another_run_only_through_a_promoted_function(fake_runner, monkeypatch):
+    from telepathy.tasks.arc.library import Function
+
+    calls = []
+    fit_once(monkeypatch, calls)
+    names, _, _ = fake_runner.fit_need((1,), {}, need(), {})
+    # Run (2,) has an empty library; run (1, 2) has a library without the fitted direction.
+    assert not set(names) & set(fake_runner.bank(Library({}), (2,)))
+    assert not set(names) & set(fake_runner.bank(Library({}), (1, 2)))
+    own = fake_runner.bank(Library({}), (1,))
+    carrier = Function("fn_a", f"def fn_a(where, strength):\n    write({names[0]!r}, strength)", [], [], 1,
+                       directions={name: own[name] for name in names})
+    assert set(names) <= set(fake_runner.bank(Library({"fn_a": carrier}), (1, 2)))
+    # The same need in run (2,) gets a new fit with a different name.
+    second, _, _ = fake_runner.fit_need((2,), {}, need(), {})
+    assert calls == ["toy/demo-1", "toy/demo-2"] and not set(second) & set(names)
+
+
+def test_a_resumed_runner_reloads_each_runs_own_fits(fake_runner, monkeypatch):
+    calls = []
+    fit_once(monkeypatch, calls)
+    names, _, _ = fake_runner.fit_need((1,), {}, need(), {})
+    fake_runner.fitted = {}           # a new process: nothing in memory but the trace state and the files
+    assert set(names) <= set(fake_runner.bank(Library({}), (1,)))
+    assert fake_runner.fit_need((1,), {}, need(), {})[0] == names and calls == ["toy/demo-1"]
+    assert not set(names) & set(fake_runner.bank(Library({}), (2,)))
 
 
 def test_instructions_discount_a_function_by_the_other_folded_demos_it_helps(fake_runner):

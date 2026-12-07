@@ -138,10 +138,14 @@ def initial_directions(name, table_path, visible_demos, prover, cfg, profile):
 
 
 def load_fitted(path):
-    """Fitted regret directions live beside the table, so a resumed run can compile programs that use them."""
+    """One run's fitted regret directions live beside the table, so a resumed run can compile programs that use them."""
     if path.exists():
         return load_table(path, with_labels=True)
     return {}, {}
+
+
+def run_text(run):
+    return "-".join(map(str, run))
 
 
 def scored_rollouts(profile, prover, problem, generate, baseline_mean, codes, bank, cfg, scales=None):
@@ -226,9 +230,11 @@ def fit_need_direction(prover, problem, record, need, settings, bank, batch):
                 history=history, seconds=time.time() - began)
 
 
-def store_fitted(fitted_bank, fitted_labels, fitted_path, problem, need, fitted):
-    """Add one cell-bound entry per needed cell, all sharing the fitted direction, and save them."""
-    stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
+def store_fitted(fitted_bank, fitted_labels, fitted_path, stage, need, fitted):
+    """Add one cell-bound entry per needed cell, all sharing the fitted direction, and save them.
+
+    `stage` goes into each name, so two runs never give one name to two vectors.
+    """
     layer = fitted["layer"]
     names = []
     for site in fitted["sites"]:
@@ -265,21 +271,25 @@ class ArcRunner:
         visible = [pair for demo, pair in enumerate(self.demos, 1) if demo != held_out]
         self.table_path = path.parent / f"{name}-visible-directions.npz"
         self.init_bank, self.init_labels = initial_directions(name, self.table_path, visible, prover, cfg, profile)
-        self.fitted_path = path.parent / f"{name}-fitted-directions.npz"
-        self.fitted_bank, self.fitted_labels = load_fitted(self.fitted_path)
-        self.fit_cache = {}
-        # The library each demo's run scores against, so a fit compiles the run's programs.
+        # Directions fitted in each run, by run key text, loaded from the run's own file on first use.
+        self.fitted = {}
+        # The library each run scores against, so a fit compiles the run's programs.
         self.libraries = {}
         # Unsteered target score per folded demo, in its transfer task.
         self.transfer_baselines = {}
 
-    def bank(self, library):
-        """The init bank, then the library's directions, then the directions fitted in this puzzle."""
-        return library.bank(self.init_bank) | self.fitted_bank
+    def fitted_path(self, run):
+        return self.path.parent / f"{self.name}-fitted-run-{run_text(run)}.npz"
 
-    @property
-    def labels(self):
-        return self.init_labels | self.fitted_labels
+    def fitted_for(self, run):
+        """(bank, labels) of the directions fitted in one run. Other runs get them only through the library."""
+        if run_text(run) not in self.fitted:
+            self.fitted[run_text(run)] = load_fitted(self.fitted_path(run))
+        return self.fitted[run_text(run)]
+
+    def bank(self, library, run=None):
+        """The init bank, then the library's directions, then the directions fitted in this run only."""
+        return library.bank(self.init_bank) | (self.fitted_for(run)[0] if run else {})
 
     def report(self, stage, summary):
         log(f"{self.name} · {stage} · {summary['text']}")
@@ -311,19 +321,25 @@ class ArcRunner:
             self.save()
         return baselines[str(demo)]
 
-    def evaluate_own(self, demo, library, folded):
-        """The loop's `evaluate` for a run on `demo`: own score, then transfer to the other folded demos."""
+    def evaluate_own(self, demo, library, folded, *, run=None):
+        """The loop's `evaluate` for a run on `demo`: own score, then transfer to the other folded demos.
+
+        `run` is the run's key, which ends with `demo`. It defaults to `(demo,)`.
+        """
+        run = tuple(run or (demo,))
+        if run[-1] != demo:
+            raise ValueError(f"{self.name}: run {run_text(run)} is not a run on demo {demo}")
         self.refuse_held_out(demo)
         if self.held_out in folded:
             raise ValueError(f"{self.name}: the held-out demo {self.held_out} cannot be folded")
-        self.libraries[demo] = library
+        self.libraries[run] = library
         others = [other for other in folded if other != demo]
         reuse = {name: sum(1 for other, gain in function.gains.items()
                            if other in folded and other != function.learned_on and gain > 0)
                  for name, function in library.functions.items()}
 
         def evaluate(sources):
-            bank = self.bank(library)
+            bank = self.bank(library, run)
             mean = self.baseline(demo)["result"]["demonstration_logprob"]["mean"]
             rows = scored_rollouts(self.profile, self.prover, self.isolated(demo), isolated_rollouts, mean,
                                    list(sources), bank, self.cfg)
@@ -368,25 +384,34 @@ class ArcRunner:
                                self.bank(library or Library()), self.cfg)
         return rows if include_unsteered else rows[1:]
 
-    def fit_need(self, demo, record, need, settings):
-        """A fitted direction for a need on the run's own demo, cached by demo and need.
+    def fit_need(self, run, record, need, settings):
+        """A fitted direction for a need on the run's own demo, cached by run and need.
 
-        The fitted directions join this runner's bank, so `bank(...)` returns them.
+        The fitted directions join this run's bank only, so `bank(library, run)` returns them.
+        The outcome is kept in the trace state, so a resumed run does not fit the need again.
         Returns (direction names, note, strength) or None.
         """
-        key = (demo, need)
-        if key not in self.fit_cache:
-            self.fit_cache[key] = self.profile.call("regret_fit", self.fit_own, demo, record, need, settings)
-        return self.fit_cache[key]
+        run = tuple(run)
+        self.refuse_held_out(run[-1])
+        fits = self.state.setdefault("fits", {}).setdefault(run_text(run), {})
+        key = json.dumps(regret.claim_json(need))
+        if key not in fits:
+            fitted = self.profile.call("regret_fit", self.fit_own, run, record, need, settings)
+            fits[key] = list(fitted) if fitted is not None else None
+            self.save()
+        return None if fits[key] is None else (tuple(fits[key][0]), *fits[key][1:])
 
-    def fit_own(self, demo, record, need, settings):
+    def fit_own(self, run, record, need, settings):
+        demo = run[-1]
         problem = self.isolated(demo)
-        bank = self.bank(self.libraries.get(demo, Library()))
+        bank = self.bank(self.libraries.get(run, Library()), run)
         fitted = fit_need_direction(self.prover, problem, record, need, settings, bank, self.cfg["batch_size"])
         if fitted is None:
             return None
-        names = store_fitted(self.fitted_bank, self.fitted_labels, self.fitted_path, problem, need, fitted)
-        self.report(f"Run · demo {demo} · Regret fit", {"text": fit_summary(need, fitted)})
+        fitted_bank, fitted_labels = self.fitted_for(run)
+        names = store_fitted(fitted_bank, fitted_labels, self.fitted_path(run), "run" + run_text(run).replace("-", "_"),
+                             need, fitted)
+        self.report(f"Run {run_text(run)} · demo {demo} · Regret fit", {"text": fit_summary(need, fitted)})
         return tuple(names), f"fitted under {fitted['programs']} programs", fitted["strength"]
 
 

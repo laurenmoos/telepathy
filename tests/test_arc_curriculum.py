@@ -1,4 +1,5 @@
 import json
+import re
 from collections import Counter
 
 import pytest
@@ -37,9 +38,11 @@ class FakeRunner:
         self.trace = trace if trace is not None else {"problems": []}
         self.writer = None
         self.init_bank = {f"demo_{demo}_cell_1_1@6": (6, None, 0, 1, (0, 0)) for demo in range(1, self.held_out)}
-        self.fitted_bank, self.labels = {}, {}
+        self.fitted = {}                    # run key -> (bank, labels) of directions fitted in that run
         self.calls = []
         self.evaluate_calls = Counter()
+        self.batches = Counter()            # run key -> evaluated batches
+        self.sources = {}                   # run key -> every source evaluated in that run
 
     def seen(self, method, pairs):
         self.calls.append((method, json.dumps(pairs)))
@@ -50,8 +53,11 @@ class FakeRunner:
     def report(self, stage, summary):
         pass
 
-    def bank(self, library):
-        return library.bank(self.init_bank) | self.fitted_bank
+    def fitted_for(self, run):
+        return self.fitted.setdefault(tuple(run), ({}, {}))
+
+    def bank(self, library, run=None):
+        return library.bank(self.init_bank) | (self.fitted_for(run)[0] if run else {})
 
     def baseline(self, demo):
         assert demo != self.held_out
@@ -60,15 +66,20 @@ class FakeRunner:
                     result=dict(state=json.dumps([[[0]]]), passed=False, demonstration_accuracy=0.0,
                                 demonstration_logprob=dict(mean=-2.0, total_gain=0.0)))
 
-    def evaluate_own(self, demo, library, folded):
-        assert demo != self.held_out and self.held_out not in folded
+    def evaluate_own(self, demo, library, folded, *, run):
+        assert demo != self.held_out and self.held_out not in folded and run[-1] == demo
         self.seen("evaluate_own", [self.demos[other - 1] for other in folded])
         self.evaluate_calls[demo] += 1
         others = [other for other in folded if other != demo]
 
         def evaluate(sources):
+            self.batches[run] += 1
+            bank = self.bank(library, run)
             entries = []
             for source in sources:
+                # As the compiler would: every written direction must be in this run's bank.
+                assert set(re.findall(r"write\('([^']+)'", source)) <= set(bank), source
+                self.sources.setdefault(run, []).append(source)
                 gain = len(source) / 10
                 entries.append(dict(
                     source=source, error=None, write_lines=[1], instructions=1.0,
@@ -79,8 +90,11 @@ class FakeRunner:
 
         return evaluate
 
-    def fit_need(self, demo, record, need, settings):
-        return None
+    def fit_need(self, run, record, need, settings):
+        bank, labels = self.fitted_for(run)
+        name = f"fit_run{'_'.join(map(str, run))}_{len(bank)}@6"
+        bank[name], labels[name] = (6, None, 0, 1, (0, 0)), f"fitted in run {run}"
+        return (name,), "fitted", 1.0
 
     def rollout(self, sources, task, library=None, *, include_unsteered=False):
         self.seen("rollout", task)
@@ -153,27 +167,57 @@ def test_resume_skips_finished_runs_and_continues_the_open_one():
 
     def save():
         record = next((record for record in runner.trace["problems"] if record["id"] == "toy/run-1-3"), None)
-        if record is not None and len(record["generations"]) == 1 and not failed:
+        # Fail on the save after generation 2 is appended: generations 0 and 1 are on disk.
+        if record is not None and len(record["generations"]) == 3 and not failed:
             failed.append(True)
             raise RuntimeError("interrupted")
-        disk["saved"] = json.dumps(dict(state=state, trace=runner.trace))
+        disk["saved"] = json.dumps(dict(state=state, trace=runner.trace, fitted={
+            "-".join(map(str, key)): value for key, value in runner.fitted.items()}))
 
     with pytest.raises(RuntimeError, match="interrupted"):
         run(puzzle, runner, state, save)
     saved = json.loads(disk["saved"])
     assert set(saved["state"]["runs"]) == {"1", "1-2"}
+    open_record = next(record for record in saved["trace"]["problems"] if record["id"] == "toy/run-1-3")
+    assert [generation["number"] for generation in open_record["generations"]] == [0, 1]
+
     resumed = FakeRunner(puzzle, saved["trace"])
+    resumed.fitted = {tuple(map(int, key.split("-"))): tuple(value) for key, value in saved["fitted"].items()}
     run(puzzle, resumed, saved["state"])
     assert runner.evaluate_calls[1] == 1 and resumed.evaluate_calls[1] == 0
+    # The open run continues at generation 2: one more batch, and no generation number twice.
+    assert resumed.batches[(1, 3)] == 1
     by_id = {record["id"]: record for record in resumed.trace["problems"]}
     expected = {record["id"]: record for record in reference.trace["problems"]}
-    assert len(by_id["toy/run-1-3"]["generations"]) == len(expected["toy/run-1-3"]["generations"])
+    assert [generation["number"] for generation in by_id["toy/run-1-3"]["generations"]] == [0, 1, 2]
     assert by_id["toy/run-1-3"]["individuals"].keys() == expected["toy/run-1-3"]["individuals"].keys()
     assert saved["state"]["final_evaluation"]["program"] == reference_state["final_evaluation"]["program"]
 
     calls = len(resumed.calls)
     run(puzzle, resumed, saved["state"])
     assert len(resumed.calls) == calls
+
+
+def test_a_direction_fitted_in_one_run_reaches_another_only_through_the_library():
+    puzzle = puzzle_with(4)
+    runner, state = FakeRunner(puzzle), {}
+    cfg = settings()
+    # With no labels to match, regret fits a direction for each need.
+    cfg["run"]["breed"] = dict(cfg["run"]["breed"], regret=dict(cfg["run"]["breed"]["regret"], search=[]))
+    run_curriculum(puzzle, state, runner, cfg, save=lambda: None)
+    assert runner.fitted[(1,)][0], "run (1,) fitted no direction, so this test checks nothing"
+    library = Library.from_json(state["runs"]["1"]["library"])
+    carried = {name for function in library.functions.values() for name in function.directions}
+    assert carried and carried <= set(runner.fitted[(1,)][0])
+    for key, sources in runner.sources.items():
+        written = {name for source in sources for name in re.findall(r"write\('([^']+)'", source)}
+        from_run_1 = {name for name in written if re.fullmatch(r"fit_run1_\d+@6", name)}
+        if key == (1,):
+            continue
+        if key[0] != 1:
+            assert not from_run_1, key            # runs (2,) and (2, 3) never see run (1,)'s fits
+        else:
+            assert from_run_1 <= carried, key     # runs (1, 2) and (1, 3) see them only through the library
 
 
 def function(name, learned_on, gains):
