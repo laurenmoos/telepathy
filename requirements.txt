@@ -1,3 +1,0 @@
-mlx-lm; sys_platform == "darwin"   # the model (Qwen3-8B 4-bit) and its tokenizer
-numpy
-pyyaml

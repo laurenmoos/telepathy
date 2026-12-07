@@ -16,7 +16,7 @@ from .function_search import breed_functions
 from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
 from .introspection import traced
 from . import regret
-from .profiling import ArcProfile
+from .profiling import ArcProfile, TimedWriter
 from .reporting import best_cells, comparison_summary, migration_summary, round_summary
 from ...instructions.table import load_table, prompt_view, save_table
 from ...finetune.program_cache import ProgramCache
@@ -809,7 +809,7 @@ def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
                 state.pop("waiting_for_isolated_solves", None)
             state["generation_budget"] = fields["generations"]
             save()
-            puzzle = PuzzleStages(name, stages, state, prover, writer, fields, cfg, trace, path, save,
+            puzzle = PuzzleStages(name, stages, state, prover, TimedWriter(writer, profile), fields, cfg, trace, path, save,
                                   mx.random.seed, profile)
             results[name] = run_curriculum(
                 stages, state, puzzle.learn_patterns, puzzle.evaluate, puzzle.evolve_held_out, save, report=puzzle.report,

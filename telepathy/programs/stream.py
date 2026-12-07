@@ -184,8 +184,12 @@ def score(live, ids, target, code, table, first, per_token=False, positions=None
 
 def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", lenient=False, cap=None,
                   temperature=0.0, audits=None, capture_tokens=False, vectorized=False, steering_scales=None,
-                  measure_activations=False, output_context=None, fixed_batch=False, ban_overlapping_writes=False):
-    """Generate proofs for the same prompt using independent steering programs on batched GPU passes."""
+                  measure_activations=False, output_context=None, fixed_batch=False, ban_overlapping_writes=False,
+                  settled=None):
+    """Generate proofs for the same prompt using independent steering programs on batched GPU passes.
+
+    settled(text): optional; True when more tokens cannot change how the reply is graded. That lane
+    stops early, so a batch is not held up by one reply that never ends."""
     import mlx.core as mx
     from mlx_lm.models.cache import KVCache, make_prompt_cache
     from mlx_lm.sample_utils import make_sampler
@@ -271,6 +275,8 @@ def generate_many(live, ids, codes, table, first, max_tokens=300, stop="\n```", 
                 continue
             out[i].append(token)
             if stop in live.tok.decode(out[i][-8:]):
+                active[i] = False
+            elif settled is not None and settled(live.tok.decode(out[i])):
                 active[i] = False
         if any(active) and step + 1 < max_tokens:
             if compact:

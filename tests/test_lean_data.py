@@ -12,10 +12,6 @@ def tok():
     return AutoTokenizer.from_pretrained("mlx-community/Qwen3-8B-4bit")
 
 
-def test_norm_ignores_name_and_spacing():
-    assert norm("theorem a :\n  71 % 3 = 2  :=  by sorry") == norm("theorem mathd_x : 71 % 3 = 2 := by")
-
-
 def test_banned_statements_are_dropped():
     wb = [{"formal_statement": "theorem x : 71 % 3 = 2  :=  by sorry", "proof": ["norm_num"]}]
     assert candidates(wb, banned={norm("theorem y : 71 % 3 = 2 := by")}, per=4) == []

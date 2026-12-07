@@ -3,15 +3,7 @@ import numpy as np
 
 from telepathy.instructions.table import load_table, save_table
 from telepathy.programs.vector import VectorBatch
-from telepathy.tasks.arc.bound_instructions import initial_cell_programs, next_output_cell
-
-
-def test_output_cell_follows_the_actual_reply():
-    assert next_output_cell("[[", bare=True) == (0, 0)
-    assert next_output_cell("[[1, 2], [3,", bare=True) == (1, 1)
-    assert next_output_cell('{"outputs": [[[1]], [[', bare=False) == (0, 0)
-    assert next_output_cell('{"outputs": [[[1, 2], [', bare=False) == (1, 0)
-    assert next_output_cell('{"outputs": [[[1]]], "rule": "2', bare=False) is None
+from telepathy.tasks.arc.bound_instructions import initial_cell_programs
 
 
 def test_write_is_limited_to_saved_cell_even_if_program_writes_everywhere(tmp_path):

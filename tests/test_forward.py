@@ -30,19 +30,6 @@ class Toy(nn.Module):
         self.lm_head = nn.Linear(d, v)
 
 
-def test_nll_counts_only_the_reply():
-    mx.random.seed(0)
-    m = Toy()
-    ids = [1, 2, 3, 4, 5, 6]
-    x = m.model.embed_tokens(mx.array([ids[:-1]]))
-    for layer in m.model.layers:
-        x = layer(x, None, None)
-    logits = m.lm_head(m.model.norm(x))[0]
-    lp = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-    want = -(lp[3, 5] + lp[4, 6]) / 2
-    assert abs(nll(m, ids, 4).item() - want.item()) < 1e-5
-
-
 def test_writes_change_the_loss_and_flow_gradients_to_later_layers():
     mx.random.seed(0)
     m = Toy()

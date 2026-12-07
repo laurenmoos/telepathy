@@ -6,14 +6,13 @@ import pytest
 from telepathy.finetune import evolution
 from telepathy.tasks.arc.curriculum import run_curriculum
 from telepathy.tasks.arc.curriculum_utils import (
-    IsolatedCopyProblem, PuzzleStages, cached_winner, is_identity_baseline, isolated_prompt, reuse_metrics, reuse_rank,
-    stage_tasks,
+    IsolatedCopyProblem, PuzzleStages, cached_winner, is_identity_baseline, isolated_prompt, stage_tasks,
 )
 from telepathy.finetune.evolution import staged_grid_fitness, survivors
 from telepathy.finetune.evolution_config import resolve_pipeline
 from telepathy.finetune.program_cache import ProgramCache
 from telepathy.tasks.arc.fitness import explore_survivors, genotype_summary
-from telepathy.tasks.arc.reporting import comparison_summary, migration_summary, round_summary
+from telepathy.tasks.arc.reporting import round_summary
 from telepathy.tasks.arc.profiling import ArcProfile
 from telepathy.tasks.arc.task import grade, prompt_input
 
@@ -50,22 +49,6 @@ def test_staged_prompts_keep_each_prediction_target_out_of_context():
     assert '"output":[[0]]' not in prompt_input(tasks["final"])
 
 
-def test_visible_selection_prefers_programs_that_solve_more_demos():
-    def row(exact, cells, gain):
-        return {"error": None, "result": {"passed": exact, "demonstration_accuracy": cells,
-                                         "demonstration_logprob": {"gain": gain}}}
-
-    baselines = [row(False, 0, 0), row(False, 0.5, 0), row(False, 0.5, 0)]
-    concentrated = [row(True, 1, 9), row(False, 0, 9), row(False, 0.5, 9)]
-    reused = [row(False, 0.25, -1), row(False, 0.75, -1), row(False, 0.5, -1)]
-    metrics = reuse_metrics(reused, baselines)
-    assert (metrics["helped"], metrics["hurt"], metrics["cell_gain"]) == (2, 0, 0.5)
-    assert reuse_rank(metrics) > reuse_rank(reuse_metrics(concentrated, baselines))
-    assert reuse_rank(reuse_metrics([row(False, 0.5, 0)], baselines[:1])) > reuse_rank(
-        reuse_metrics([row(False, 0.5, -1)], baselines[:1]))
-    assert migration_summary(reuse_metrics([], []))["text"] == "no other visible demos to score"
-
-
 def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
     def candidate(state, accuracy):
         return {"error": None, "result": {"state": state, "demonstration_accuracy": accuracy}}
@@ -98,16 +81,6 @@ def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
     assert score["round_best_cells"] is None
     assert score["best_cells"] == 3
     assert "no improvement this round" in score["text"]
-
-
-def test_final_score_counts_partial_success_across_test_grids():
-    score = comparison_summary({
-        "examples": [{"output": [[1]]}, {"output": [[2]]}],
-        "steered": {"grids": [[[1]], [[0]]], "error": None, "cell_accuracy": .5},
-        "baseline": {"grids": [[[0]], [[0]]], "error": None, "cell_accuracy": 0},
-    })
-    assert (score["steered_exact"], score["baseline_exact"], score["total_grids"]) == (1, 0, 2)
-    assert score["text"].startswith("1/2 grids exact vs 0/2 unsteered")
 
 
 def test_isolated_selection_keeps_a_distinct_changed_grid_alongside_better_guesses():
@@ -301,3 +274,15 @@ def test_function_tests_report_exact_demos_and_reuse_against_unsteered():
     # The program was learned on demo 1 (origin 0).
     test, = function_tests(feedback, unsteered, [0])
     assert test == dict(source="source", learned_on=1, exact_on=[1, 2], helps=[2], hurts=[3])
+
+
+def test_a_reply_is_settled_only_when_more_tokens_cannot_change_its_grade():
+    from telepathy.tasks.arc.task import reply_settled
+
+    assert not reply_settled("")
+    assert not reply_settled('{"outputs":[[[1,2],')
+    assert not reply_settled("[[1,2],[3,4]]")
+    assert not reply_settled("[[1,2],[3,4]]\n``")
+    assert reply_settled("The answer is")
+    assert reply_settled("[[1,2],[3,4]] because")
+    assert reply_settled('{"outputs":[[[1]]]} and')

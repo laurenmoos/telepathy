@@ -27,3 +27,16 @@ class ArcProfile:
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             atomic_trace(self.path, dict(clock="elapsed wall time", nested_timings=True, timings=self.timings))
+
+
+class TimedWriter:
+    """The writer model, with each batch of written programs timed as `writer_generation`."""
+
+    def __init__(self, live, profile):
+        self._live, self._profile = live, profile
+
+    def generate_batch(self, *args, **kwargs):
+        return self._profile.call("writer_generation", self._live.generate_batch, *args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._live, name)
