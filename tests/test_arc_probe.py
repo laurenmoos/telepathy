@@ -46,7 +46,7 @@ def test_seed_children_label_single_writes_only():
 
 def test_label_names_what_changed_from_the_parent():
     claims = label([[3, 1]], [[4, 1]], [[3, 1]], generalizing=True)
-    assert [regret.describe(regret.claim_from_json(c)) for c in claims] == ["(row *, col *, input 3) → 4 · 1 cell"]
+    assert [regret.describe(regret.claim_from_json(c)) for c in claims] == ["(row 1, col 1, input 3) → 4 · 1 cell"]
     assert label([[3, 1]], None, [[3, 1]], generalizing=True) == []
 
 
