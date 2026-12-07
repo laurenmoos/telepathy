@@ -51,8 +51,9 @@ Lean supplies its theorem verifier, data preparation, and LoRA training.
 
 The shared program cache reuses activation directions, unsteered baselines,
 and evaluated steering programs across runs with matching problem inputs and
-evaluator settings. Imported programs can seed generation zero. Per-puzzle
-ARC uses `runs/arc-cache` by default, and Lean uses `runs/theorem-cache`.
+evaluator settings. Imported programs can seed generation zero. ARC uses
+`runs/arc-cache` by default, and Lean uses `runs/theorem-cache`. The ARC cache holds the
+instruction bank, the baselines, and the scored programs of each run, keyed by the run's demo and library.
 Use `--cache-dir` to set the location.
 
 ## ARC
@@ -65,11 +66,13 @@ Neither of those two files knows about ARC.
 
 List labeled puzzle JSONs in `tasks.arc.problem_selection.files`, or pass `--problem-file` once per puzzle.
 ARC extracts directions only from the visible demos.
-The search never sees the output of the held-out demo or the real test, except in the two scoring steps named in the eval stage.
+The search sees the held-out output only when the eval stage scores the finalists.
+It sees the real test output only for the final score.
 The config, this README, the adapter docstring and the
 [design note](docs/superpowers/specs/2026-12-06-generic-evolution-loop-design.md) use the same outline.
 The outline is init, run, across runs, and eval stage.
-A run breeds with probe, regret, mutation and crossover. Then it evaluates, scores, keeps survivors, and stops.
+A run breeds with probe, regret, mutation and crossover.
+Then it evaluates, scores, keeps survivors, and stops.
 
 ### Init
 
@@ -114,16 +117,19 @@ Least general generalization (anti-unification) merges effects into the most gen
 that no observed cell contradicts, such as "(row *, col *, input 3) → 4".
 
 **Breed: regret.** The config key is `tasks.arc.run.breed.regret` (budget 2).
-Regret is the backward pass, and it uses the target of the run's own demo.
+Regret looks at the target of the run's own demo.
 The best program's wrong cells become needs, generalized the same way against the target.
 Regret adds to the best program an instruction or function whose label matches a need.
 `search` names where it looks: `instructions`, `functions`, or both.
 Regret makes no child when the best program is already exact.
 
 If nothing matches, `derive` decides what happens.
-With `derive: fit`, regret fits a direction for the need under up to `fit.programs` programs from the run, each running in the same pass.
-Gradient steps turn the direction so that, added only at the need's own cells, it raises the needed output there and holds the chance of the other cells.
-The child writes it with one cell-bound write per needed cell, so it depends on no input-color rule.
+With `derive: fit`, regret fits a direction for the need.
+The fit runs under up to `fit.programs` programs from the run, all in the same pass.
+Gradient steps turn the direction so that it raises the needed output at the need's own cells.
+The same steps hold the chance of the output at the other cells.
+The child writes the direction with one cell-bound write per needed cell.
+So the child depends on no input-color rule.
 The code is `telepathy/instructions/fit.py`.
 Each run fits each need once, and the result is saved beside the direction table.
 Probe labels the new direction in a later generation.
@@ -175,12 +181,16 @@ fitness = gain on own demo
 A gain is the rise in target log probability over the unsteered model.
 `transfer` and `transfer_needs_own_gain` turn the second term on and gate it.
 `parsimony` sets the size term.
-With `measure: instructions`, each `read`, `write` and function call costs ln of the bank size, the nats needed to name one instruction.
-A function body pays for its reads and writes once, divided by 1 plus the number of other folded demos the function helps.
+With `measure: instructions`, each `read`, `write` and function call costs ln of the bank size.
+That cost is the nats needed to name one instruction.
+A function body pays for its reads and writes once.
+The cost is divided by 1 plus the number of other folded demos the function helps.
 `reuse_discount` turns that division on or off.
 An instruction that raises the target by less than its cost lowers the score.
 With `measure: none`, the size term is zero.
 Later we may try other size measures, such as cyclomatic complexity or an estimate of Kolmogorov complexity.
+The crowding cost is the last term of the fitness.
+It charges a program for each program in the run that predicted the same grid.
 `crowding: same_grid` counts the current survivors, the new children and the unsteered grid.
 Genotype logging counts distinct programs and write-target sets and does not affect selection.
 
@@ -188,8 +198,9 @@ Genotype logging counts distinct programs and write-target sets and does not aff
 The 10 programs with the highest fitness survive.
 A program that is exact on its own demo always survives.
 
-**Stop.** `tasks.arc.run.stop` sets three rules.
-A run stops after `generations` generations.
+**Stopping.** `tasks.arc.run.stop` sets three rules.
+A run stops after `generations` generations that follow generation 0.
+The default is 10.
 It stops after `patience` generations in a row where the best fitness rises by less than `min_gain` nats.
 The best fitness leaves out the crowding term.
 It stops at once when one survivor is exact on its own demo and on every other folded demo.
@@ -233,7 +244,8 @@ Final success requires an exact match on every test grid.
 The code is `telepathy/tasks/arc/eval_stage.py`.
 
 The program cache keys a run by its demo and its library.
-The run manifest has `curriculum_version` 9, so the program refuses older run directories.
+The run manifest has `curriculum_version` 9.
+So the program refuses older run directories.
 Use a fresh output directory.
 
 ```sh

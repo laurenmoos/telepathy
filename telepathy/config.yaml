@@ -9,7 +9,7 @@ tasks:
     # Init: read the first directions from the visible demos.
     init:
       layers: [6, 12, 18, 24, 27, 30]
-      # Test each cell instruction by itself and combine writes at each layer.
+      # The most cell-bound directions to keep from each demo.
       max_cells_per_demo: 64
       # Also keep one direction per color change in a demo. These are not bound to a
       # cell, so a condition on input_color decides where they are written.
@@ -32,9 +32,9 @@ tasks:
         #   target_color: the mean extraction contrast of demo cells with the needed color.
         regret:    {budget: 2, search: [instructions, functions], derive: fit,
                     fit: {layer: 27, strength: 4.0, programs: 16, steps: 12}}
-        # Run · breed · mutation: edits one write, number, or condition of a survivor.
+        # Run · breed · mutation: changes one thing: one instruction, one argument of one call, or one write inside one function.
         mutation:  {budget: 3}
-        # Run · breed · crossover: combines two survivors; the writer proposes one child
+        # Run · breed · crossover: joins the best program with a second parent; the writer proposes one child
         # every writer_interval generations, and at most `conditional` children add conditions.
         crossover: {budget: 5, conditional: 3, writer_interval: 4}
       # Run · score: own gain, transfer gain to the other folded demos, size cost, crowding cost.

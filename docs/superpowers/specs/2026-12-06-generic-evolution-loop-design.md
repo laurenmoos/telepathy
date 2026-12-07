@@ -117,6 +117,8 @@ The run manifest has `curriculum_version` 9, so the program refuses older run di
 
 # For the builder
 
+This half records the design as written before the build. "Today" here means the code before the build.
+
 ## Why
 
 Today the ARC search has special stages and special rounds. Generation 0 seeds. Rounds 1–2
