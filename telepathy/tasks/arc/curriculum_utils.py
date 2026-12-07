@@ -422,6 +422,7 @@ class PuzzleStages:
             colors=[-1, *sorted({cell for row in pair["input"] for cell in row})],
             write_once=cfg.get("ban_overlapping_writes", False),
             known={entry["source"] for entry in entries.values()},
+            site_colors={(r, c): value for r, row in enumerate(pair["input"]) for c, value in enumerate(row)},
         )
         if missing:
             title = self.stage_title(problem)

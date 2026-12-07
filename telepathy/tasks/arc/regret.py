@@ -201,7 +201,8 @@ def target_color_directions(bank, visible_demos):
     return derived, labels
 
 
-def children(best_source, best_key, found, derived, bank, rng, limit, *, strengths, colors, write_once, known):
+def children(best_source, best_key, found, derived, bank, rng, limit, *, strengths, colors, write_once, known,
+             site_colors=None):
     """Child programs: the best program plus one write or call aimed at a need.
 
     Matched instructions and functions come first, best coverage first. Then each need in
@@ -244,7 +245,7 @@ def children(best_source, best_key, found, derived, bank, rng, limit, *, strengt
             writes = compile_program(source, bank)
         except (ValueError, SyntaxError):
             continue
-        if source in seen or (write_once and overlapping_writes(writes, bank, colors) is not None):
+        if source in seen or (write_once and overlapping_writes(writes, bank, colors, site_colors) is not None):
             continue
         seen.add(source)
         details = dict(need=describe(need), need_cells=sorted(map(list, need.cover)), via=via)

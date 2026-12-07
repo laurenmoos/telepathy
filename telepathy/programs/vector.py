@@ -256,13 +256,15 @@ def static_value(value, color, in_reply):
     return STATIC_OPERATIONS[op](*known)
 
 
-def overlapping_writes(writes, table, colors=None):
+def overlapping_writes(writes, table, colors=None, site_colors=None):
     """Find two writes that are certain to land on the same layer and token.
 
     An address is a layer plus a token. A cell-bound direction only reaches the token before
     its own output cell. The check uses input colors and constants only, so a pair it reports
     would also be rejected by ban_overlapping_writes during the forward pass. Pairs that depend
-    on activation reads are left to that runtime check. Returns the two source lines, or None.
+    on activation reads are left to that runtime check. With `site_colors` (output cell ->
+    input color), a cell-bound write is only checked at its own cell's color. Returns the two
+    source lines, or None.
     """
     colors = range(-1, 10) if colors is None else colors
 
@@ -278,7 +280,11 @@ def overlapping_writes(writes, table, colors=None):
             if None not in sites and sites[0] != sites[1]:
                 continue
             bound = sites != (None, None)
-            for color in colors:
+            fixed = [s for s in sites if s is not None]
+            checked = colors
+            if fixed and site_colors is not None and tuple(fixed[0]) in site_colors:
+                checked = [site_colors[tuple(fixed[0])]]
+            for color in checked:
                 if color < 0 and bound:
                     continue
                 in_reply = True if bound or color >= 0 else UNKNOWN
