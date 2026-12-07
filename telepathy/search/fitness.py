@@ -29,10 +29,16 @@ def watched(entry):
     return sum(value for name, value in parts.items() if name != "crowding")
 
 
-def score_generation(entries, keys, bank_size):
-    """Count grids over keys, then write components and fitness for each key."""
+def score_generation(entries, keys, bank_size, *, baseline_grid=None):
+    """Count grids over keys, then write components and fitness for each key.
+
+    Errors are not counted. The unsteered grid (baseline_grid) counts as one program.
+    """
     grids = Counter(entries[key]["result"]["state"] for key in keys
-                    if entries[key].get("result") and entries[key]["result"].get("state"))
+                    if not entries[key].get("error")
+                    and entries[key].get("result") and entries[key]["result"].get("state"))
+    if baseline_grid:
+        grids[baseline_grid] += 1
     for key in keys:
         entry = entries[key]
         state = (entry.get("result") or {}).get("state")
@@ -68,7 +74,7 @@ def stop_reason(record, *, generations, patience, min_gain):
     individuals = record.get("individuals", {})
     if any(_solved(individuals[key]) for key in last["survivors"] if key in individuals):
         return "solved"
-    if last["number"] >= generations:
+    if len(history) - 1 >= generations:
         return "limit"
     if len(history) > patience:
         recent = history[-(patience + 1):]
