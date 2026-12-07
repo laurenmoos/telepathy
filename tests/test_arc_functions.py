@@ -46,38 +46,6 @@ def test_input_color_guard_uses_the_current_grid_cell():
     assert hook(0, mx.zeros((1, 3, 1))).reshape(-1).tolist() == [2.0, 0.0, 0.0]
 
 
-def test_functions_first_appear_at_migration():
-    from telepathy.tasks.arc.curriculum import run_curriculum
-
-    state = {}
-    pair = {"input": [[2]], "output": [[6]]}
-    task = {"train": [], "test": [pair]}
-    raw = "write('a@0', 1.0)"
-    reports = []
-
-    def learn(_):
-        assert not reports
-        return {"original": (raw, 0)}
-
-    def prepare(entries):
-        assert entries["original"][0] == raw
-        reports.append("prepared")
-        return {key: (promote_function(source), origin) for key, (source, origin) in entries.items()}
-
-    def evaluate(_, programs, *, likelihood):
-        assert reports and all(function_definitions(source) for source in programs if source)
-        return [dict(error=None, result=dict(passed=True, state="[[[6]]]", demonstration_accuracy=1.0))
-                for _ in programs]
-
-    def evolve(_, programs):
-        assert function_definitions(programs[0])
-        return {"source": programs[0], "program": "winner"}
-
-    tasks = {"isolated": [task], "visible": [task], "held_out": task, "final": task}
-    run_curriculum(tasks, state, learn, evaluate, evolve, lambda: None, prepare_generalization=prepare)
-    assert state["final_evaluation"]["program"] == "winner"
-
-
 def test_writer_is_optional_and_shared_with_an_operator_response(tmp_path):
     from random import Random
 
@@ -108,24 +76,14 @@ def test_writer_is_optional_and_shared_with_an_operator_response(tmp_path):
     assert name in function_definitions(child)
 
 
-def test_strength_edits_and_plain_stacking_leave_conditions_alone(tmp_path):
+def test_strength_edits_and_plain_stacking_leave_conditions_alone():
     from random import Random
 
-    from telepathy.tasks.arc.curriculum_utils import PuzzleStages
     from telepathy.tasks.arc.function_search import cross_calls, mutate_writes
 
-    raw_a = "write('a@0', 1.0)"
-    raw_b = "write('b@0', 2.0)"
-    run = PuzzleStages.__new__(PuzzleStages)
-    run.bank = {name: (0, None, 0.0, 1.0, (0, 0)) for name in BANK}
-    run.generalization_cache = ProgramCache(tmp_path, "puzzle", {})
-    run.state = {}
-    run.report = lambda *args: None
-    migrated = run.prepare_generalization({"one": (raw_a, 0), "two": (raw_b, 1)})
-    assert migrated == {"one": (promote_function(raw_a, run.bank), 0),
-                        "two": (promote_function(raw_b, run.bank), 1)}
-    a, b = [program for program, _ in migrated.values()]
-    automatic = list(mutate_writes(a, run.bank, Random(0))) + list(cross_calls(a, b, run.bank, Random(0)))
+    bank = {name: (0, None, 0.0, 1.0, (0, 0)) for name in BANK}
+    a, b = promote_function("write('a@0', 1.0)", bank), promote_function("write('b@0', 2.0)", bank)
+    automatic = list(mutate_writes(a, bank, Random(0))) + list(cross_calls(a, b, bank, Random(0)))
     assert automatic and all("input_color" not in program for program in automatic)
 
 

@@ -1,20 +1,217 @@
 import json
-from types import SimpleNamespace
+from collections import Counter
 
 import pytest
 
 from telepathy.finetune import evolution
-from telepathy.tasks.arc.curriculum import run_curriculum
-from telepathy.tasks.arc.curriculum_utils import (
-    IsolatedCopyProblem, PuzzleStages, cached_winner, is_identity_baseline, isolated_prompt, stage_tasks,
-)
-from telepathy.finetune.evolution import staged_grid_fitness, survivors
 from telepathy.finetune.evolution_config import resolve_pipeline
-from telepathy.finetune.program_cache import ProgramCache
-from telepathy.tasks.arc.fitness import explore_survivors, genotype_summary
+from telepathy.tasks.arc.curriculum import DEFAULTS, run_curriculum
+from telepathy.tasks.arc.curriculum_utils import IsolatedCopyProblem, is_identity_baseline, isolated_prompt
+from telepathy.tasks.arc.eval_stage import finalists, practice
+from telepathy.tasks.arc.fitness import genotype_summary
+from telepathy.tasks.arc.library import Function, Library
 from telepathy.tasks.arc.reporting import round_summary
-from telepathy.tasks.arc.profiling import ArcProfile
-from telepathy.tasks.arc.task import grade, prompt_input
+from telepathy.tasks.arc.task import grade
+
+HELD_OUT = {"input": [[0]], "output": [[7]]}     # 7 marks the held-out output
+TEST = {"input": [[0]], "output": [[9]]}
+
+
+def puzzle_with(count):
+    """Folded demo d outputs [[d]]; the last demo is the held-out one."""
+    train = [{"input": [[0]], "output": [[demo]]} for demo in range(1, count)]
+    return {"train": [*train, HELD_OUT], "test": [TEST]}
+
+
+def settings(generations=2):
+    run = dict(DEFAULTS["run"], stop=dict(generations=generations, patience=3, min_gain=0.5))
+    return dict(seed=0, ban_overlapping_writes=False, annotation={}, run=run, eval=DEFAULTS["eval"])
+
+
+class FakeRunner:
+    """Scores programs by length and records every grid it is handed, in call order."""
+
+    def __init__(self, puzzle, trace=None):
+        self.name, self.demos = "toy", puzzle["train"]
+        self.held_out = len(self.demos)
+        self.trace = trace if trace is not None else {"problems": []}
+        self.writer = None
+        self.init_bank = {f"demo_{demo}_cell_1_1@6": (6, None, 0, 1, (0, 0)) for demo in range(1, self.held_out)}
+        self.fitted_bank, self.labels = {}, {}
+        self.calls = []
+        self.evaluate_calls = Counter()
+
+    def seen(self, method, pairs):
+        self.calls.append((method, json.dumps(pairs)))
+
+    def seed_model(self, seed):
+        pass
+
+    def report(self, stage, summary):
+        pass
+
+    def bank(self, library):
+        return library.bank(self.init_bank) | self.fitted_bank
+
+    def baseline(self, demo):
+        assert demo != self.held_out
+        self.seen("baseline", [self.demos[demo - 1]])
+        return dict(source=None, error=None, write_lines=[],
+                    result=dict(state=json.dumps([[[0]]]), passed=False, demonstration_accuracy=0.0,
+                                demonstration_logprob=dict(mean=-2.0, total_gain=0.0)))
+
+    def evaluate_own(self, demo, library, folded):
+        assert demo != self.held_out and self.held_out not in folded
+        self.seen("evaluate_own", [self.demos[other - 1] for other in folded])
+        self.evaluate_calls[demo] += 1
+        others = [other for other in folded if other != demo]
+
+        def evaluate(sources):
+            entries = []
+            for source in sources:
+                gain = len(source) / 10
+                entries.append(dict(
+                    source=source, error=None, write_lines=[1], instructions=1.0,
+                    result=dict(state=json.dumps([[[len(source) % 6]]]), passed=False, demonstration_accuracy=0.0),
+                    own=dict(gain=gain, exact=False, cells=0.0),
+                    transfer={other: dict(gain=gain / 2, exact=False) for other in others}))
+            return entries
+
+        return evaluate
+
+    def fit_need(self, demo, record, need, settings):
+        return None
+
+    def rollout(self, sources, task, library=None, *, include_unsteered=False):
+        self.seen("rollout", task)
+
+        def row(source):
+            size = len(source) if source else 0
+            return dict(source=source, error=None, result=dict(
+                state=json.dumps([[[size % 6]]]), passed=False, demonstration_accuracy=(size % 5) / 5,
+                demonstration_logprob=dict(total_gain=size / 100)))
+
+        rows = [row(None), *map(row, sources)]
+        return rows if include_unsteered else rows[1:]
+
+
+def run(puzzle, runner, state, save=lambda: None):
+    return run_curriculum(puzzle, state, runner, settings(), save=save)
+
+
+def test_held_out_output_is_read_only_by_practice():
+    puzzle = puzzle_with(4)
+    runner, state = FakeRunner(puzzle), {}
+    run(puzzle, runner, state)
+    practice_at = next(i for i, (method, grids) in enumerate(runner.calls)
+                       if method == "rollout" and json.loads(grids)["test"] == [HELD_OUT])
+    assert all("[[7]]" not in grids for _, grids in runner.calls[:practice_at])
+    assert json.loads(runner.calls[practice_at][1])["train"] == puzzle["train"][:3]
+    # The final test sees every demo, the held-out one included, as context.
+    assert json.loads(runner.calls[-1][1]) == {"train": puzzle["train"], "test": [TEST]}
+    assert set(state["runs"]) == {"1", "1-2", "1-3", "2", "2-3"}
+    assert {record["id"] for record in runner.trace["problems"]} == {
+        "toy/run-1", "toy/run-1-2", "toy/run-1-3", "toy/run-2", "toy/run-2-3"}
+
+
+def test_two_and_three_demo_puzzles_finish():
+    for count, keys in ((2, {"1"}), (3, {"1", "2"})):
+        puzzle = puzzle_with(count)
+        runner, state = FakeRunner(puzzle), {}
+        final = run(puzzle, runner, state)
+        assert set(state["runs"]) == keys
+        assert final is state["final_evaluation"]
+        assert set(final) >= {"program", "baseline", "steered", "summary", "examples"}
+        assert final["program"] == state["practice"]["winner"]
+        json.dumps(state, allow_nan=False)
+
+
+def test_a_run_starts_with_the_library_of_its_prefix_runs():
+    puzzle = puzzle_with(4)
+    runner, state = FakeRunner(puzzle), {}
+    run(puzzle, runner, state)
+    first = Library.from_json(state["runs"]["1"]["library"])
+    assert first.functions and all(function.learned_on == 1 for function in first.functions.values())
+    # Each promoted function ran on the other folded demos and carries a gain for each.
+    assert all(set(function.gains) == {1, 2, 3} for function in first.functions.values())
+    record = next(record for record in runner.trace["problems"] if record["id"] == "toy/run-1-2")
+    seeds = [proposal for proposal in record["generations"][0]["proposals"]
+             if proposal.get("probe_key") in first.functions]
+    assert {proposal["probe_key"] for proposal in seeds} == set(first.functions)
+    record = next(record for record in runner.trace["problems"] if record["id"] == "toy/run-2")
+    assert not any(proposal.get("probe_key", "").startswith("fn_")
+                   for proposal in record["generations"][0]["proposals"])
+
+
+def test_resume_skips_finished_runs_and_continues_the_open_one():
+    puzzle = puzzle_with(4)
+    reference, reference_state = FakeRunner(puzzle), {}
+    run(puzzle, reference, reference_state)
+
+    runner, state = FakeRunner(puzzle), {}
+    disk, failed = {}, []
+
+    def save():
+        record = next((record for record in runner.trace["problems"] if record["id"] == "toy/run-1-3"), None)
+        if record is not None and len(record["generations"]) == 1 and not failed:
+            failed.append(True)
+            raise RuntimeError("interrupted")
+        disk["saved"] = json.dumps(dict(state=state, trace=runner.trace))
+
+    with pytest.raises(RuntimeError, match="interrupted"):
+        run(puzzle, runner, state, save)
+    saved = json.loads(disk["saved"])
+    assert set(saved["state"]["runs"]) == {"1", "1-2"}
+    resumed = FakeRunner(puzzle, saved["trace"])
+    run(puzzle, resumed, saved["state"])
+    assert runner.evaluate_calls[1] == 1 and resumed.evaluate_calls[1] == 0
+    by_id = {record["id"]: record for record in resumed.trace["problems"]}
+    expected = {record["id"]: record for record in reference.trace["problems"]}
+    assert len(by_id["toy/run-1-3"]["generations"]) == len(expected["toy/run-1-3"]["generations"])
+    assert by_id["toy/run-1-3"]["individuals"].keys() == expected["toy/run-1-3"]["individuals"].keys()
+    assert saved["state"]["final_evaluation"]["program"] == reference_state["final_evaluation"]["program"]
+
+    calls = len(resumed.calls)
+    run(puzzle, resumed, saved["state"])
+    assert len(resumed.calls) == calls
+
+
+def function(name, learned_on, gains):
+    return Function(name, f"def {name}(where, strength):\n    write('a', strength)", [], [], learned_on, gains=gains)
+
+
+def test_finalists_rank_by_gain_on_other_demos():
+    library = Library({
+        "fn_a": function("fn_a", 1, {1: 100.0, 2: 1.0}),
+        "fn_b": function("fn_b", 2, {2: 0.0, 1: 3.0, 3: 1.0}),
+        "fn_c": function("fn_c", 1, {1: 5.0}),
+        "fn_d": function("fn_d", 1, {2: 2.0}),
+    })
+    assert finalists(library, 3) == ["fn_b", "fn_d", "fn_a"]
+    assert finalists(library, 10) == ["fn_b", "fn_d", "fn_a", "fn_c"]
+
+
+def test_practice_picks_by_exact_then_cells_then_transfer_gain():
+    library = Library({
+        "fn_a": function("fn_a", 1, {2: 5.0}),
+        "fn_b": function("fn_b", 1, {2: 1.0}),
+        "fn_c": function("fn_c", 1, {2: 3.0}),
+    })
+    results = {"fn_a": (False, 0.5), "fn_b": (False, 0.9), "fn_c": (False, 0.9)}
+
+    def rollout(sources):
+        rows = []
+        for source in sources:
+            name = next(name for name in results if f"{name}(everywhere, 1.0)" in source)
+            exact, cells = results[name]
+            rows.append(dict(error=None, result=dict(passed=exact, demonstration_accuracy=cells, state="[]")))
+        return rows
+
+    chosen = practice(["fn_a", "fn_b", "fn_c"], library, rollout)
+    assert chosen["winner"] == "fn_c" and chosen["source"] == library.link("fn_c(everywhere, 1.0)")
+    assert [result["name"] for result in chosen["results"]] == ["fn_a", "fn_b", "fn_c"]
+    results["fn_a"] = (True, 0.0)
+    assert practice(["fn_a", "fn_b", "fn_c"], library, rollout)["winner"] == "fn_a"
 
 
 def test_identity_control_uses_input_not_the_target_as_its_reference():
@@ -35,25 +232,11 @@ def test_identity_control_uses_input_not_the_target_as_its_reference():
     assert bare["result"]["output"] == "[[1,2]]"
 
 
-def test_staged_prompts_keep_each_prediction_target_out_of_context():
-    demos = [{"input": [[i]], "output": [[i + 4]]} for i in range(1, 5)]
-    final = [{"input": [[9]], "output": [[0]]}]
-    tasks = stage_tasks({"train": demos, "test": final})
-
-    assert tasks["isolated"] == [{"train": [], "test": [demo]} for demo in demos[:-1]]
-    assert tasks["visible"][1] == {"train": [demos[0], demos[2]], "test": [demos[1]]}
-    assert '"output":[[6]]' not in prompt_input(tasks["visible"][1])
-    assert tasks["held_out"] == {"train": demos[:-1], "test": [demos[-1]]}
-    assert '"output":[[8]]' not in prompt_input(tasks["held_out"])
-    assert tasks["final"] == {"train": demos, "test": final}
-    assert '"output":[[0]]' not in prompt_input(tasks["final"])
-
-
 def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
     def candidate(state, accuracy):
         return {"error": None, "result": {"state": state, "demonstration_accuracy": accuracy}}
 
-    problem = SimpleNamespace(name="p/demo-1", puzzle={"test": [{"output": [[1, 2, 3, 4]]}]})
+    target = [[1, 2, 3, 4]]
     record = {
         "baseline": candidate("copy", .25),
         "individuals": {
@@ -63,62 +246,25 @@ def test_round_summary_reports_real_scores_and_only_counts_new_grids_once():
         },
         "generations": [],
     }
-    generation = {"phase": "explore", "number": 1, "proposals": [
+    generation = {"number": 1, "proposals": [
         {"status": "evaluated", "child": "better"},
         {"status": "evaluated", "child": "same_grid"},
         {"status": "cached", "child": "previous"},
     ]}
     # The new-grid count comes from the one diversity count.
     generation["diversity"] = evolution.arc_diversity(record, generation["proposals"])
-    score = round_summary(problem, record, generation, 2)
+    score = round_summary(target, record, generation)
+    assert score["text"].startswith("Generation 1 · 1 new grids from 2 valid guesses")
     assert (score["new_grids"], score["valid_guesses"], score["duplicates"]) == (1, 2, 1)
     assert (score["round_best_cells"], score["previous_best_cells"], score["unsteered_cells"]) == (3, 2, 1)
     assert "best so far 3/4 vs 1/4 unsteered (+2 cells)" in score["text"]
     assert "up 1 this round" in score["text"]
 
-    generation = {"phase": "exploit", "number": 3, "proposals": [{"status": "cached", "child": "better"}]}
-    score = round_summary(problem, record, generation, 2)
+    generation = {"number": 3, "proposals": [{"status": "cached", "child": "better"}]}
+    score = round_summary(target, record, generation)
     assert score["round_best_cells"] is None
     assert score["best_cells"] == 3
     assert "no improvement this round" in score["text"]
-
-
-def test_isolated_selection_keeps_a_distinct_changed_grid_alongside_better_guesses():
-    def candidate(grid, accuracy, score, *, active=True):
-        return dict(error=None, result=dict(state=grid, passed=False, demonstration_accuracy=accuracy,
-                                            demonstration_logprob={"gain": score}),
-                    active_writes=[1] if active else [], fitness=score)
-
-    baseline = candidate("baseline", 0, 0, active=False)
-    entries = {
-        "better": candidate("better", .5, -.5),
-        "another_better": candidate("another better", .25, -.2),
-        "copy": candidate("baseline", 0, 1),
-        "changed": candidate("changed", 0, .1),
-        "same_change": candidate("changed", 0, 0),
-        "invalid": candidate("", 0, 2),
-    }
-    for entry in entries.values():
-        entry["staged_fitness"] = staged_grid_fitness(entry, baseline)
-    assert entries["changed"]["staged_fitness"] == {"changed": True, "cell_gain": 0}
-    assert not entries["invalid"]["staged_fitness"]["changed"]
-    assert survivors(entries, entries, 2, grid_first=True) == ["better", "another_better"]
-    assert survivors(entries, ["copy", "changed"], 1, grid_first=True) == ["changed"]
-
-
-def test_exploration_prefers_new_grids_even_to_exact_seen_grids():
-    def candidate(state, accuracy, changed, *, exact=False):
-        return dict(error=None, result=dict(state=state, passed=exact), active_writes=[1], fitness=0.0,
-                    staged_fitness=dict(cell_gain=accuracy, changed=changed))
-
-    entries = {
-        "elite": candidate("target", .5, True, exact=True),
-        "copy": candidate("input", 0, False),
-        "different": candidate("new guess", -.25, True),
-        "duplicate": candidate("new guess", -.25, True),
-    }
-    assert explore_survivors(entries, entries, 2, seen={"target", "input"}) == ["different", "elite"]
-    assert survivors(entries, entries, 2) == ["elite", "copy"]
 
 
 def test_genotype_summary_distinguishes_source_changes_from_write_targets():
@@ -127,140 +273,6 @@ def test_genotype_summary_distinguishes_source_changes_from_write_targets():
     assert genotype_summary(entries, {"a": (6,), "b": (6,)}) == {
         "distinct_programs": 3, "distinct_write_target_sets": 2,
     }
-
-
-def test_arc_exploration_counts_breeding_rounds_and_exploitation_recovers_archive_winner(monkeypatch):
-    run = object.__new__(PuzzleStages)
-    run.name = "puzzle"
-    run.profile = ArcProfile()
-    run.cfg = dict(seed=0, population=2, log_genotype=False)
-    run.bank, run.writer, run.path = {}, None, "trace"
-    run.seed_model = run.save = lambda *args: None
-    exact = dict(error=None, result=dict(state="target", passed=True, demonstration_accuracy=1),
-                 active_writes=[1], fitness=0)
-    record = {
-        "baseline": {"result": {"state": "input", "demonstration_accuracy": 0,
-                                "demonstration_logprob": {"mean": -1}}},
-        "individuals": {"archived_exact": exact},
-        "generations": [],
-    }
-    calls = []
-
-    def advance(record, bank, writer, evaluate, cfg, rng, *, seeds, select, parent_pool):
-        calls.append((cfg["explore"], select is not None, parent_pool))
-        generation = {"number": len(record["generations"]), "proposals": [], "survivors": []}
-        record["generations"].append(generation)
-        return generation
-
-    monkeypatch.setattr(evolution, "advance", advance)
-    problem = SimpleNamespace(name="puzzle", puzzle={"test": [{"output": [[1]]}]})
-    for _ in range(4):
-        run.advance(problem, record, None, explore_rounds=2)
-
-    assert [generation["phase"] for generation in record["generations"]] == [
-        "seed", "explore", "explore", "exploit",
-    ]
-    assert calls == [(True, True, None)] * 3 + [(False, False, ["archived_exact"])]
-
-
-def test_curriculum_seeds_held_out_evolution_and_tests_its_winner_once():
-    demos = [{"input": [[i]], "output": [[i + 4]]} for i in range(1, 5)]
-    tasks = stage_tasks({"train": demos, "test": [{"input": [[9]], "output": [[0]]}]})
-    state, calls, checkpoints, progress = {}, [], [], []
-
-    def save():
-        if "visible_progress" in state:
-            progress.append(state["visible_progress"]["completed"])
-        else:
-            checkpoints.append(list(state)[-1])
-
-    def evaluate(task, codes, *, likelihood):
-        color = task["test"][0]["input"][0][0]
-        calls.append((color, codes, likelihood))
-        if not likelihood:
-            assert checkpoints == ["visible_reuse", "held_out_transfer"]
-        return [{"error": None, "result": {
-            "state": "[[[1]]]", "passed": exact,
-            "demonstration_accuracy": float(exact), "demonstration_logprob": {"gain": 0},
-        }} for exact in (
-            [False, color == 1, color in (2, 3)] if likelihood else [False, False]
-        )]
-
-    def learn(isolated):
-        assert isolated == tasks["isolated"]
-        return {"fits_one": ("code_a", 0), "fits_two": ("code_b", 0)}
-
-    def evolve(task, seeds):
-        assert checkpoints == ["visible_reuse"]
-        assert task == tasks["held_out"]
-        assert seeds == ("code_b", "code_a")
-        calls.append("held_out_evolution")
-        return {"program": "held_out_winner", "source": "evolved_code"}
-
-    assert run_curriculum(tasks, state, learn, evaluate, evolve, save) == ("code_b", "code_a")
-    assert calls == [
-        (1, [None, "code_a", "code_b"], True),
-        (2, [None, "code_a", "code_b"], True),
-        (3, [None, "code_a", "code_b"], True),
-        "held_out_evolution",
-        (9, [None, "evolved_code"], False),
-    ]
-    assert state["visible_reuse"]["program"] == "fits_two"
-    assert progress == [0, 1, 2, 3]
-    assert checkpoints == ["visible_reuse", "held_out_transfer", "final_evaluation"]
-    assert state["final_evaluation"]["program"] == "held_out_winner"
-    resumed_state = json.loads(json.dumps(state))
-    assert run_curriculum(tasks, resumed_state, learn, evaluate, evolve, save) == ("code_b", "code_a")
-    assert len(calls) == len(tasks["visible"]) + 2
-
-
-def test_curriculum_pauses_explicitly_and_rejects_empty_migration():
-    tasks = {"isolated": [], "visible": []}
-    assert run_curriculum(tasks, {}, lambda _: None, None, None, None) is None
-    with pytest.raises(ValueError, match="at least one learned candidate"):
-        run_curriculum(tasks, {}, lambda _: {}, None, None, None)
-    with pytest.raises(ValueError, match="migration must have at least one candidate"):
-        run_curriculum(tasks, {"visible_reuse": {"seeds": []}}, None, None, None, None)
-
-
-def test_final_candidate_can_come_from_a_previous_held_out_search(tmp_path):
-    task = {"train": [], "test": [{"input": [[1]], "output": [[2]]}]}
-    cache = ProgramCache(tmp_path, task, {"stage": "held-out"})
-    table = tmp_path / "directions.npz"
-    table.write_bytes(b"shared directions")
-    baseline = {"error": None, "result": {"state": "[[[1]]]", "passed": False}}
-    with cache.locked():
-        cache.initialize(baseline, table)
-    exact = {"error": None, "source": "previous winner", "fitness": 0.2, "active_writes": [1],
-             "result": {"state": "[[[2]]]", "passed": True}, "staged_fitness": {"cell_gain": 1, "changed": True}}
-    current = dict(exact, source="current winner", fitness=0.8, result=baseline["result"],
-                   staged_fitness={"cell_gain": 0, "changed": False})
-    cache.publish([exact, current])
-
-    winner = cached_winner(cache, {"id": "p/held-out", "baseline": baseline, "individuals": {"p00001": current}}, task)
-
-    assert winner["source"] == exact["source"]
-    assert winner["steered"]["exact"]
-
-
-def test_flat_optimize_rounds_counts_only_the_latest_rounds_without_gain():
-    from telepathy.tasks.arc.curriculum_utils import flat_optimize_rounds
-
-    def generation(phase, best, previous):
-        return {"phase": phase, "score_summary": {"best_cells": best, "previous_best_cells": previous}}
-
-    record = {"generations": [
-        generation("seed", 3, None),
-        generation("explore", 3, 3),
-        generation("exploit", 4, 3),
-        generation("exploit", 4, 4),
-        generation("exploit", 4, 4),
-    ]}
-    assert flat_optimize_rounds(record) == 2
-    record["generations"].append(generation("exploit", 5, 4))
-    assert flat_optimize_rounds(record) == 0
-    # Explore rounds never count toward the stop.
-    assert flat_optimize_rounds({"generations": [generation("explore", 3, 3)] * 3}) == 0
 
 
 def test_function_tests_report_exact_demos_and_reuse_against_unsteered():
@@ -286,3 +298,17 @@ def test_a_reply_is_settled_only_when_more_tokens_cannot_change_its_grade():
     assert reply_settled("The answer is")
     assert reply_settled("[[1,2],[3,4]] because")
     assert reply_settled('{"outputs":[[[1]]]} and')
+
+
+def test_regret_children_get_their_achieved_label_and_a_verdict():
+    from telepathy.tasks.arc.curriculum import label_regret
+
+    def entry(grid):
+        return {"error": None, "result": {"state": json.dumps([grid])}}
+
+    record = {"individuals": {"p00001": entry([[3, 1]]), "p00002": entry([[4, 1]])}}
+    event = {"operator": "regret", "status": "evaluated", "child": "p00002", "parents": ["p00001"],
+             "need": "cell 1 → 4", "need_cells": [[0, 0, 3, 4], [0, 1, 1, 4]], "via": "write"}
+    lines = label_regret(record, {"proposals": [event]}, [[3, 1]], generalizing=True)
+    assert event["verdict"] == "partly" and event["achieved"] == ["(row 1, col 1, input 3) → 4 · 1 cell"]
+    assert lines == ["write: meant cell 1 → 4 · did (row 1, col 1, input 3) → 4 · 1 cell · partly"]

@@ -165,3 +165,10 @@ def test_rollout_returns_one_row_per_source_with_gain_against_the_unsteered_mode
     monkeypatch.setattr(evaluation, "generate_arc_scored_rollouts", generate)
     row, = fake_runner.rollout(["gains"], {"train": DEMOS[:2], "test": [DEMOS[2]]})
     assert row["code"] == "gains" and row["result"]["demonstration_logprob"]["total_gain"] == pytest.approx(2.0)
+
+
+def test_baseline_and_evaluate_own_refuse_the_held_out_demo(fake_runner):
+    with pytest.raises(ValueError, match="held-out"):
+        fake_runner.baseline(4)
+    with pytest.raises(ValueError, match="held-out"):
+        fake_runner.evaluate_own(4, Library({}), folded=[1, 2, 3])

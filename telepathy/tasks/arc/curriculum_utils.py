@@ -1,39 +1,25 @@
 """Puzzle setup, evaluation, and checkpoints for the ARC curriculum."""
 
-from enum import StrEnum
 from functools import partial
 import hashlib
 import json
 import math
-import random
 import re
 import time
 
 import numpy as np
 
-from .bound_instructions import extract_cell_instructions, initial_cell_programs
-from .functions import function_definitions, promote_function
-from .function_search import breed_functions
-from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
+from .bound_instructions import extract_cell_instructions
 from .introspection import traced
 from .library import Library
 from . import regret
 from .profiling import ArcProfile, TimedWriter
-from .reporting import best_cells, comparison_summary, migration_summary, round_summary
 from ...instructions.table import load_table, prompt_view, save_table
-from ...finetune.program_cache import ProgramCache
 from ...log import log
 from . import evaluation, task as arc
 from ...model.live import load_frozen_model
 from ...finetune import evolution as ga
 from ...search.fitness import ERROR_FITNESS
-
-
-class CurriculumStage(StrEnum):
-    LEARN = "isolated"
-    MIGRATE = "visible_reuse"
-    EVOLVE_HELD_OUT = "held_out_transfer"
-    FINAL_TEST = "final_evaluation"
 
 
 def isolated_prompt(task, template):
@@ -88,43 +74,6 @@ def is_identity_baseline(row, task):
     return bool(not row["error"] and state and json.loads(state) == [pair["input"] for pair in task["test"]])
 
 
-def stage_tasks(puzzle):
-    fold = arc.demonstration_fold(puzzle)
-    visible = fold["train"]
-    return {
-        "isolated": [{"train": [], "test": [pair]} for pair in visible],
-        "visible": [{"train": visible[:i] + visible[i + 1:], "test": [pair]} for i, pair in enumerate(visible)],
-        "held_out": fold,
-        "final": puzzle,
-    }
-
-
-def reuse_metrics(rows, baselines):
-    results = [row["result"] if not row["error"] else {} for row in rows]
-    refs = [row["result"] if not row["error"] else {} for row in baselines]
-    deltas = [result.get("demonstration_accuracy", 0.0) - baseline.get("demonstration_accuracy", 0.0)
-              for result, baseline in zip(results, refs, strict=True)]
-    gains = [result.get("demonstration_logprob", {}).get("gain") for result in results]
-    count = len(results)
-    return dict(
-        examples=count,
-        helped=sum(delta > 0 for delta in deltas),
-        helped_examples=[i for i, delta in enumerate(deltas) if delta > 0],
-        hurt=sum(delta < 0 for delta in deltas),
-        exact=sum(result.get("passed") is True for result in results),
-        cell_gain=sum(deltas),
-        cell_accuracy=sum(result.get("demonstration_accuracy", 0.0) for result in results) / count if count else None,
-        baseline_cell_accuracy=sum(ref.get("demonstration_accuracy", 0.0) for ref in refs) / count if count else None,
-        logprob_gain=sum(gains) / count if gains and all(gain is not None for gain in gains) else None,
-    )
-
-
-def reuse_rank(metrics):
-    gain = metrics["logprob_gain"]
-    return metrics["helped"], -metrics["hurt"], metrics["exact"], metrics["cell_gain"], (
-        gain if gain is not None else float("-inf"))
-
-
 def prediction(row):
     result = row["result"]
     return dict(
@@ -138,16 +87,6 @@ def prediction(row):
 
 def comparisons(task, baseline, steered):
     return dict(examples=task["test"], baseline=prediction(baseline), steered=prediction(steered))
-
-
-def migration_scores(entries, folds):
-    scores = []
-    for column, (_, (_, origin)) in enumerate(entries, 1):
-        others = [i for i in range(len(folds)) if i != origin]
-        score = reuse_metrics([folds[i][column] for i in others], [folds[i][0] for i in others])
-        score["helped_examples"] = [others[i] + 1 for i in score["helped_examples"]]
-        scores.append(score)
-    return scores
 
 
 def function_tests(feedback, unsteered, origins):
@@ -174,109 +113,6 @@ def function_tests(feedback, unsteered, origins):
                 hurts.append(demo["demo"])
         tests.append(dict(source=item["source"], learned_on=origin + 1, exact_on=exact, helps=helps, hurts=hurts))
     return tests
-
-
-def migrate_patterns(tasks, candidates, state, evaluate, save):
-    if not candidates:
-        raise ValueError("ARC migration requires at least one learned candidate")
-    entries = list(candidates.items())
-    codes = [None, *(source for _, (source, _) in entries)]
-    folds = []
-    state["visible_progress"] = dict(completed=0, total=len(tasks), candidates=len(entries))
-    save()
-    for task in tasks:
-        folds.append(evaluate(task, codes, likelihood=True))
-        state["visible_progress"]["completed"] = len(folds)
-        save()
-    scores = migration_scores(entries, folds)
-    ranked = sorted(range(len(entries)), key=lambda i: reuse_rank(scores[i]), reverse=True)
-    best = ranked[0]
-    diverse = {}
-    for i in ranked:
-        diverse.setdefault(tuple(scores[i]["helped_examples"]), i)
-    representatives = set(diverse.values())
-    seed_order = [*diverse.values(), *(i for i in ranked if i not in representatives)]
-    # Each program's result on each visible demo, computed once. The function tests read these.
-    feedback = [
-        dict(source=source, demos=[dict(demo=i + 1, **prediction(fold[column])) for i, fold in enumerate(folds)])
-        for column, (_, (source, _)) in enumerate(entries, 1)
-    ]
-    unsteered = [prediction(fold[0]) for fold in folds]
-    state[CurriculumStage.MIGRATE] = dict(
-        program=entries[best][0], source=codes[best + 1],
-        score=scores[best], summary=migration_summary(scores[best]),
-        seeds=[codes[i + 1] for i in seed_order],
-        candidates=[dict(program=name, **score) for (name, _), score in zip(entries, scores, strict=True)],
-        parent_feedback=feedback,
-        unsteered=unsteered,
-        comparisons=[dict(demo=i + 1, **comparisons(task, rows[0], rows[best + 1]))
-                     for i, (task, rows) in enumerate(zip(tasks, folds, strict=True)) if i != entries[best][1][1]],
-        function_tests=[dict(program=name, **test) for (name, _), test in zip(
-            entries, function_tests(feedback, unsteered, [origin for _, (_, origin) in entries]), strict=True)],
-    )
-    del state["visible_progress"]
-    save()
-
-
-def choose_across_demos(visible, held_out_record, entries, migrants, evaluate, population):
-    """Compare finalists on several demos before choosing which to run on the final input."""
-    usable = {entry["source"]: entry for entry in entries if entry["result"]["state"]}
-    ranked = sorted(usable, key=lambda source: ga.rank(usable[source]), reverse=True)
-    preferred = [source for source in migrants if source in usable][:max(1, population // 3)]
-    finalists = list(dict.fromkeys([*ranked[:population], *preferred]))
-    if not finalists:
-        raise ValueError("Held-out evolution found no usable steering program")
-    folds = [evaluate(task, [None, *finalists], likelihood=True) for task in visible]
-    baselines = [fold[0] for fold in folds] + [held_out_record["baseline"]]
-    scores = {source: reuse_metrics([fold[i + 1] for fold in folds] + [usable[source]], baselines)
-              for i, source in enumerate(finalists)}
-    winner = max(finalists, key=lambda source: (
-        scores[source]["exact"], scores[source]["cell_gain"], scores[source]["helped"],
-        -scores[source]["hurt"], ga.rank(usable[source]),
-    ))
-    return winner, scores[winner]
-
-
-def cached_winner(cache, record, task, *, selected=None):
-    entries = cache.read(verify_table=True)["individuals"].values()
-    if selected is None:
-        active = [entry for entry in entries if entry["active_writes"]]
-        if not active:
-            raise ValueError("Held-out evolution found no usable steering program")
-        winner = max(active, key=ga.rank)
-    else:
-        winner = next(entry for entry in entries if entry["source"] == selected)
-    source = winner["source"]
-    program = next((key for key, entry in record["individuals"].items() if entry["source"] == source), None)
-    program = program or f"cache-{hashlib.sha256(source.encode()).hexdigest()[:12]}"
-    result = dict(record=record["id"], program=program, source=source,
-                  fitness=winner["fitness"], **comparisons(task, record["baseline"], winner))
-    result["summary"] = comparison_summary(result)
-    return result
-
-
-def migration_seeds(state):
-    seeds = tuple(state[CurriculumStage.MIGRATE]["seeds"])
-    if not seeds:
-        raise ValueError("Completed ARC migration must have at least one candidate")
-    return seeds
-
-
-def exact_programs(record, population):
-    individuals = record["individuals"]
-    exact = (key for key, entry in individuals.items() if entry["result"]["passed"] and entry["active_writes"])
-    return ga.survivors(individuals, exact, population, grid_first=True)
-
-
-def flat_optimize_rounds(record):
-    """Count the latest optimize rounds in a row that did not raise the best cell score."""
-    count = 0
-    for generation in reversed(record["generations"]):
-        summary = generation.get("score_summary") or {}
-        if generation.get("phase") != "exploit" or summary.get("best_cells") != summary.get("previous_best_cells"):
-            break
-        count += 1
-    return count
 
 
 def initial_directions(name, table_path, visible_demos, prover, cfg, profile):
@@ -411,373 +247,6 @@ def fit_summary(need, fitted):
             f" · {fitted['seconds']:.0f}s")
 
 
-class PuzzleStages:
-    """Bind one puzzle's stage operations to its models, directions, and trace."""
-
-    def __init__(self, name, tasks, state, prover, writer, fields, cfg, trace, path, save, seed_model, profile):
-        self.name, self.state = name, state
-        self.prover, self.writer = prover, writer
-        self.fields, self.cfg = fields, cfg
-        self.trace, self.path, self.save = trace, path, save
-        self.seed_model = seed_model
-        self.profile = profile
-        self.records = {record["id"]: record for record in trace["problems"]}
-        self.template, self.prefix = cfg["prompts"]["prover"], cfg["reply_prefix"]
-        self.table_path = path.parent / f"{name}-visible-directions.npz"
-        self.bank, self.labels = initial_directions(name, self.table_path, tasks["held_out"]["train"], prover, cfg, profile)
-        self.fitted_path = path.parent / f"{name}-fitted-directions.npz"
-        self.fitted_bank, self.fitted_labels = load_fitted(self.fitted_path)
-        self.fit_cache = {}
-        self.bank.update(self.fitted_bank)
-        self.labels.update(self.fitted_labels)
-        self.visible_folds = tasks["visible"]
-        scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
-                     functions_version=3)
-        self.generalization_cache = ProgramCache(fields["cache_dir"] / "held-out", tasks["held_out"], scope)
-
-    def prepare_generalization(self, candidates):
-        programs = {name: (promote_function(source, self.bank), origin) for name, (source, origin) in candidates.items()}
-        self.cache_functions(source for source, _ in programs.values())
-        self.report("Migration", {"text": f"testing {len(programs)} callable programs on other demos"})
-        return programs
-
-    def cache_functions(self, programs):
-        definitions = {}
-        for source in programs:
-            definitions.update(function_definitions(source))
-        self.generalization_cache.publish_functions(definitions)
-        self.state["function_cache"] = str(self.generalization_cache.functions)
-        self.state["cached_functions"] = len(self.generalization_cache.read_functions())
-
-    def record_function_tests(self, *, announce):
-        """Save each migrated function's test results in the library, and log the ones that pass."""
-        tests = self.state[CurriculumStage.MIGRATE].get("function_tests", [])
-        fields, passing = {}, []
-        for test in tests:
-            names = list(function_definitions(test["source"]))
-            if len(names) != 1:
-                continue
-            values = {key: test[key] for key in ("learned_on", "exact_on", "helps", "hurts")}
-            fields[names[0]] = values
-            if values["exact_on"] or values["helps"]:
-                passing.append((names[0], test["program"], values))
-        named, _ = self.named_effects(generalizing=True)
-        for test in tests:
-            names = list(function_definitions(test["source"]))
-            if len(names) == 1 and names[0] in fields and test["source"] in named:
-                fields[names[0]]["effects"] = [regret.describe(claim) for claim in named[test["source"]][:4]]
-        self.generalization_cache.annotate_functions(fields)
-        if not announce or not tests:
-            return
-        own = sum(test["learned_on"] in test["exact_on"] for test in tests)
-        other = sum(any(demo != test["learned_on"] for demo in test["exact_on"]) for test in tests)
-        reused = sum(bool(test["helps"]) for test in tests)
-        harmful = sum(bool(test["hurts"]) for test in tests)
-        self.report("Function tests", {"text": f"{len(tests)} functions · exact on own demo {own} · exact on another "
-                                               f"demo {other} · helps another demo {reused} · hurts another demo {harmful}"})
-
-        def demos(values):
-            return ", ".join(map(str, values)) or "none"
-
-        for name, program, values in passing:
-            self.report("Function tests", {"text": (
-                f"{name} ({program.split('/', 1)[-1]}) · learned on demo {values['learned_on']} · "
-                f"exact on {demos(values['exact_on'])} · helps {demos(values['helps'])} · "
-                f"hurts {demos(values['hurts'])} · does {' | '.join(fields[name].get('effects', [])[:2]) or 'nothing'}")})
-
-    def named_effects(self, *, generalizing):
-        """Names, from observed effects, for the instructions and functions regret may search."""
-        settings, search = self.cfg.get("annotation", {}), self.cfg.get("regret", {}).get("search", ())
-        general = settings.get("generalize", "least_general") == "least_general"
-        named = {}
-        learned = self.state.get(CurriculumStage.LEARN, [])
-        if "instructions" in search and settings.get("instructions", "observed_effects") == "observed_effects":
-            tasks = {item["record"]: {"test": [dict(input=item["input"], output=item["output"])]} for item in learned}
-            named.update(regret.instruction_effects(self.records, tasks, generalizing=general))
-            for record in self.records.values():
-                for generation in record["generations"]:
-                    for event in generation["proposals"]:
-                        if event.get("operator") == "regret" and "instruction" in event and event.get("achieved"):
-                            key = (event["instruction"][0], float(event["instruction"][1]))
-                            named.setdefault(key, []).extend(map(regret.claim_from_json, event["achieved_claims"]))
-        migrated = self.state.get(CurriculumStage.MIGRATE, {})
-        if (generalizing and "functions" in search and "unsteered" in migrated
-                and settings.get("functions", "observed_effects") == "observed_effects"):
-            inputs = [item["input"] for item in learned]
-            named.update(regret.function_effects(migrated["parent_feedback"], migrated["unsteered"], inputs,
-                                                 generalizing=general))
-        return named, general
-
-    def regret_children(self, problem, record, cfg, rng, *, generalizing):
-        """The backward pass: what the best program missed, and children that might fix it."""
-        settings = cfg.get("regret", {})
-        limit = min(settings.get("proposals_per_round", 0), cfg["mutations"])
-        entries = record["individuals"]
-        best = next(iter(ga.survivors(entries, entries, 1, grid_first=True)), None)
-        if not limit or best is None or entries[best]["result"]["passed"]:
-            return []
-        pair = problem.puzzle["test"][0]
-        named, general = self.named_effects(generalizing=generalizing)
-        missing = regret.needs(pair["input"], pair["output"], regret.grid_of(entries[best]["result"]["state"]),
-                               generalizing=general)
-        strengths = [value for value in cfg["initial_strengths"] if value > 0] or [1.0]
-        found = regret.ranked_matches(missing, named)
-        unmatched = [need for need in missing if need not in {item[0] for item in found}]
-        derive = settings.get("derive", "none")
-        stems = {"write_color": "write", "target_color": "to_color"}
-        if derive == "fit":
-            derived = self.fitted(problem, record, unmatched[:limit], settings.get("fit", {}))
-        elif derive in stems:
-            derived = regret.color_names(unmatched, self.bank, rng, cfg["layers"], stems[derive])
-        else:
-            derived = {}
-        children = regret.children(
-            entries[best]["source"], best, found, derived, self.bank, rng, limit, strengths=strengths,
-            colors=[-1, *sorted({cell for row in pair["input"] for cell in row})],
-            write_once=cfg.get("ban_overlapping_writes", False),
-            known={entry["source"] for entry in entries.values()},
-            site_colors={(r, c): value for r, row in enumerate(pair["input"]) for c, value in enumerate(row)},
-        )
-        if missing:
-            title = self.stage_title(problem)
-            wrong = len(set().union(*(need.cover for need in missing)))
-            proposed = "; ".join(child["details"]["via"] for child in children) or "nothing matched"
-            self.report(f"{title} · gen {len(record['generations'])} · Regret", {"text": (
-                f"{wrong} wrong cells · needs {' | '.join(map(regret.describe, missing[:3]))} · proposed {proposed}")})
-        return children
-
-    def fitted(self, problem, record, needs, settings):
-        """A fitted direction per need, cached by stage and need.
-
-        The direction is fitted under up to `programs` programs from this stage's population,
-        spread over the grids they wrote. It is added only at the need's own cells: it should
-        raise the needed output there and leave that output's chance on the other cells where
-        each program alone put it.
-        """
-        found = {}
-        for need in needs:
-            key = (problem.name, need)
-            if key not in self.fit_cache:
-                self.fit_cache[key] = self.profile.call("regret_fit", self.fit_need, problem, record, need, settings)
-            if self.fit_cache[key] is not None:
-                found[need] = self.fit_cache[key]
-        return found
-
-    def fit_need(self, problem, record, need, settings):
-        fitted = fit_need_direction(self.prover, problem, record, need, settings, self.bank, self.cfg["batch_size"])
-        if fitted is None:
-            return None
-        names = store_fitted(self.fitted_bank, self.fitted_labels, self.fitted_path, problem, need, fitted)
-        for name in names:
-            self.bank[name], self.labels[name] = self.fitted_bank[name], self.fitted_labels[name]
-        self.report(f"{self.stage_title(problem)} · Regret fit", {"text": fit_summary(need, fitted)})
-        return tuple(names), f"fitted under {fitted['programs']} programs", fitted["strength"]
-
-    def label_regret(self, problem, record, generation):
-        """Give each evaluated regret child its achieved label and a verdict, and log them."""
-        entries = record["individuals"]
-        general = self.cfg.get("annotation", {}).get("generalize", "least_general") == "least_general"
-        lines = []
-        for event in generation["proposals"]:
-            if event.get("operator") != "regret" or event.get("child") not in entries:
-                continue
-            input_grid = problem.puzzle["test"][0]["input"]
-            child, parent = entries[event["child"]], entries.get(event["parents"][0])
-            if child["error"] or parent is None:
-                continue
-            achieved, verdict = regret.hindsight(
-                input_grid, regret.grid_of(child["result"]["state"]), regret.grid_of(parent["result"]["state"]),
-                [tuple(cell) for cell in event["need_cells"]], generalizing=general)
-            event["achieved"] = [regret.describe(claim) for claim in achieved]
-            event["achieved_claims"] = [regret.claim_json(claim) for claim in achieved]
-            event["verdict"] = verdict
-            did = " | ".join(event["achieved"][:2]) or "nothing"
-            lines.append(f"{event['via']}: meant {event['need']} · did {did} · {verdict}")
-        if lines:
-            self.save()
-            self.report(f"{self.stage_title(problem)} · gen {generation['number']} · Regret labels",
-                        {"text": " ‖ ".join(lines)})
-
-    def stage_title(self, problem):
-        stage = problem.name.rsplit("/", 1)[-1]
-        if stage == "held-out":
-            return f"Held-out · demo {len(problem.puzzle['train']) + 1}"
-        return "Learn · demo " + stage.removeprefix("demo-")
-
-    def stop_early(self, title, record):
-        """Stop a search once enough optimize rounds in a row bring no gain in best cells."""
-        limit = self.cfg.get("stop_after_flat_rounds", 0)
-        flat = flat_optimize_rounds(record)
-        if not limit or flat < limit:
-            return False
-        self.report(title, {"text": f"Stopping early · {flat} optimize rounds in a row with no gain in best cells"})
-        return True
-
-    def report(self, stage, summary):
-        log(f"{self.name} · {stage} · {summary['text']}")
-
-    def problem(self, name, task):
-        return arc.SteeringProblem(self.prover, name, task, self.template, self.prefix,
-                                   demonstration_credit=True, measure_cells=True)
-
-    def evaluate(self, task, codes, *, likelihood):
-        problem = self.problem(self.name, task)
-        if likelihood:
-            return self.scored_rollouts(problem, evaluation.generate_arc_scored_rollouts, None, codes)
-        rows = self.profile.call(
-            "final_rollout", ga.generate_rollouts, self.prover, problem, codes, self.bank,
-            evaluation.arc_budget(task, self.cfg), self.cfg["batch_size"], vectorized=True, fixed_batch=True,
-            ban_overlapping_writes=self.cfg.get("ban_overlapping_writes", False),
-        )
-        return problem.verify(rows)
-
-    def scored_rollouts(self, problem, generate, baseline_mean, codes, scales=None):
-        return scored_rollouts(self.profile, self.prover, problem, generate, baseline_mean, codes, self.bank,
-                               self.cfg, scales)
-
-    def new_record(self, problem, baseline):
-        record = ga.initial_problem(problem.name, problem.statement, self.table_path.name, baseline)
-        record["feature_labels"] = self.labels
-        self.records[problem.name] = record
-        self.trace["problems"].append(record)
-        return record
-
-    def advance(self, problem, record, generate, *, explore_rounds, seeds=(), generalizing=False):
-        number = len(record["generations"])
-        rng = random.Random(f"{self.cfg['seed']}:{problem.name}:{number}")
-        self.seed_model(rng.randrange(2**32))
-        baseline_mean = record["baseline"]["result"]["demonstration_logprob"]["mean"]
-        evaluate = partial(self.scored_rollouts, problem, generate, baseline_mean)
-        explore = number <= explore_rounds
-        cfg = dict(self.cfg, explore=explore)
-        entries = record["individuals"]
-        select, parent_pool = None, None
-        if explore:
-            seen = {record["baseline"]["result"]["state"], *(phenotype(entry) for entry in entries.values())}
-            select = partial(explore_survivors, seen=seen)
-        elif number == explore_rounds + 1:
-            # Exploitation starts with the strongest programs found in any round.
-            parent_pool = ga.survivors(entries, entries, cfg["population"], grid_first=True)
-        options = dict(seeds=seeds, select=select, parent_pool=parent_pool)
-        if generalizing:
-            cfg.update(function_generation=number, function_statement=problem.statement)
-            if cfg.get("parsimony", {}).get("reuse_discount", True):
-                # Reuse lowers what a function body costs: see instruction_count.
-                cfg["function_reuse"] = {name: len(entry.get("helps", ()))
-                                         for name, entry in self.generalization_cache.read_functions().items()}
-            feedback = self.state[CurriculumStage.MIGRATE].get("parent_feedback", ())
-            options["breed"] = partial(breed_functions, function_cache=self.generalization_cache,
-                                       migration_feedback={item["source"]: item["demos"] for item in feedback})
-            if number:
-                ordered = parent_pool if parent_pool is not None else record["generations"][-1]["survivors"]
-                available = {entry["source"]: key for key, entry in entries.items()
-                             if not entry["error"] and entry["active_writes"]}
-                migrants = [available[source] for source in seeds if source in available]
-                options["parent_pool"] = list(dict.fromkeys([*ordered, *migrants[:max(1, cfg["population"] // 3)]]))
-        if number and cfg.get("regret", {}).get("proposals_per_round"):
-            children = self.regret_children(problem, record, cfg, rng, generalizing=generalizing)
-            cfg["regret_children"] = children
-            cfg["mutations"] = max(0, cfg["mutations"] - len(children))
-        generation = self.profile.call("generation", ga.advance, record, self.bank, self.writer, evaluate, cfg, rng,
-                                       **options)
-        self.label_regret(problem, record, generation)
-        if generalizing:
-            proposals = [event for event in generation["proposals"] if event["status"] in {"evaluated", "cached"}]
-            self.cache_functions(entries[event["child"]]["source"] for event in proposals)
-        generation["phase"] = "seed" if number == 0 else "explore" if explore else "exploit"
-        if cfg["log_genotype"]:
-            evaluated = [entries[event["child"]] for event in generation["proposals"] if event["status"] == "evaluated"]
-            generation["genotype"] = genotype_summary(evaluated, self.bank)
-        generation["score_summary"] = round_summary(problem, record, generation, explore_rounds)
-        self.save()
-        stage = problem.name.rsplit("/", 1)[-1]
-        if stage == "held-out":
-            # The held-out demo is the one after the visible demos.
-            title = f"Held-out · demo {len(problem.puzzle['train']) + 1}"
-        else:
-            title = "Learn · demo " + stage.removeprefix("demo-")
-        self.report(f"{title} · gen {number}", generation["score_summary"])
-
-    def learn_patterns(self, isolated):
-        explore_rounds = self.cfg["learn_explore_rounds"]
-        population = self.cfg["population"]
-        candidates = {}
-        sources = set()
-        unsolved = []
-        for index, task in enumerate(isolated, 1):
-            key = f"{self.name}/demo-{index}"
-            problem = IsolatedCopyProblem(self.prover, key, task, self.prefix, self.cfg["prompts"]["isolated_copy"])
-            record = self.records.get(key)
-            if record is None:
-                baseline, = self.scored_rollouts(problem, isolated_rollouts, None, [None])
-                record = self.new_record(problem, baseline)
-                record["baseline_identity"] = is_identity_baseline(baseline, task)
-                self.state[CurriculumStage.LEARN].append(dict(demo=index, record=key, **task["test"][0]))
-                self.save()
-            if not record["baseline"]["result"]["state"]:
-                raise ValueError(f"{key}: unsteered model did not return a valid grid")
-
-            while len(record["generations"]) <= self.fields["generations"]:
-                if len(record["generations"]) > explore_rounds and exact_programs(record, population):
-                    break
-                if self.stop_early(f"Learn · demo {index}", record):
-                    break
-                programs = tuple(initial_cell_programs(self.bank, index, self.cfg["initial_strengths"])) if not record["generations"] else ()
-                self.advance(problem, record, isolated_rollouts, explore_rounds=explore_rounds, seeds=programs)
-            exact = exact_programs(record, population)
-            if not exact:
-                total = sum(map(len, task["test"][0]["output"]))
-                score = best_cells(record["individuals"].values(), total)
-                unsolved.append(f"demo {index} best {score}/{total}" if score is not None else f"demo {index} had no valid guess")
-            for pid in learning_candidates(record, population):
-                source = record["individuals"][pid]["source"]
-                if source not in sources:
-                    candidates[f"{key}/{pid}"] = (source, index - 1)
-                    sources.add(source)
-        if not candidates:
-            self.state["learning_pause_summary"] = "No usable programs after isolated learning"
-            self.save()
-            self.report("Paused before migration", {"text": self.state["learning_pause_summary"]})
-            return None
-        self.state.pop("waiting_for_isolated_solves", None)
-        self.state.pop("learning_pause_summary", None)
-        if unsolved:
-            self.report("Learning", {"text": "Carrying partial programs into migration · " + " · ".join(unsolved)})
-        return candidates
-
-    def evolve_held_out(self, task, seeds):
-        key = f"{self.name}/held-out"
-        problem = self.problem(key, task)
-        record = self.records.get(key)
-        generate = evaluation.generate_arc_scored_rollouts
-        self.record_function_tests(announce=record is None)
-        if record is None:
-            baseline, = self.scored_rollouts(problem, generate, None, [None])
-            if baseline["error"]:
-                raise ValueError(f"{key}: {baseline['error']}")
-            record = self.new_record(problem, baseline)
-            self.state["held_out_record"] = key
-            self.save()
-
-        while len(record["generations"]) <= self.fields["generations"]:
-            if self.stop_early(f"Held-out · demo {len(task['train']) + 1}", record):
-                break
-            self.advance(problem, record, generate, explore_rounds=self.cfg["held_out_explore_rounds"],
-                         seeds=seeds[:self.cfg["population"]], generalizing=True)
-        cache = self.generalization_cache
-        with cache.locked():
-            if cache.read(verify_table=True) is None:
-                cache.initialize(record["baseline"], self.table_path)
-        cache.publish(record["individuals"].values())
-        selected, score = choose_across_demos(
-            self.visible_folds, record, cache.read()["individuals"].values(),
-            seeds, self.evaluate, self.cfg["population"],
-        )
-        winner = cached_winner(cache, record, task, selected=selected)
-        winner["across_demos"] = score
-        return winner
-
-
 class ArcRunner:
     """Bind one puzzle to the models and the trace, and score programs for the generation loop.
 
@@ -825,8 +294,13 @@ class ArcRunner:
         return arc.SteeringProblem(self.prover, name, task, self.template, self.prefix,
                                    demonstration_credit=True, measure_cells=True)
 
+    def refuse_held_out(self, demo):
+        if demo == self.held_out:
+            raise ValueError(f"{self.name}: the held-out demo {self.held_out} cannot be a run's own demo")
+
     def baseline(self, demo):
         """The unsteered entry on the run's own demo, cached in the trace state."""
+        self.refuse_held_out(demo)
         baselines = self.state.setdefault("baselines", {})
         if str(demo) not in baselines:
             row, = scored_rollouts(self.profile, self.prover, self.isolated(demo), isolated_rollouts, None, [None],
@@ -839,6 +313,7 @@ class ArcRunner:
 
     def evaluate_own(self, demo, library, folded):
         """The loop's `evaluate` for a run on `demo`: own score, then transfer to the other folded demos."""
+        self.refuse_held_out(demo)
         if self.held_out in folded:
             raise ValueError(f"{self.name}: the held-out demo {self.held_out} cannot be folded")
         self.libraries[demo] = library
@@ -883,12 +358,15 @@ class ArcRunner:
                 else {"gain": (score["logprob"] - reference) * score["tokens"], "exact": bool(score["exact"])}
                 for score in scores]
 
-    def rollout(self, sources, task, library=None):
-        """Generate in full and score the target, with gains against the unsteered model on the same task."""
+    def rollout(self, sources, task, library=None, *, include_unsteered=False):
+        """Generate in full and score the target, with gains against the unsteered model on the same task.
+
+        With `include_unsteered`, the unsteered row comes first.
+        """
         rows = scored_rollouts(self.profile, self.prover, self.problem(self.name, task),
                                evaluation.generate_arc_scored_rollouts, None, [None, *sources],
                                self.bank(library or Library()), self.cfg)
-        return rows[1:]
+        return rows if include_unsteered else rows[1:]
 
     def fit_need(self, demo, record, need, settings):
         """A fitted direction for a need on the run's own demo, cached by demo and need.
@@ -942,7 +420,7 @@ def run_manifest(puzzles, fields, cfg, model):
     isolated_copy = prompts.pop("isolated_copy")
     # Existing traces already store this template in a separate manifest field.
     return dict(
-        curriculum_version=8, model=fields["model"], revision=fields["revision"],
+        curriculum_version=9, model=fields["model"], revision=fields["revision"],
         config=dict(cfg, prompts=prompts), isolated_prompt=isolated_copy,
         prover=ga.adapter_digest(prover_adapter), writer=ga.adapter_digest(writer_adapter),
         evaluator=ga.cache_scope(model, ga.adapter_digest(prover_adapter), cfg),
@@ -954,7 +432,9 @@ def run_manifest(puzzles, fields, cfg, model):
 def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
     import mlx.core as mx
 
-    tasks = {name: stage_tasks(puzzle) for name, puzzle in puzzles.items()}
+    for name, puzzle in puzzles.items():
+        if len(puzzle["train"]) < 2:
+            raise ValueError(f"{name}: an ARC puzzle needs at least two demonstrations")
     model = profile.call("checkpoint_resolution", ga.checkpoint_path, fields["model"], fields["revision"])
     prover_adapter, writer_adapter = fields["prover_adapter"], fields["writer_adapter"]
     manifest = run_manifest(puzzles, fields, cfg, model)
@@ -981,13 +461,12 @@ def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
         save()
         results = {}
         pending = {}
-        for name, stages in tasks.items():
-            state = trace["staged_arc"].setdefault(
-                name, {CurriculumStage.LEARN: [], "visible_demo_count": len(stages["isolated"])})
-            if CurriculumStage.FINAL_TEST in state:
-                results[name] = migration_seeds(state)
+        for name, puzzle in puzzles.items():
+            state = trace["staged_arc"].setdefault(name, {})
+            if "final_evaluation" in state:
+                results[name] = state["final_evaluation"]
             else:
-                pending[name] = (stages, state)
+                pending[name] = puzzle
         if not pending:
             log(f"Staged ARC evaluation already complete: {path}")
             return results
@@ -996,15 +475,9 @@ def execute_puzzles(puzzles, fields, cfg, run_curriculum, profile):
         prover = profile.call("prover_load", load_frozen_model, model, prover_adapter, require_bf16=fields["require_bf16"])
         writer = prover if manifest["prover"] == manifest["writer"] else profile.call(
             "writer_load", load_frozen_model, model, writer_adapter, require_bf16=fields["require_bf16"])
-        for name, (stages, state) in pending.items():
-            if fields["generations"] > state.get("generation_budget", -1):
-                state.pop("waiting_for_isolated_solves", None)
-            state["generation_budget"] = fields["generations"]
-            save()
-            puzzle = PuzzleStages(name, stages, state, prover, TimedWriter(writer, profile), fields, cfg, trace, path, save,
-                                  mx.random.seed, profile)
-            results[name] = run_curriculum(
-                stages, state, puzzle.learn_patterns, puzzle.evaluate, puzzle.evolve_held_out, save, report=puzzle.report,
-                prepare_generalization=puzzle.prepare_generalization,
-            )
+        for name, puzzle in pending.items():
+            # The held-out demo is the last one: its output stays out of every run.
+            runner = ArcRunner(name, puzzle["train"], len(puzzle["train"]), prover, TimedWriter(writer, profile),
+                               fields, cfg, trace, path, save, mx.random.seed, profile)
+            results[name] = run_curriculum(puzzle, runner.state, runner, cfg, save=save, report=runner.report)
         return results

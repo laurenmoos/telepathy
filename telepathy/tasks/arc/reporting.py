@@ -10,8 +10,8 @@ def best_cells(entries, total):
                 for entry in entries if valid_guess(entry)), default=None)
 
 
-def round_summary(problem, record, generation, explore_rounds):
-    target = problem.puzzle["test"][0]["output"]
+def round_summary(target, record, generation):
+    """A one-line score summary of a generation against the run's own target grid."""
     total = sum(map(len, target))
     entries = record["individuals"]
     evaluated = {event["child"] for event in generation["proposals"] if event["status"] == "evaluated"}
@@ -25,15 +25,10 @@ def round_summary(problem, record, generation, explore_rounds):
     new_grids = generation.get("diversity", {}).get("new_distinct_grids", 0)
     genotype = generation.get("genotype")
     duplicates = sum(event["status"] == "cached" for event in generation["proposals"])
-    phase, number = generation["phase"], generation["number"]
-    if phase == "seed":
-        label = "Evaluate migrated programs" if problem.name.endswith("/held-out") else "First programs"
-    elif phase == "explore":
-        label = f"Explore {number}/{explore_rounds}"
-    else:
-        label = f"Optimize {number - explore_rounds}"
+    number = generation["number"]
+    label = "Probe" if number == 0 else f"Generation {number}"
     parts = []
-    if phase == "explore" and valid:
+    if "diversity" in generation and valid:
         parts.append(f"{new_grids} new grids from {len(valid)} valid guesses")
     if this_round is not None:
         parts.append(f"best this round {this_round}/{total} cells")
@@ -52,17 +47,6 @@ def round_summary(problem, record, generation, explore_rounds):
                 round_best_cells=this_round, best_cells=best, previous_best_cells=previous_best,
                 valid_guesses=len(valid), new_grids=new_grids, genotype=genotype, duplicates=duplicates,
                 text=" · ".join([label, *parts]))
-
-
-def migration_summary(metrics):
-    count = metrics["examples"]
-    if count:
-        text = (f"improved {metrics['helped']}/{count} other demos · hurt {metrics['hurt']} · "
-                f"exact {metrics['exact']}/{count} · mean cell accuracy "
-                f"{metrics['baseline_cell_accuracy']:.1%} → {metrics['cell_accuracy']:.1%}")
-    else:
-        text = "no other visible demos to score"
-    return dict(metrics, text=text)
 
 
 def comparison_summary(comparison):

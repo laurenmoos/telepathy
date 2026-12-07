@@ -30,7 +30,7 @@ class RunContext:
     library: Library
     writer: object | None
     cfg: dict                     # resolved settings, Task 9 shape under cfg["run"]
-    # Regret fit, from PuzzleStages.fit_need, per need: fit(need, record) returns
+    # Regret fit, from ArcRunner.fit_need, per need: fit(need, record) returns
     # (direction names, note, strength) or None. It adds the fitted directions to `bank`.
     fit: Callable[[object, dict], object]
 
