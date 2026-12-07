@@ -4,6 +4,7 @@ from enum import StrEnum
 from functools import partial
 import hashlib
 import json
+import math
 import random
 import re
 import time
@@ -15,6 +16,7 @@ from .functions import function_definitions, promote_function
 from .function_search import breed_functions
 from .fitness import explore_survivors, genotype_summary, learning_candidates, phenotype
 from .introspection import traced
+from .library import Library
 from . import regret
 from .profiling import ArcProfile, TimedWriter
 from .reporting import best_cells, comparison_summary, migration_summary, round_summary
@@ -24,6 +26,7 @@ from ...log import log
 from . import evaluation, task as arc
 from ...model.live import load_frozen_model
 from ...finetune import evolution as ga
+from ...search.fitness import ERROR_FITNESS
 
 
 class CurriculumStage(StrEnum):
@@ -276,6 +279,138 @@ def flat_optimize_rounds(record):
     return count
 
 
+def initial_directions(name, table_path, visible_demos, prover, cfg, profile):
+    """The init bank: directions read from the visible demos, saved beside the trace and loaded on resume."""
+    if table_path.exists():
+        bank, labels = load_table(table_path, with_labels=True)
+    else:
+        bank, labels = profile.call(
+            "instruction_extraction", extract_cell_instructions, prover, visible_demos, cfg["layers"],
+            cfg["max_cells_per_demo"], cfg["prompts"]["prover"],
+            color_directions=cfg.get("color_directions", False),
+            write_directions=cfg.get("write_directions", False),
+        )
+        if len(bank) < 2:
+            raise ValueError(f"{name}: too few usable directions in the visible demos")
+        log(f"{name}: extracted {len(bank)} instructions from {len(visible_demos)} visible demos")
+        save_table(bank, table_path, labels=labels)
+    if cfg.get("regret", {}).get("derive") == "target_color":
+        derived, derived_labels = regret.target_color_directions(bank, visible_demos)
+        bank.update(derived)
+        labels.update(derived_labels)
+    return bank, labels
+
+
+def load_fitted(path):
+    """Fitted regret directions live beside the table, so a resumed run can compile programs that use them."""
+    if path.exists():
+        return load_table(path, with_labels=True)
+    return {}, {}
+
+
+def scored_rollouts(profile, prover, problem, generate, baseline_mean, codes, bank, cfg, scales=None):
+    """Roll out and score the target. With no baseline mean, the first row is the reference."""
+    label = "isolated_scored_rollout" if generate is isolated_rollouts else "grid_scored_rollout"
+    rows = profile.call(label, generate, prover, problem, codes, bank, cfg, scales)
+    if baseline_mean is None:
+        baseline_mean = rows[0]["target_score"]["logprob"]
+    return evaluation.verify_arc_scored_rollouts(problem, rows, baseline_mean)
+
+
+def fit_need_direction(prover, problem, record, need, settings, bank, batch):
+    """Fit one direction for a need, or return None.
+
+    The direction is fitted under up to `programs` programs from the record's population,
+    spread over the grids they wrote. It is added only at the need's own cells: it should
+    raise the needed output there and leave that output's chance on the other cells where
+    each program alone put it.
+    """
+    from ...instructions import fit
+    from ...finetune.rollout import CAP
+    from ...programs.vector import VectorBatch
+
+    layer, strength = settings.get("layer", 27), settings.get("strength", 4.0)
+    tok = prover.tok
+    grid = problem.puzzle["test"][0]["output"]
+    text = json.dumps(grid, separators=(",", ":"))
+    encoded = tok(text, return_offsets_mapping=True, add_special_tokens=False)
+    offsets = {tuple(span): i for i, span in enumerate(encoded["offset_mapping"])}
+    digits = [offsets.get(match.span()) for match in re.finditer(r"[0-9]", text)]
+    color = tok.encode(str(need.output), add_special_tokens=False)
+    if None in digits or len(color) != 1:
+        return None
+    prefix = [] if problem.bare_output else tok.encode('{"outputs":[\n', add_special_tokens=False)
+    prompt = list(problem.ids) + prefix
+    target = list(encoded["input_ids"])
+    sequence = prompt + target[:-1]
+    reply_from = len(problem.ids)
+    contexts = [(None, -1)] * (reply_from - 1)
+    contexts += [problem.output_context(tok.decode(sequence[reply_from:end]))
+                 for end in range(reply_from, len(sequence) + 1)]
+    cells = [site for site, _ in contexts]
+    colors = [value for _, value in contexts]
+    width = len(grid[0])
+    wanted = {row * width + col for row, col, *_ in need.cover}
+    promote = [digits[i] for i in sorted(wanted)]
+    hold = [digits[i] for i in range(len(digits)) if i not in wanted]
+    # The push goes only to the need's own cells, so nothing here depends on how the need is described.
+    sites = sorted({(row, col) for row, col, *_ in need.cover})
+    where = [i >= problem.first and cells[i] in set(sites) for i in range(len(sequence))]
+
+    entries = record["individuals"]
+    by_grid = {}
+    for key in ga.survivors(entries, entries, len(entries), grid_first=True):
+        by_grid.setdefault(entries[key]["result"].get("state"), []).append(entries[key]["source"])
+    programs, depth = [], 0
+    while len(programs) < settings.get("programs", 16) and any(depth < len(group) for group in by_grid.values()):
+        programs += [group[depth] for group in by_grid.values() if depth < len(group)]
+        depth += 1
+    programs = list(dict.fromkeys(programs))[:settings.get("programs", 16)]
+    if not programs:
+        return None
+    batches = [programs[i:i + batch] for i in range(0, len(programs), batch)]
+
+    def hook_for(sources):
+        vector = VectorBatch(sources, bank, CAP, None)
+        return vector.pass_(list(range(len(sources))), 0, len(sequence), problem.first, reply_from,
+                            output_cells=[cells] * len(sources), input_colors=[colors] * len(sources))
+
+    output_from = len(prompt) - 1
+    states = fit.states_at(prover.model, batches, hook_for, sequence, layer,
+                           [output_from + i for i in promote + hold])
+    start = states[:, :len(promote)].mean(axis=(0, 1)) - states[:, len(promote):].mean(axis=(0, 1))
+    norm = float(np.linalg.norm(start))
+    if not np.isfinite(norm) or norm <= 1e-6:
+        return None
+    began = time.time()
+    unit, history = fit.fit_direction(
+        prover.model, batches, hook_for, sequence, output_from, where, layer, strength * norm, start,
+        promote=promote, hold=hold, token=color[0], steps=settings.get("steps", 12))
+    return dict(layer=layer, unit=unit, norm=norm, sites=sites, programs=len(programs), strength=strength,
+                history=history, seconds=time.time() - began)
+
+
+def store_fitted(fitted_bank, fitted_labels, fitted_path, problem, need, fitted):
+    """Add one cell-bound entry per needed cell, all sharing the fitted direction, and save them."""
+    stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
+    layer = fitted["layer"]
+    names = []
+    for site in fitted["sites"]:
+        name = regret.fitted_name(stage, need, layer, site)
+        fitted_bank[name] = (layer, fitted["unit"], 0.0, fitted["norm"], site)
+        fitted_labels[name] = (f"Fitted for {regret.describe(need)} under {fitted['programs']} programs, "
+                               f"at output cell ({site[0] + 1}, {site[1] + 1})")
+        names.append(name)
+    save_table(fitted_bank, fitted_path, labels=fitted_labels)
+    return names
+
+
+def fit_summary(need, fitted):
+    history = fitted["history"]
+    return (f"{regret.describe(need)} · {fitted['programs']} programs · objective {history[0]:.2f} → {history[-1]:.2f}"
+            f" · {fitted['seconds']:.0f}s")
+
+
 class PuzzleStages:
     """Bind one puzzle's stage operations to its models, directions, and trace."""
 
@@ -289,37 +424,16 @@ class PuzzleStages:
         self.records = {record["id"]: record for record in trace["problems"]}
         self.template, self.prefix = cfg["prompts"]["prover"], cfg["reply_prefix"]
         self.table_path = path.parent / f"{name}-visible-directions.npz"
-        self.bank, self.labels = self.load_directions(tasks["held_out"]["train"])
-        if cfg.get("regret", {}).get("derive") == "target_color":
-            derived, labels = regret.target_color_directions(self.bank, tasks["held_out"]["train"])
-            self.bank.update(derived)
-            self.labels.update(labels)
-        # Fitted regret directions live beside the table, so a resumed run can compile programs that use them.
+        self.bank, self.labels = initial_directions(name, self.table_path, tasks["held_out"]["train"], prover, cfg, profile)
         self.fitted_path = path.parent / f"{name}-fitted-directions.npz"
-        self.fitted_bank, self.fitted_labels, self.fit_cache = {}, {}, {}
-        if self.fitted_path.exists():
-            self.fitted_bank, self.fitted_labels = load_table(self.fitted_path, with_labels=True)
-            self.bank.update(self.fitted_bank)
-            self.labels.update(self.fitted_labels)
+        self.fitted_bank, self.fitted_labels = load_fitted(self.fitted_path)
+        self.fit_cache = {}
+        self.bank.update(self.fitted_bank)
+        self.labels.update(self.fitted_labels)
         self.visible_folds = tasks["visible"]
         scope = dict(evaluator=trace["manifest"]["evaluator"], feature_table=ga.file_digest(self.table_path),
                      functions_version=3)
         self.generalization_cache = ProgramCache(fields["cache_dir"] / "held-out", tasks["held_out"], scope)
-
-    def load_directions(self, visible_demos):
-        if self.table_path.exists():
-            return load_table(self.table_path, with_labels=True)
-        bank, labels = self.profile.call(
-            "instruction_extraction", extract_cell_instructions, self.prover, visible_demos, self.cfg["layers"],
-            self.cfg["max_cells_per_demo"], self.template,
-            color_directions=self.cfg.get("color_directions", False),
-            write_directions=self.cfg.get("write_directions", False),
-        )
-        if len(bank) < 2:
-            raise ValueError(f"{self.name}: too few usable directions in the visible demos")
-        log(f"{self.name}: extracted {len(bank)} instructions from {len(visible_demos)} visible demos")
-        save_table(bank, self.table_path, labels=labels)
-        return bank, labels
 
     def prepare_generalization(self, candidates):
         programs = {name: (promote_function(source, self.bank), origin) for name, (source, origin) in candidates.items()}
@@ -450,83 +564,14 @@ class PuzzleStages:
         return found
 
     def fit_need(self, problem, record, need, settings):
-        from ...instructions import fit
-        from ...finetune.rollout import CAP
-        from ...programs.vector import VectorBatch
-
-        layer, strength = settings.get("layer", 27), settings.get("strength", 4.0)
-        tok = self.prover.tok
-        grid = problem.puzzle["test"][0]["output"]
-        text = json.dumps(grid, separators=(",", ":"))
-        encoded = tok(text, return_offsets_mapping=True, add_special_tokens=False)
-        offsets = {tuple(span): i for i, span in enumerate(encoded["offset_mapping"])}
-        digits = [offsets.get(match.span()) for match in re.finditer(r"[0-9]", text)]
-        color = tok.encode(str(need.output), add_special_tokens=False)
-        if None in digits or len(color) != 1:
+        fitted = fit_need_direction(self.prover, problem, record, need, settings, self.bank, self.cfg["batch_size"])
+        if fitted is None:
             return None
-        prefix = [] if problem.bare_output else tok.encode('{"outputs":[\n', add_special_tokens=False)
-        prompt = list(problem.ids) + prefix
-        target = list(encoded["input_ids"])
-        sequence = prompt + target[:-1]
-        reply_from = len(problem.ids)
-        contexts = [(None, -1)] * (reply_from - 1)
-        contexts += [problem.output_context(tok.decode(sequence[reply_from:end]))
-                     for end in range(reply_from, len(sequence) + 1)]
-        cells = [site for site, _ in contexts]
-        colors = [value for _, value in contexts]
-        width = len(grid[0])
-        wanted = {row * width + col for row, col, *_ in need.cover}
-        promote = [digits[i] for i in sorted(wanted)]
-        hold = [digits[i] for i in range(len(digits)) if i not in wanted]
-        # The push goes only to the need's own cells, so nothing here depends on how the need is described.
-        sites = sorted({(row, col) for row, col, *_ in need.cover})
-        where = [i >= problem.first and cells[i] in set(sites) for i in range(len(sequence))]
-
-        entries = record["individuals"]
-        by_grid = {}
-        for key in ga.survivors(entries, entries, len(entries), grid_first=True):
-            by_grid.setdefault(entries[key]["result"].get("state"), []).append(entries[key]["source"])
-        programs, depth = [], 0
-        while len(programs) < settings.get("programs", 16) and any(depth < len(group) for group in by_grid.values()):
-            programs += [group[depth] for group in by_grid.values() if depth < len(group)]
-            depth += 1
-        programs = list(dict.fromkeys(programs))[:settings.get("programs", 16)]
-        if not programs:
-            return None
-        batch = self.cfg["batch_size"]
-        batches = [programs[i:i + batch] for i in range(0, len(programs), batch)]
-
-        def hook_for(sources):
-            vector = VectorBatch(sources, self.bank, CAP, None)
-            return vector.pass_(list(range(len(sources))), 0, len(sequence), problem.first, reply_from,
-                                output_cells=[cells] * len(sources), input_colors=[colors] * len(sources))
-
-        output_from = len(prompt) - 1
-        states = fit.states_at(self.prover.model, batches, hook_for, sequence, layer,
-                               [output_from + i for i in promote + hold])
-        start = states[:, :len(promote)].mean(axis=(0, 1)) - states[:, len(promote):].mean(axis=(0, 1))
-        norm = float(np.linalg.norm(start))
-        if not np.isfinite(norm) or norm <= 1e-6:
-            return None
-        began = time.time()
-        unit, history = fit.fit_direction(
-            self.prover.model, batches, hook_for, sequence, output_from, where, layer, strength * norm, start,
-            promote=promote, hold=hold, token=color[0], steps=settings.get("steps", 12))
-        stage = problem.name.rsplit("/", 1)[-1].replace("-", "")
-        # One cell-bound entry per needed cell, all sharing the fitted direction.
-        names = []
-        for site in sites:
-            name = regret.fitted_name(stage, need, layer, site)
-            self.fitted_bank[name] = (layer, unit, 0.0, norm, site)
-            self.fitted_labels[name] = (f"Fitted for {regret.describe(need)} under {len(programs)} programs, "
-                                        f"at output cell ({site[0] + 1}, {site[1] + 1})")
+        names = store_fitted(self.fitted_bank, self.fitted_labels, self.fitted_path, problem, need, fitted)
+        for name in names:
             self.bank[name], self.labels[name] = self.fitted_bank[name], self.fitted_labels[name]
-            names.append(name)
-        save_table(self.fitted_bank, self.fitted_path, labels=self.fitted_labels)
-        self.report(f"{self.stage_title(problem)} · Regret fit", {"text": (
-            f"{regret.describe(need)} · {len(programs)} programs · objective {history[0]:.2f} → {history[-1]:.2f}"
-            f" · {time.time() - began:.0f}s")})
-        return tuple(names), f"fitted under {len(programs)} programs", strength
+        self.report(f"{self.stage_title(problem)} · Regret fit", {"text": fit_summary(need, fitted)})
+        return tuple(names), f"fitted under {fitted['programs']} programs", fitted["strength"]
 
     def label_regret(self, problem, record, generation):
         """Give each evaluated regret child its achieved label and a verdict, and log them."""
@@ -587,11 +632,8 @@ class PuzzleStages:
         return problem.verify(rows)
 
     def scored_rollouts(self, problem, generate, baseline_mean, codes, scales=None):
-        label = "isolated_scored_rollout" if generate is isolated_rollouts else "grid_scored_rollout"
-        rows = self.profile.call(label, generate, self.prover, problem, codes, self.bank, self.cfg, scales)
-        if baseline_mean is None:
-            baseline_mean = rows[0]["target_score"]["logprob"]
-        return evaluation.verify_arc_scored_rollouts(problem, rows, baseline_mean)
+        return scored_rollouts(self.profile, self.prover, problem, generate, baseline_mean, codes, self.bank,
+                               self.cfg, scales)
 
     def new_record(self, problem, baseline):
         record = ga.initial_problem(problem.name, problem.statement, self.table_path.name, baseline)
@@ -734,6 +776,156 @@ class PuzzleStages:
         winner = cached_winner(cache, record, task, selected=selected)
         winner["across_demos"] = score
         return winner
+
+
+class ArcRunner:
+    """Bind one puzzle to the models and the trace, and score programs for the generation loop.
+
+    Demo numbers are 1-based indexes into `demos` (the puzzle's train pairs). The held-out
+    demo is never scored here except through `rollout`, which the eval stage calls.
+    """
+
+    def __init__(self, name, demos, held_out, prover, writer, fields, cfg, trace, path, save, seed_model, profile):
+        self.name, self.demos, self.held_out = name, list(demos), held_out
+        self.prover, self.writer = prover, writer
+        self.fields, self.cfg = fields, cfg
+        self.trace, self.path, self.save = trace, path, save
+        self.seed_model, self.profile = seed_model, profile
+        self.state = trace.setdefault("staged_arc", {}).setdefault(name, {})
+        self.template, self.prefix = cfg["prompts"]["prover"], cfg["reply_prefix"]
+        visible = [pair for demo, pair in enumerate(self.demos, 1) if demo != held_out]
+        self.table_path = path.parent / f"{name}-visible-directions.npz"
+        self.init_bank, self.init_labels = initial_directions(name, self.table_path, visible, prover, cfg, profile)
+        self.fitted_path = path.parent / f"{name}-fitted-directions.npz"
+        self.fitted_bank, self.fitted_labels = load_fitted(self.fitted_path)
+        self.fit_cache = {}
+        # The library each demo's run scores against, so a fit compiles the run's programs.
+        self.libraries = {}
+        # Unsteered target score per folded demo, in its transfer task.
+        self.transfer_baselines = {}
+
+    def bank(self, library):
+        """The init bank, then the library's directions, then the directions fitted in this puzzle."""
+        return library.bank(self.init_bank) | self.fitted_bank
+
+    @property
+    def labels(self):
+        return self.init_labels | self.fitted_labels
+
+    def report(self, stage, summary):
+        log(f"{self.name} · {stage} · {summary['text']}")
+
+    def isolated(self, demo):
+        """The run's own demo, in the isolated prompt: its input grid with no other demo as context."""
+        task = {"train": [], "test": [self.demos[demo - 1]]}
+        return IsolatedCopyProblem(self.prover, f"{self.name}/demo-{demo}", task, self.prefix,
+                                   self.cfg["prompts"]["isolated_copy"])
+
+    def problem(self, name, task):
+        return arc.SteeringProblem(self.prover, name, task, self.template, self.prefix,
+                                   demonstration_credit=True, measure_cells=True)
+
+    def baseline(self, demo):
+        """The unsteered entry on the run's own demo, cached in the trace state."""
+        baselines = self.state.setdefault("baselines", {})
+        if str(demo) not in baselines:
+            row, = scored_rollouts(self.profile, self.prover, self.isolated(demo), isolated_rollouts, None, [None],
+                                   self.init_bank, self.cfg)
+            if row["error"] or "demonstration_logprob" not in row["result"]:
+                raise ValueError(f"{self.name}/demo-{demo}: unsteered model has no target score: {row['error']}")
+            baselines[str(demo)] = row
+            self.save()
+        return baselines[str(demo)]
+
+    def evaluate_own(self, demo, library, folded):
+        """The loop's `evaluate` for a run on `demo`: own score, then transfer to the other folded demos."""
+        if self.held_out in folded:
+            raise ValueError(f"{self.name}: the held-out demo {self.held_out} cannot be folded")
+        self.libraries[demo] = library
+        others = [other for other in folded if other != demo]
+        reuse = {name: sum(1 for other, gain in function.gains.items()
+                           if other in folded and other != function.learned_on and gain > 0)
+                 for name, function in library.functions.items()}
+
+        def evaluate(sources):
+            bank = self.bank(library)
+            mean = self.baseline(demo)["result"]["demonstration_logprob"]["mean"]
+            rows = scored_rollouts(self.profile, self.prover, self.isolated(demo), isolated_rollouts, mean,
+                                   list(sources), bank, self.cfg)
+            entries = [own_entry(source, row, reuse) for source, row in zip(sources, rows, strict=True)]
+            gaining = [entry for entry in entries if not entry["error"] and entry["own"]["gain"] > 0]
+            for entry in gaining:
+                entry["transfer"] = {}
+            for other in others if gaining else ():
+                gains = self.transfer(other, folded, [entry["source"] for entry in gaining], bank)
+                for entry, gain in zip(gaining, gains, strict=True):
+                    entry["transfer"][other] = gain
+            return entries
+
+        return evaluate
+
+    def transfer(self, demo, folded, sources, bank):
+        """Score sources on `demo` with the other folded demos as context: one forward pass, no generation."""
+        task = {"train": [self.demos[other - 1] for other in folded if other != demo], "test": [self.demos[demo - 1]]}
+        problem = self.problem(f"{self.name}/transfer-{demo}", task)
+        cached = demo in self.transfer_baselines
+        codes = list(sources) if cached else [None, *sources]
+        scores = self.profile.call("transfer_score", evaluation.score_arc_target, self.prover, problem, codes, bank,
+                                   self.cfg)
+        if not cached:
+            unsteered = scores.pop(0)
+            if unsteered["error"] or not math.isfinite(unsteered["logprob"]):
+                raise ValueError(f"{self.name}: unsteered model has no target score on demo {demo}")
+            self.transfer_baselines[demo] = unsteered["logprob"]
+        reference = self.transfer_baselines[demo]
+        return [{"gain": ERROR_FITNESS, "exact": False}
+                if score["error"] or not math.isfinite(score["logprob"])
+                else {"gain": (score["logprob"] - reference) * score["tokens"], "exact": bool(score["exact"])}
+                for score in scores]
+
+    def rollout(self, sources, task, library=None):
+        """Generate in full and score the target, with gains against the unsteered model on the same task."""
+        rows = scored_rollouts(self.profile, self.prover, self.problem(self.name, task),
+                               evaluation.generate_arc_scored_rollouts, None, [None, *sources],
+                               self.bank(library or Library()), self.cfg)
+        return rows[1:]
+
+    def fit_need(self, demo, record, need, settings):
+        """A fitted direction for a need on the run's own demo, cached by demo and need.
+
+        The fitted directions join this runner's bank, so `bank(...)` returns them.
+        Returns (direction names, note, strength) or None.
+        """
+        key = (demo, need)
+        if key not in self.fit_cache:
+            self.fit_cache[key] = self.profile.call("regret_fit", self.fit_own, demo, record, need, settings)
+        return self.fit_cache[key]
+
+    def fit_own(self, demo, record, need, settings):
+        problem = self.isolated(demo)
+        bank = self.bank(self.libraries.get(demo, Library()))
+        fitted = fit_need_direction(self.prover, problem, record, need, settings, bank, self.cfg["batch_size"])
+        if fitted is None:
+            return None
+        names = store_fitted(self.fitted_bank, self.fitted_labels, self.fitted_path, problem, need, fitted)
+        self.report(f"Run · demo {demo} · Regret fit", {"text": fit_summary(need, fitted)})
+        return tuple(names), f"fitted under {fitted['programs']} programs", fitted["strength"]
+
+
+def own_entry(source, row, reuse):
+    """A loop entry from a verified own-demo row. Transfer is filled later, for children that gain."""
+    result = row["result"]
+    logprob = result.get("demonstration_logprob")
+    try:
+        instructions = ga.instruction_count(source, reuse)
+    except SyntaxError:
+        instructions = 0.0
+    return dict(
+        source=source, error=row["error"], result=result, write_lines=row.get("write_lines", []),
+        own=dict(gain=logprob["total_gain"] if logprob and not row["error"] else ERROR_FITNESS,
+                 exact=bool(result.get("passed")), cells=result.get("demonstration_accuracy", 0.0)),
+        transfer=None, instructions=instructions,
+    )
 
 
 def run_puzzles(puzzles, fields, cfg, *, run_curriculum, profile=False):

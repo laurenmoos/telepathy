@@ -1,0 +1,167 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from telepathy.tasks.arc import curriculum_utils, evaluation
+from telepathy.tasks.arc.curriculum_utils import ArcRunner
+from telepathy.tasks.arc.library import Library
+
+
+# Each demo's grids carry the demo number, so a scored task tells which demos it holds.
+DEMOS = [{"input": [[demo]], "output": [[demo]]} for demo in (1, 2, 3, 4)]
+LOGPROB = {None: -2.0, "gains": -1.0, "loses": -3.0}
+
+
+def logprob(code):
+    return LOGPROB.get(code, -3.0)
+
+
+class FakeProblem:
+    def __init__(self, name, puzzle):
+        self.name, self.puzzle = name, puzzle
+
+    def verify(self, rows):
+        for row in rows:
+            row.setdefault("error", None)
+            row["result"] = dict(state=json.dumps([[[1]]]), passed=row["code"] == "gains",
+                                 demonstration_accuracy=1.0 if row["code"] == "gains" else 0.0, diagnostic="")
+        return rows
+
+
+def demos_in(task):
+    return [pair["output"][0][0] for pair in [*task["train"], *task["test"]]]
+
+
+@pytest.fixture
+def fake_runner(monkeypatch):
+    runner = ArcRunner.__new__(ArcRunner)
+    runner.name, runner.demos, runner.held_out = "toy", DEMOS, 4
+    runner.cfg = dict(batch_size=4)
+    runner.prover, runner.profile = None, SimpleNamespace(call=lambda label, fn, *args, **kw: fn(*args, **kw))
+    runner.state, runner.save = {}, lambda: None
+    runner.init_bank, runner.fitted_bank, runner.fit_cache = {}, {}, {}
+    runner.libraries, runner.transfer_baselines = {}, {}
+    runner.isolated = lambda demo: FakeProblem(f"toy/demo-{demo}", {"train": [], "test": [DEMOS[demo - 1]]})
+    runner.problem = lambda name, task: FakeProblem(name, task)
+    runner.scored_tasks, runner.scored_codes = [], []
+
+    def isolated_rollouts(prover, problem, codes, bank, cfg, scales=None):
+        return [dict(code=code, proof="", error=None, write_lines=[],
+                     target_score=dict(logprob=logprob(code), tokens=5, error=None, exact=code == "gains"))
+                for code in codes]
+
+    def score_arc_target(live, problem, codes, bank, cfg, scales=None):
+        runner.scored_tasks.append(demos_in(problem.puzzle))
+        runner.scored_codes.append(list(codes))
+        return [dict(logprob=logprob(code), tokens=3, error=None, exact=code == "gains", write_lines=[])
+                for code in codes]
+
+    monkeypatch.setattr(curriculum_utils, "isolated_rollouts", isolated_rollouts)
+    monkeypatch.setattr(evaluation, "score_arc_target", score_arc_target)
+    return runner
+
+
+def test_transfer_is_scored_only_for_children_that_gain_at_home(fake_runner):
+    evaluate = fake_runner.evaluate_own(1, Library({}), folded=[1, 2, 3])
+    gaining, losing = evaluate(["gains", "loses"])
+    assert set(gaining["transfer"]) == {2, 3} and losing["transfer"] is None
+    assert all(4 not in task_demos for task_demos in fake_runner.scored_tasks)
+
+
+def test_own_and_transfer_gains_are_whole_grid_nats_against_the_unsteered_model(fake_runner):
+    evaluate = fake_runner.evaluate_own(1, Library({}), folded=[1, 2, 3])
+    gaining, losing = evaluate(["gains", "loses"])
+    assert gaining["own"] == {"gain": pytest.approx(5.0), "exact": True, "cells": 1.0}
+    assert losing["own"] == {"gain": pytest.approx(-5.0), "exact": False, "cells": 0.0}
+    assert gaining["transfer"] == {2: {"gain": pytest.approx(3.0), "exact": True},
+                                   3: {"gain": pytest.approx(3.0), "exact": True}}
+    assert gaining["error"] is None and gaining["source"] == "gains" and gaining["instructions"] == 0.0
+    # Each other demo is scored with the remaining folded demos as context, never its own pair.
+    assert sorted(map(sorted, fake_runner.scored_tasks)) == [[1, 2, 3], [1, 2, 3]]
+    # The unsteered score per demo is cached: a second batch does not score it again.
+    assert fake_runner.scored_codes == [[None, "gains"], [None, "gains"]]
+    evaluate(["gains"])
+    assert fake_runner.scored_codes[2:] == [["gains"], ["gains"]]
+
+
+def test_baseline_is_cached_in_the_trace_state(fake_runner):
+    first = fake_runner.baseline(2)
+    assert first["result"]["demonstration_logprob"]["mean"] == -2.0
+    assert fake_runner.state["baselines"]["2"] is first
+    assert fake_runner.baseline(2) is first
+
+
+def test_transfer_error_scores_minus_a_billion(fake_runner, monkeypatch):
+    def broken(live, problem, codes, bank, cfg, scales=None):
+        return [dict(logprob=-2.0 if code is None else float("nan"), tokens=3, error=None, exact=False,
+                     write_lines=[]) for code in codes]
+
+    monkeypatch.setattr(evaluation, "score_arc_target", broken)
+    gaining, = fake_runner.evaluate_own(1, Library({}), folded=[1, 2])(["gains"])
+    assert gaining["transfer"] == {2: {"gain": -1e9, "exact": False}}
+
+
+def test_held_out_demo_in_folded_is_refused(fake_runner):
+    with pytest.raises(ValueError, match="held-out"):
+        fake_runner.evaluate_own(1, Library({}), folded=[1, 4])
+
+
+def test_score_rows_report_exact_when_every_target_token_is_the_argmax():
+    mx = pytest.importorskip("mlx.core", exc_type=ImportError)
+    pytest.importorskip("mlx_lm", exc_type=ImportError)
+    from telepathy.finetune.rollout import score_target_tokens
+    from telepathy.model.forward import forward_batch
+    from test_forward import Toy
+
+    mx.random.seed(0)
+    prover = SimpleNamespace(model=Toy(), tok=None)
+    prompt = [1, 2, 3]
+    greedy = list(prompt)
+    for _ in range(4):
+        greedy.append(int(mx.argmax(forward_batch(prover.model, [greedy])[0, -1]).item()))
+    target = greedy[len(prompt):]
+    wrong = target[:-1] + [(target[-1] + 1) % 11]
+    exact, = score_target_tokens(prover, prompt, target, [None], {}, 0, len(prompt), 1)
+    near, = score_target_tokens(prover, prompt, wrong, [None], {}, 0, len(prompt), 1)
+    assert exact["exact"] is True and near["exact"] is False
+
+
+def test_a_fitted_direction_joins_the_bank_and_is_cached_by_demo_and_need(fake_runner, monkeypatch, tmp_path):
+    import numpy as np
+    from telepathy.tasks.arc.regret import Claim
+
+    calls = []
+
+    def fit(prover, problem, record, need, settings, bank, batch):
+        calls.append(problem.name)
+        return dict(layer=3, unit=np.ones(4, dtype=np.float32), norm=2.0, sites=[(0, 0)], programs=1, strength=4.0,
+                    history=[1.0, 0.5], seconds=0.0)
+
+    monkeypatch.setattr(curriculum_utils, "fit_need_direction", fit)
+    fake_runner.fitted_labels, fake_runner.fitted_path = {}, tmp_path / "fitted.npz"
+    need = Claim(0, 0, None, 5, ((0, 0, 1, 5),))
+    names, note, strength = fake_runner.fit_need(1, {}, need, {})
+    assert fake_runner.fit_need(1, {}, need, {})[0] == names and calls == ["toy/demo-1"]
+    assert set(names) <= set(fake_runner.bank(Library({}))) and strength == 4.0
+
+
+def test_instructions_discount_a_function_by_the_other_folded_demos_it_helps(fake_runner):
+    from telepathy.tasks.arc.library import Function
+
+    body = "def fn_a(where: Cells):\n    write('d', 1.0)"
+    helper = Function("fn_a", body, [("where", "cells")], [], learned_on=2, gains={1: 0.5, 3: 2.0, 4: 9.0})
+    source = body + "\nfn_a(everywhere)"
+    entry, = fake_runner.evaluate_own(1, Library({"fn_a": helper}), folded=[1, 2, 3])([source])
+    # The body's one write is shared by 1 + 2 helped demos (1 and 3); demo 4 is not folded. The call costs 1.
+    assert entry["instructions"] == pytest.approx(1 + 1 / 3)
+
+
+def test_rollout_returns_one_row_per_source_with_gain_against_the_unsteered_model(fake_runner, monkeypatch):
+    def generate(prover, problem, codes, bank, cfg, scales=None):
+        return [dict(code=code, proof="", error=None, target_score=dict(logprob=logprob(code), tokens=2, error=None))
+                for code in codes]
+
+    monkeypatch.setattr(evaluation, "generate_arc_scored_rollouts", generate)
+    row, = fake_runner.rollout(["gains"], {"train": DEMOS[:2], "test": [DEMOS[2]]})
+    assert row["code"] == "gains" and row["result"]["demonstration_logprob"]["total_gain"] == pytest.approx(2.0)

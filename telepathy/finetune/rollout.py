@@ -121,8 +121,12 @@ def score_target_tokens(prover, prompt, target, codes, bank, first, reply_from, 
         logits = logits.astype(mx.float32)
         chosen = logits[:, mx.arange(len(target)), mx.array(target)]
         means = (chosen - mx.logsumexp(logits, axis=-1)).mean(axis=-1)
+        # Exact: every target token is the most likely token at its position.
+        exact = (mx.argmax(logits, axis=-1) == mx.array(target)[None, :]).all(axis=-1)
         audits = [{} for _ in wave]
         effects = hook.finish(means, audits)
-        rows.extend(dict(logprob=value, tokens=len(target), write_lines=sorted(audit.get("writes", [])), error=error)
-                    for value, (_, error), audit in zip(means.tolist()[:count], effects[:count], audits[:count], strict=True))
+        rows.extend(dict(logprob=value, tokens=len(target), exact=bool(hit), write_lines=sorted(audit.get("writes", [])),
+                         error=error)
+                    for value, hit, (_, error), audit in zip(means.tolist()[:count], exact.tolist()[:count],
+                                                             effects[:count], audits[:count], strict=True))
     return rows
