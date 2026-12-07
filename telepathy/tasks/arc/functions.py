@@ -325,6 +325,15 @@ def crossover(left, right, choices, conditions=None, bank=None):
     calls = list(dict.fromkeys(
         conditioned(*nodes[i], conditions[i], bank) if i in conditions else selections[i][1] for i in choices))
     names = dict.fromkeys(ast.parse(line).body[0].value.func.id for line in calls)
+    # A chosen function may call other functions of its parent: keep their definitions too.
+    pending = [name for name in names if name in definitions]
+    while pending:
+        body = ast.parse(definitions[pending.pop()]["source"])
+        for node in ast.walk(body):
+            if (isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in definitions
+                    and node.func.id not in names):
+                names[node.func.id] = None
+                pending.append(node.func.id)
     return "\n\n".join([*(definitions[name]["source"] for name in names if name in definitions), *calls])
 
 

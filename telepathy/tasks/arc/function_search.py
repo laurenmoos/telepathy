@@ -13,6 +13,7 @@ from .functions import (
     parse_operation_reply, read_operation, restrict, statement_choices,
 )
 from .introspection import shortlist_views
+from .library import called_names
 from ...programs.vector import call, compile_program, overlapping_writes
 
 # The views the writer sees when the config does not list them.
@@ -165,27 +166,52 @@ def read_selected_operation(reply, operation, shortlist, bank, conditions=()):
     return selected, read_operation(response, operation, sources, bank, conditions)
 
 
-def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback, conditions=(), bank=None):
+def without_library(source, library):
+    """The source with every `def` of a library function removed: only calls, writes and new functions stay."""
+    tree = ast.parse(source)
+    tree.body = [node for node in tree.body
+                 if not (isinstance(node, ast.FunctionDef) and node.name in library.functions)]
+    return ast.unparse(tree)
+
+
+def writer_candidate(operation, shortlist, function_cache, writer, cfg, migration_feedback, conditions=(), bank=None,
+                     library=None):
+    """Ask the writer for one operation over the shortlist.
+
+    With `library`, the writer sees no library function bodies: each parent is shown without
+    them, and each library function the parents call is shown as its `Library.describe` line.
+    """
+    def shown(source):
+        return source if library is None else without_library(source, library)
+
     choices = []
     for key, parent in shortlist.items():
-        source = parent["source"]
+        source = shown(parent["source"])
         if operation == "mutation":
             nodes = [ast.unparse(node) for node in ast.parse(source).body]
         else:
             nodes = [line for _, line in statement_choices(source)]
         choices.append(f"{key}:\n" + "\n".join(f"{i}: {line}" for i, line in enumerate(nodes)))
     names = cfg.get("introspection", {}).get("writer", DEFAULT_WRITER_VIEWS)
-    functions = function_cache.read_functions() if {"function_tests", "effects"} & set(names) else {}
+    if library is None:
+        functions = function_cache.read_functions() if {"function_tests", "effects"} & set(names) else {}
+    else:
+        functions = {}
     parents, views = shortlist_views(names, shortlist, bank,
-                                     dict(visible_results=migration_feedback, functions=functions))
+                                     dict(visible_results=migration_feedback, functions=functions, library=library))
     if operation == "crossover":
         for item in parents:
-            item["source"] = shortlist[item["id"]]["source"]
+            item["source"] = shown(shortlist[item["id"]]["source"])
     context = {
         "views": views,
         "shortlist": parents,
         "visible_examples_and_query": json.loads(cfg.get("function_statement", "{}")),
     }
+    if library is not None:
+        called = dict.fromkeys(name for parent in shortlist.values()
+                               for name in called_names(ast.parse(shown(parent["source"])))
+                               if name in library.functions)
+        context["functions"] = [library.describe(name) for name in called]
     numbered = "\n".join(f"{i}: {condition['label']}  {condition['text']}"
                          for i, condition in enumerate(conditions))
     prompt = cfg["prompts"][f"function_{operation}"].format(

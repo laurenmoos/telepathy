@@ -37,6 +37,12 @@ def query_prediction(entry, _bank, _context):
 
 
 def function_tests(entry, _bank, context):
+    library = context.get("library")
+    if library is not None:
+        # A run with a library reads what it knows about each function from the library.
+        return {name: dict(learned_on=library.functions[name].learned_on, exact_on=list(library.functions[name].exact),
+                           gains={str(demo): gain for demo, gain in library.functions[name].gains.items()})
+                for name in function_definitions(entry["source"]) if name in library.functions}
     library = context["functions"]
     keys = ("learned_on", "exact_on", "helps", "hurts")
     return {name: {key: library[name][key] for key in keys if key in library[name]}
@@ -44,6 +50,10 @@ def function_tests(entry, _bank, context):
 
 
 def effects(entry, _bank, context):
+    library = context.get("library")
+    if library is not None:
+        return {name: list(library.functions[name].labels) for name in function_definitions(entry["source"])
+                if name in library.functions and library.functions[name].labels}
     library = context["functions"]
     return {name: library[name]["effects"] for name in function_definitions(entry["source"])
             if name in library and "effects" in library[name]}
