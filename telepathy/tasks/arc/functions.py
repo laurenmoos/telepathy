@@ -128,19 +128,39 @@ def identifiers(tree):
 
 
 def promote_function(source, bank=None):
-    """Keep the learned writes; expose where they apply (a condition) and how strongly (a number)."""
+    """Keep the learned writes; expose where they apply (a condition) and how strongly (a number).
+
+    Functions that the source already defines stay as they are. A top-level call to one of them
+    gets the new condition added to its condition argument and its number argument scaled.
+    """
     tree = ast.parse(source)
+    definitions = [node for node in tree.body if isinstance(node, ast.FunctionDef)]
+    tree.body = [node for node in tree.body if not isinstance(node, ast.FunctionDef)]
     booleans = {op.line: op.amount.boolean for op in compile_program(source, bank)} if bank else {}
-    taken = identifiers(tree)
+    kinds = call_kinds(source, bank) if bank else {}
+    taken = identifiers(tree) | {name for node in definitions for name in identifiers(node)}
     where, strength, here, value = (fresh(taken, stem) for stem in ("where", "strength", "here", "amount"))
     for statement in tree.body:
-        if not isinstance(statement, ast.Expr) or not call(statement.value, "write", 2):
+        if not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
             continue
-        statement.value.args[1] = restricted(statement.value.args[1], where, here, value, strength=strength,
-                                             boolean=booleans.get(statement.lineno, False))
-    text = (f"def fn_temporary({where}, {strength}):\n{indent(ast.unparse(tree), '    ')}\n"
+        invocation = statement.value
+        if call(invocation, "write", 2):
+            invocation.args[1] = restricted(invocation.args[1], where, here, value, strength=strength,
+                                            boolean=booleans.get(statement.lineno, False))
+        elif isinstance(invocation.func, ast.Name) and statement.lineno in kinds:
+            argument_kinds = kinds[statement.lineno]
+            if "condition" in argument_kinds:
+                position = condition_position(argument_kinds)
+                invocation.args[position] = ast.parse(
+                    conjoin(ast.unparse(invocation.args[position]), where), mode="eval").body
+            if "number" in argument_kinds:
+                position = argument_kinds.index("number")
+                invocation.args[position] = ast.parse(
+                    f"{strength} * ({ast.unparse(invocation.args[position])})", mode="eval").body
+    text = (f"{chr(10).join(map(ast.unparse, definitions))}\n"
+            f"def fn_temporary({where}, {strength}):\n{indent(ast.unparse(tree), '    ')}\n"
             f"fn_temporary({EVERYWHERE}, 1.0)")
-    return versioned(text)[0]
+    return versioned(text.strip())[0]
 
 
 def conjoin(left, right):
