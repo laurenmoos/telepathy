@@ -4,31 +4,79 @@
 
 Telepathy solves ARC-AGI puzzles with small programs that steer a frozen Qwen3-8B.
 It never trains the model. A program adds directions to the model's residual stream
-while the model writes the output grid. An evolutionary search finds the programs.
-A second role of the same frozen model helps write them.
+while the model writes the output grid. A genetic loop finds the programs.
 
-## The ideas
+## Why
 
-**Steering is an instruction set.** A program reads and writes named directions.
-`read(name)` returns how strongly a direction is present at each token.
-`write(name, amount)` adds a direction at its layer. Each direction is one
-instruction in a fixed bank, extracted from contrasts in the demos: one output cell,
-one color change such as "3 became 4", or "write color c". So a program is code
-you can read, diff, and run again.
+A small model often knows enough to solve a puzzle and still takes the wrong route.
+Fine-tuning changes the model for every puzzle at once and leaves nothing to inspect.
+A steering program changes one forward pass, and it stays behind as code that you can
+read, edit, and try on another puzzle. ARC (Chollet, 2019) suits this well: each puzzle
+gives a few demos, a grid is either exact or not, and the test grid is hidden.
+
+Each part of the design comes from an established method.
+
+- **Activation steering.** Adding a direction to the residual stream changes what
+  the model writes (Turner et al., 2023, "Activation Addition"; Zou et al., 2023,
+  "Representation Engineering"). Telepathy makes those directions the instructions of
+  a small language, so a program can combine them with conditions and reads.
+- **Language models inside evolutionary search.** A model proposes programs, and
+  code checks and scores them (Romera-Paredes et al., 2024, FunSearch). Here the
+  model that proposes is the same frozen model that is steered.
+- **Minimum description length.** The best explanation is the one that costs the
+  fewest bits to state (Rissanen, 1978). Each instruction costs the nats it takes to
+  name it, so it has to pay for itself in likelihood.
+- **Fitness sharing.** Programs that land on the same answer split their credit, so
+  the population keeps several answers alive (Goldberg and Richardson, 1987). This
+  replaces separate explore and exploit phases.
+- **Anti-unification.** The least general generalization of two examples keeps
+  what they share and frees the rest (Plotkin, 1970). It turns cell-level effects
+  into rules such as "(row *, col *, input 3) → 4".
+- **Library learning.** Programs that work become functions that later searches can
+  call (Ellis et al., 2021, DreamCoder).
+- **Cross-validation.** The search runs in leave-one-out folds over the visible demos,
+  and one demo stays held out for practice before the real test.
+
+## Steering programs
+
+A program reads and writes named directions. `read(name)` returns how strongly a
+direction is present at each token. `write(name, amount)` adds a direction at its
+layer. The amount is a number or one value per token, so ordinary Python decides
+where a write lands.
 
 ```python
-write('demo_1_color_3_to_4@12', [1.0 if color == 3 else 0 for color in input_color])
-write('demo_1_color_1_to_5@12', [1.0 if color == 1 else 0 for color in input_color])
+signal = read('demo_1_cell_1_1@6')
+write('demo_1_cell_1_2@12', [1.5 if value > 0 else 0 for value in signal])
 ```
 
-**An instruction is known by what it does.** Nothing asks the model what a direction
-means. Probe adds an instruction to a program and records which cells changed.
-Regret finds the cells that are still wrong and adds an instruction whose record
-says it fixes them. When no instruction matches, regret fits a new direction by
-gradient steps, at the needed cells only. Least general generalization merges cell
-effects into rules such as "(row *, col *, input 3) → 4".
+Each direction is one instruction in a fixed bank. Init extracts the bank from
+contrasts in the visible demos. A direction stands for one output cell or for one
+change that the demos show. An address is one layer at one token,
+and a program makes at most one active write to an address.
 
-**One fitness, in nats.**
+## The genetic loop
+
+**Init.** One unsteered pass over the visible demos extracts the instruction bank.
+The unsteered model also answers each demo once. Those answers are the baselines.
+
+**A run** is one search on one demo. It starts with the bank and a library of
+functions from earlier runs. The first generation tries each instruction
+at each starting strength and calls each library function once, so each one gets a
+label. A label says what the
+instruction did, not what the model thinks it means.
+
+**Each later generation** breeds, evaluates, scores, and keeps survivors. Four
+operators breed children, and each has its own budget.
+
+| Operator | Children | What it does |
+|---|---|---|
+| Probe | 2 | Adds the least-known instruction to the best program and labels it by the cells that changed. It ignores the target. |
+| Regret | 2 | Finds the cells the best program gets wrong and adds an instruction whose label fixes them. If none does, it fits a new direction by gradient steps at those cells. |
+| Mutation | 3 | Changes one thing: one instruction, one argument of one call, or one write inside one function. |
+| Crossover | 5 | Joins the best program with a second parent. Every fourth generation, the writer model proposes one of the five. |
+
+Every child runs on the run's own demo. A child that gains there also runs on the
+other visible demos. Then one fitness, in nats, scores it:
 
 ```
 fitness = gain on own demo
@@ -38,75 +86,33 @@ fitness = gain on own demo
 ```
 
 A gain is the rise in the log probability of the right grid over the unsteered model.
-An instruction costs the nats it takes to name it from the bank. So it must raise the
-right answer by more than it costs. A program also earns its gain on demos it was not
-built on. The last term is fitness sharing: programs that predict the same grid split
-the credit. There are no explore and exploit phases. Diversity is part of the score.
+The third term is the description length. The fourth is fitness sharing. The 10
+programs with the highest fitness survive.
 
-**Operators, not stages.** Every generation does the same four steps: breed,
-evaluate, score, keep survivors. Each operator has its own budget: probe 2, regret 2,
-mutation 3, crossover 5. The best 10 survive. A run stops after 10 generations, after
-3 generations that gain less than 0.5 nats, or when one program is exact on every demo
-it can see. The loop in `telepathy/search/` knows nothing about ARC.
+**A run stops** after 10 generations, after 3 generations that gain less than
+0.5 nats, or when one program is exact on every demo it can see. Its survivors then
+become library functions with `where` and `strength` parameters.
 
-**Functions call functions, and the writer sees only signatures.** When a run ends,
-each survivor becomes a function with `where` and `strength` parameters. Later runs
-call it. Crossover gives two calls conditions that cannot both hold:
+**Across runs.** The last visible demo is held out. The search runs on the others in
+leave-one-out folds, and each run passes its library to the next run in its fold.
+With four demos, that gives five distinct runs.
+
+**Eval stage.** The eval stage never searches. It takes the 10 functions that did
+best on demos they were not built on. It runs each once on the held-out demo and keeps
+the best. That winner runs once on the real test.
+
+## Functions
+
+Functions call functions. Crossover gives two calls conditions that cannot both hold,
+so their writes never meet:
 
 ```python
-fn_7f50481aeba3([color != 8 for color in input_color], 1.0)
-fn_b6d69f4dd59b([color == 8 for color in input_color], 1.0)
+fn_7f50481aeba3([value > 0 for value in read('demo_1_cell_1_1@6')], 1.0)
+fn_b6d69f4dd59b([value <= 0 for value in read('demo_1_cell_1_1@6')], 1.0)
 ```
 
 The writer model never sees a function body. It sees the name, the parameters, the
 labels, and the gain on each demo, so a small model keeps a small context. The
 compiler resolves each name, expands nested calls, and checks the whole program.
 
-**An address is written once.** An address is one layer at one token. A program makes
-at most one active write to an address. When the conditions come from input colors,
-the check runs before the model does.
 
-**The held-out demo is for practice, not for search.** The last demo is held out. The
-search runs on the other demos in leave-one-out folds, and each fold passes its
-library forward. The eval stage then takes the 10 functions that did best on demos
-they were not built on. It runs each once on the held-out demo and keeps the best.
-That winner runs once on the real test. The eval stage never searches, so it can only
-reuse what the runs learned.
-
-The [design note](docs/superpowers/specs/2026-12-06-generic-evolution-loop-design.md)
-has the full design, and [config.yaml](telepathy/config.yaml) has every setting in
-the same order: init, run, across runs, eval stage.
-
-## Install
-
-The model runs on MLX. On a Mac, MLX uses the Apple GPU. On Linux, the `cuda`
-extra installs the NVIDIA build of MLX.
-
-```sh
-python3 -m venv .venv
-.venv/bin/pip install -e '.[dev]'          # Mac
-.venv/bin/pip install -e '.[cuda,dev]'     # Linux with an NVIDIA GPU
-.venv/bin/python -c "import mlx.core as mx; print(mx.default_device())"   # expect Device(gpu, 0)
-```
-
-## Run
-
-```sh
-telepathy/run.sh arc --print-config
-telepathy/run.sh arc --problem-file puzzle.json
-python3 -m telepathy.eval.evolution_dashboard runs/evolution-arc/evolution.json
-.venv/bin/python -m pytest                  # the Lean tests skip without lake
-```
-
-`--config` takes a YAML file with overrides under `tasks.arc` or `tasks.lean`.
-ARC writes its trace and directions to the `--out` directory. Use a fresh output
-directory when you change prompts or scoring settings.
-
-## Lean
-
-The same search also steers Lean proofs. Set `TELEPATHY_LEAN_ROOT` to a Lean
-checkout with Mathlib, and pass `--statement-file` once per theorem.
-
-```sh
-telepathy/run.sh steering --task lean --statement-file examples/steering/workbook_49349.lean
-```
