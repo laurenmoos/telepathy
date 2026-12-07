@@ -32,6 +32,14 @@ Each part of the design comes from an established method.
 - **Anti-unification.** The least general generalization of two examples keeps
   what they share and frees the rest (Plotkin, 1970). It turns cell-level effects
   into rules such as "(row *, col *, input 3) → 4".
+- **Compositional steering.** Steering vectors do not always add up: two directions
+  that each work alone can break each other when both are active (van der Weij et al.,
+  2024, "Extending Activation Steering to Broad Skills and Multiple Behaviours").
+  Regret makes composition explicit. It always adds to the best program instead of
+  replacing it. When it fits a new direction, the fit runs with the existing programs
+  active in the same forward pass. The fit raises the needed output at the wrong cells
+  and holds every other cell where each program alone put it. So a new direction is
+  fit to compose with the programs it joins.
 - **Library learning.** Programs that work become functions that later searches can
   call (Ellis et al., 2021, DreamCoder).
 - **Cross-validation.** The search runs in leave-one-out folds over the visible demos,
