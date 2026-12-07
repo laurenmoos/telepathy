@@ -26,9 +26,10 @@ def test_arc_command_resolves_puzzle_curriculum():
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
     assert "instruction_scope: puzzle" in result.stdout
-    assert "learn_explore_rounds: 2" in result.stdout
-    assert "held_out_explore_rounds: 2" in result.stdout
-    assert "log_genotype: true" in result.stdout
+    assert "learn_explore_rounds" not in result.stdout
+    lines = result.stdout.splitlines()
+    outline = [lines.index(block) for block in ("init:", "run:", "across_runs:", "eval:")]
+    assert outline == sorted(outline)
     assert "program_validation:" not in result.stdout
     assert "isolated_copy:" in result.stdout
     assert "baseline: greedy_unsteered" in result.stdout
@@ -51,6 +52,103 @@ def test_arc_rejects_legacy_lean_pretraining_config(tmp_path):
     config.write_text("pre_training:\n  model: other-model\n")
     with pytest.raises(ValueError, match="pre_training"):
         resolve_pipeline(config, {"task": "arc"})
+
+
+def test_arc_config_has_the_run_outline():
+    _, fields, cfg = resolve_pipeline(None, {"task": "arc"})
+    assert list(cfg["run"]["breed"]) == ["probe", "regret", "mutation", "crossover"]
+    assert [cfg["run"]["breed"][op]["budget"] for op in cfg["run"]["breed"]] == [2, 2, 3, 5]
+    assert cfg["run"]["stop"] == {"generations": 10, "patience": 3, "min_gain": 0.5}
+    assert fields["generations"] == 10 and cfg["population"] == 10 and cfg["eval"]["finalists"] == 10
+
+
+def test_arc_config_rejects_the_old_round_keys(tmp_path):
+    config = tmp_path / "old.yaml"
+    config.write_text("tasks:\n  arc:\n    fitness_scoring:\n      learn_explore_rounds: 2\n")
+    with pytest.raises(ValueError, match="fitness_scoring"):
+        resolve_pipeline(config, {"task": "arc"})
+
+
+@pytest.mark.parametrize("block", ["regret", "parsimony", "instruction_extraction"])
+def test_arc_config_rejects_the_old_blocks_by_name(tmp_path, block):
+    config = tmp_path / "old.yaml"
+    config.write_text(f"tasks:\n  arc:\n    {block}:\n      layers: [6]\n")
+    with pytest.raises(ValueError, match=f"tasks.arc.{block}"):
+        resolve_pipeline(config, {"task": "arc"})
+
+
+def test_arc_config_fills_the_rest_of_the_outline_and_its_search_fields():
+    pipeline, fields, cfg = resolve_pipeline(None, {"task": "arc"})
+    assert cfg["across_runs"] == {"held_out": "last", "folds": "leave_one_out"}
+    assert cfg["run"]["score"]["parsimony"] == {"measure": "instructions", "reuse_discount": True}
+    assert cfg["run"]["write_once"] is True
+    assert cfg["layers"] == [6, 12, 18, 24, 27, 30] and cfg["max_cells_per_demo"] == 64
+    assert cfg["color_directions"] and cfg["write_directions"] and cfg["try_unused_instructions"]
+    assert cfg["feature_method"] == "demonstration_contrasts"
+    assert (cfg["mutations"], cfg["crossovers"], cfg["conditional_crossovers"]) == (3, 5, 3)
+    assert pipeline["init"]["layers"] == cfg["layers"]
+    for old in ("fitness_scoring", "regret", "parsimony"):
+        assert old not in pipeline
+
+
+def test_arc_generations_flag_reaches_the_run_stop(tmp_path, monkeypatch):
+    _, fields, cfg = resolve_pipeline(None, {"task": "arc", "generations": 3})
+    assert cfg["run"]["stop"]["generations"] == 3 and fields["generations"] == 3
+    _, _, cfg = resolve_pipeline(None, {"task": "arc", "population": 4, "mutations": 1, "crossovers": 2})
+    assert cfg["run"]["survivors"]["population"] == 4 == cfg["population"]
+    assert cfg["run"]["breed"]["mutation"]["budget"] == 1 and cfg["run"]["breed"]["crossover"]["budget"] == 2
+    from telepathy.tasks.arc import adapter
+    captured = []
+    monkeypatch.setattr(adapter, "run", lambda resolved, fields, cfg, options: captured.append((fields, cfg)))
+    evolution.main(["--task", "arc", "--generations", "3"])
+    (fields, cfg), = captured
+    assert cfg["run"]["stop"]["generations"] == 3 and fields["generations"] == 3
+
+
+def test_arc_config_merges_a_partial_run_block(tmp_path):
+    config = tmp_path / "arc.yaml"
+    config.write_text("tasks:\n  arc:\n    run:\n      stop: {generations: 4}\n"
+                      "      breed: {regret: {fit: {steps: 3}}}\n")
+    _, fields, cfg = resolve_pipeline(config, {"task": "arc"})
+    assert cfg["run"]["stop"] == {"generations": 4, "patience": 3, "min_gain": 0.5}
+    assert cfg["run"]["breed"]["regret"]["fit"] == {"layer": 27, "strength": 4.0, "programs": 16, "steps": 3}
+    assert cfg["run"]["breed"]["probe"]["budget"] == 2 and fields["generations"] == 4
+    config.write_text("tasks:\n  arc:\n    run:\n      stop: {rounds: 4}\n")
+    with pytest.raises(ValueError, match="run.stop.rounds"):
+        resolve_pipeline(config, {"task": "arc"})
+    config.write_text("mutation:\n  mutations: 0\n")
+    with pytest.raises(ValueError, match="tasks.arc.run.breed.mutation.budget"):
+        resolve_pipeline(config, {"task": "arc"})
+
+
+@pytest.mark.parametrize("strengths", ["[0.0]", "[5.0]", "[]"])
+def test_arc_probe_strengths_are_nonzero_and_within_four(tmp_path, strengths):
+    config = tmp_path / "arc.yaml"
+    config.write_text(f"tasks:\n  arc:\n    run:\n      breed: {{probe: {{strengths: {strengths}}}}}\n")
+    with pytest.raises(ValueError, match="strengths"):
+        resolve_pipeline(config, {"task": "arc"})
+
+
+def test_arc_configure_checks_the_outline_and_sets_write_once(tmp_path):
+    from telepathy.tasks.arc import adapter
+    pipeline, _, cfg = resolve_pipeline(None, {"task": "arc"})
+    adapter.configure(pipeline, cfg, {})
+    assert cfg["ban_overlapping_writes"] is True
+    assert cfg["parsimony"] == {"measure": "instructions", "reuse_discount": True}
+    for path, value, message in (
+        (("run", "breed", "regret", "derive"), "guess", "derive"),
+        (("run", "score", "parsimony", "measure"), "words", "parsimony.measure"),
+        (("across_runs", "held_out"), "first", "held_out"),
+        (("eval", "finalists"), 0, "finalists"),
+        (("run", "stop", "patience"), -1, "patience"),
+    ):
+        pipeline, _, cfg = resolve_pipeline(None, {"task": "arc"})
+        block = cfg
+        for key in path[:-1]:
+            block = block[key]
+        block[path[-1]] = value
+        with pytest.raises(ValueError, match=message):
+            adapter.configure(pipeline, cfg, {})
 
 
 def test_scheduler_keeps_gpu_busy_during_lean_and_returns_full_batches_in_order():

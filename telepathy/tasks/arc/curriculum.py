@@ -13,22 +13,6 @@ from .operators import RunContext, make_crossover, make_mutation, make_regret
 from .reporting import ignore_summary, round_summary
 from ...search import loop
 
-# The spec's settings. Task 9 makes the config loader supply cfg["run"], cfg["across_runs"] and cfg["eval"].
-DEFAULTS = {
-    "run": {
-        "breed": {
-            "probe": {"budget": 2, "strengths": [0.5, 1.0, 2.0, -1.0]},
-            "regret": {"budget": 2, "search": ["instructions", "functions"], "derive": "fit",
-                       "fit": {"layer": 27, "strength": 4.0, "programs": 16, "steps": 12}},
-            "mutation": {"budget": 3},
-            "crossover": {"budget": 5, "conditional": 3, "writer_interval": 4},
-        },
-        "survivors": {"population": 10},
-        "stop": {"generations": 10, "patience": 3, "min_gain": 0.5},
-    },
-    "eval": {"finalists": 10},
-}
-
 BREED_ORDER = ("probe", "regret", "mutation", "crossover")
 
 
@@ -84,7 +68,7 @@ def one_run(key, puzzle, runner, cfg, library, layout, *, save, report):
     """Search on the key's last demo with the given library. Return the record and the stop reason."""
     demo = key[-1]
     pair = puzzle["train"][demo - 1]
-    run = cfg.get("run", DEFAULTS["run"])
+    run = cfg["run"]
     breed = run["breed"]
     record_id = f"{runner.name}/run-{key_text(key)}"
     title = f"Run {key_text(key)} · demo {demo}"
@@ -97,7 +81,7 @@ def one_run(key, puzzle, runner, cfg, library, layout, *, save, report):
         ctx.bank.update(runner.bank(library, key))
         return result
 
-    ctx = RunContext(demo, pair, runner.bank(library, key), library, runner.writer, dict(cfg, run=run), fit)
+    ctx = RunContext(demo, pair, runner.bank(library, key), library, runner.writer, cfg, fit)
     strengths = breed["probe"]["strengths"]
     write_once = cfg.get("ban_overlapping_writes", False)
     operators = dict(
@@ -210,7 +194,7 @@ def run_curriculum(puzzle, state, runner, cfg, *, save, report=ignore_summary):
         pool = pool.merged(Library.from_json(item["library"]))
     folded = [puzzle["train"][demo - 1] for demo in layout.folded]
     if "practice" not in state:
-        count = cfg.get("eval", DEFAULTS["eval"])["finalists"]
+        count = cfg["eval"]["finalists"]
         held_out = {"train": folded, "test": [puzzle["train"][layout.held_out - 1]]}
         state["practice"] = practice(finalists(pool, count), pool,
                                      lambda sources: runner.rollout(sources, held_out, pool))

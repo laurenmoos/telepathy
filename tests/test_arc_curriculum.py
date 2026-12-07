@@ -6,7 +6,7 @@ import pytest
 
 from telepathy.finetune import evolution
 from telepathy.finetune.evolution_config import resolve_pipeline
-from telepathy.tasks.arc.curriculum import DEFAULTS, run_curriculum
+from telepathy.tasks.arc.curriculum import run_curriculum
 from telepathy.tasks.arc.curriculum_utils import IsolatedCopyProblem, is_identity_baseline, isolated_prompt
 from telepathy.tasks.arc.eval_stage import finalists, practice
 from telepathy.tasks.arc.fitness import genotype_summary
@@ -26,8 +26,9 @@ def puzzle_with(count):
 
 
 def settings(generations=2):
-    run = dict(DEFAULTS["run"], stop=dict(generations=generations, patience=3, min_gain=0.5))
-    return dict(seed=0, ban_overlapping_writes=False, annotation={}, run=run, eval=DEFAULTS["eval"])
+    _, _, cfg = resolve_pipeline(None, {"task": "arc"})
+    run = dict(cfg["run"], stop=dict(generations=generations, patience=3, min_gain=0.5))
+    return dict(seed=0, ban_overlapping_writes=False, annotation={}, run=run, eval=cfg["eval"])
 
 
 class FakeRunner:

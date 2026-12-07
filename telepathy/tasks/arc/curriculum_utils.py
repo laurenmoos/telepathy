@@ -130,7 +130,7 @@ def initial_directions(name, table_path, visible_demos, prover, cfg, profile):
             raise ValueError(f"{name}: too few usable directions in the visible demos")
         log(f"{name}: extracted {len(bank)} instructions from {len(visible_demos)} visible demos")
         save_table(bank, table_path, labels=labels)
-    if cfg.get("regret", {}).get("derive") == "target_color":
+    if cfg["run"]["breed"]["regret"]["derive"] == "target_color":
         derived, derived_labels = regret.target_color_directions(bank, visible_demos)
         bank.update(derived)
         labels.update(derived_labels)

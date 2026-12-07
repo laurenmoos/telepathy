@@ -29,14 +29,14 @@ class RunContext:
     bank: dict                    # init bank + library directions + this run's fitted directions
     library: Library
     writer: object | None
-    cfg: dict                     # resolved settings, Task 9 shape under cfg["run"]
+    cfg: dict                     # resolved settings; operator settings under cfg["run"]["breed"]
     # Regret fit, from ArcRunner.fit_need, per need: fit(need, record) returns
     # (direction names, note, strength) or None. It adds the fitted directions to `bank`.
     fit: Callable[[object, dict], object]
 
 
 def _settings(ctx, operator):
-    return ctx.cfg.get("run", {}).get("breed", {}).get(operator, {})
+    return ctx.cfg["run"]["breed"][operator]
 
 
 def _survivors(record):

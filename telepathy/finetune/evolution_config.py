@@ -1,5 +1,6 @@
 """Resolve GA component settings and existing command-line overrides."""
 
+import copy
 import math
 from pathlib import Path
 import re
@@ -28,13 +29,37 @@ TASK_COMPONENTS = {
     "verification": ("lean_verification", {}),
     "writer_context": ("writer_context", {"solution_context_chars": "proof_context_chars"}),
     "introspection": ("introspection", {}),
-    "parsimony": ("parsimony", {}),
     "annotation": ("annotation", {}),
-    "regret": ("regret", {}),
     "fitness_scoring": ("fitness_scoring", {
         "unchanged_solution_cost": "unchanged_proof_cost", "state_novelty_weight": "novelty_weight",
         "scope": "fitness_scope",
     }),
+}
+# ARC's blocks follow its outline: init, run, across runs, and the eval stage.
+ARC_COMPONENTS = {
+    **{section: entry for section, entry in TASK_COMPONENTS.items()
+       if section not in ("instruction_extraction", "fitness_scoring")},
+    "init": ("init", {}),
+    "run": ("run", {}),
+    "across_runs": ("across_runs", {}),
+    "eval": ("eval", {}),
+}
+RETIRED_ARC_COMPONENTS = {
+    "fitness_scoring": "tasks.arc.run (breed, score, survivors, stop, write_once)",
+    "regret": "tasks.arc.run.breed.regret",
+    "parsimony": "tasks.arc.run.score.parsimony",
+    "instruction_extraction": "tasks.arc.init and tasks.arc.run.breed.probe.strengths",
+}
+# ARC's extraction settings that tasks.arc does not set.
+ARC_EXTRACTION = {"implementation": "demonstration_contrasts", "instruction_scope": "puzzle",
+                  "try_unused_instructions": True}
+# The shared search fields that ARC takes from its run block: (section, key) and the path in run.
+ARC_RUN_FIELDS = {
+    "generations": (("survivor_selection", "generations"), ("stop", "generations")),
+    "population": (("survivor_selection", "population"), ("survivors", "population")),
+    "mutations": (("mutation", "mutations"), ("breed", "mutation", "budget")),
+    "crossovers": (("crossover", "crossovers"), ("breed", "crossover", "budget")),
+    "conditional_crossovers": (("crossover", "conditional_crossovers"), ("breed", "crossover", "conditional")),
 }
 RUNTIME_COMPONENTS = {
     section: TASK_COMPONENTS.get(section, (section, {}))
@@ -87,6 +112,22 @@ def merge_components(pipeline, settings, components, location, *, allow_instruct
         pipeline[target] = {**shared, **{aliases.get(key, key): value for key, value in entries.items()}}
 
 
+def merge_setting(name, settings, key, value):
+    """Set one validated setting. A mapping merges key by key into the default mapping."""
+    default = settings[key]
+    if isinstance(default, dict):
+        if not isinstance(value, dict):
+            raise ValueError(f"{name} must contain a mapping of settings")
+        for inner, item in value.items():
+            if inner not in default:
+                raise ValueError(f"Unknown GA setting: {name}.{inner}")
+            merge_setting(f"{name}.{inner}", default, inner, item)
+        return
+    section, _, leaf = name.rpartition(".")
+    validate_value(section, leaf, value, default)
+    settings[key] = value
+
+
 def validate_task_blocks(tasks, location):
     if not isinstance(tasks, dict):
         raise ValueError(f"{location} must contain a mapping")
@@ -123,7 +164,12 @@ def load_task_pipeline(path, task):
     task_runtime = runtime.pop("tasks", {})
     validate_task_blocks(task_runtime, "runtime.tasks")
     merge_components(pipeline, runtime, RUNTIME_COMPONENTS, "runtime")
-    merge_components(pipeline, tasks.get(task, {}), TASK_COMPONENTS, f"tasks.{task}", allow_instruction_set=bundled)
+    task_settings = tasks.get(task, {})
+    if task == "arc":
+        for section in task_settings.keys() & RETIRED_ARC_COMPONENTS.keys():
+            raise ValueError(f"tasks.arc.{section} is no longer read; use {RETIRED_ARC_COMPONENTS[section]}")
+    components = ARC_COMPONENTS if task == "arc" else TASK_COMPONENTS
+    merge_components(pipeline, task_settings, components, f"tasks.{task}", allow_instruction_set=bundled)
     merge_components(pipeline, task_runtime.get(task, {}), RUNTIME_COMPONENTS, f"runtime.tasks.{task}")
     return pipeline
 
@@ -196,6 +242,8 @@ def resolve_pipeline(path, overrides):
         "out": f"runs/evolution-{task}" if bundled or task == "arc" else "runs/evolution",
         "record_tokens": False,
     }
+    if task == "arc":
+        pipeline.setdefault("instruction_extraction", dict(ARC_EXTRACTION))
     extraction = pipeline["instruction_extraction"]
     extraction.setdefault("features_per_layer", 4)
     custom = {}
@@ -206,6 +254,10 @@ def resolve_pipeline(path, overrides):
         pipeline["theorem_selection"]["statement_files"] = []
     else:
         custom = load_task_pipeline(path or DEFAULT_PIPELINE, task)
+        if task == "arc" and not (path is None or path.resolve() == DEFAULT_PIPELINE.resolve()):
+            for (section, key), run_path in ARC_RUN_FIELDS.values():
+                if key in custom.get(section, {}):
+                    raise ValueError(f"ARC reads {section}.{key} from tasks.arc.run.{'.'.join(run_path)}")
         legacy_components = LEGACY_COMPONENTS | getattr(adapter, "LEGACY_COMPONENTS", {})
         for section, entries in custom.items():
             if section == "baseline":
@@ -222,13 +274,22 @@ def resolve_pipeline(path, overrides):
                     field = "random_state"
                 if field not in pipeline[target]:
                     raise ValueError(f"Unknown GA setting: {section}.{key}")
-                validate_value(section, key, value, pipeline[target][field])
-                pipeline[target][field] = value
+                merge_setting(f"{section}.{key}", pipeline[target], field, value)
 
     components = [entries for name, entries in pipeline.items() if name != "baseline"]
     for entries in components:
         for key in entries.keys() & overrides.keys():
             entries[key] = overrides[key]
+    if task == "arc":
+        # The run block is the one source of these search fields; a flag overrides it.
+        for key, ((section, field), run_path) in ARC_RUN_FIELDS.items():
+            *parents, leaf = run_path
+            block = pipeline["run"]
+            for name in parents:
+                block = block[name]
+            if key in overrides:
+                block[leaf] = overrides[key]
+            pipeline[section][field] = block[leaf]
 
     if pipeline["baseline"] != "greedy_unsteered":
         raise ValueError("baseline supports only 'greedy_unsteered'")
@@ -279,14 +340,12 @@ def resolve_pipeline(path, overrides):
             raise ValueError("tokens_per_test_grid must be nonnegative")
         if values["instruction_scope"] != "puzzle":
             raise ValueError("The ARC curriculum requires puzzle scope")
-        for key in ("learn_explore_rounds", "held_out_explore_rounds", "stop_after_flat_rounds"):
-            if values[key] < 0:
-                raise ValueError(f"fitness_scoring.{key} must be nonnegative")
     if values["mutations"] + values["crossovers"] == 0:
         raise ValueError("Enable at least one mutation or crossover")
     layers = values["layers"]
     if not layers or min(layers) < 0 or len(set(layers)) != len(layers):
-        raise ValueError("instruction_extraction.layers must contain unique nonnegative layer indices")
+        block = "init" if task == "arc" else "instruction_extraction"
+        raise ValueError(f"{block}.layers must contain unique nonnegative layer indices")
     if not values["statement_files"] and task == "lean":
         raise ValueError("Provide theorem_selection.statement_files or at least one --statement-file")
     prompts = pipeline["prompts"]
@@ -295,14 +354,12 @@ def resolve_pipeline(path, overrides):
     validate_prompt("feedback", prompts["feedback"], ("name", "source", "output", "verdict", "diagnostic"))
     if task == "arc":
         if type(values["max_cells_per_demo"]) is not int or values["max_cells_per_demo"] < 1:
-            raise ValueError("instruction_extraction.max_cells_per_demo must be a positive integer")
-        strengths = values["initial_strengths"]
+            raise ValueError("init.max_cells_per_demo must be a positive integer")
+        strengths = pipeline["run"]["breed"]["probe"]["strengths"]
         if not isinstance(strengths, list) or not strengths or not all(
             type(value) in (int, float) and math.isfinite(value) and 0 < abs(value) <= 4 for value in strengths
         ):
-            raise ValueError("instruction_extraction.initial_strengths must contain nonzero strengths between -4 and 4")
-        if type(values["function_writer_interval"]) is not int or values["function_writer_interval"] < 2:
-            raise ValueError("fitness_scoring.function_writer_interval must be at least two rounds")
+            raise ValueError("run.breed.probe.strengths must contain nonzero strengths between -4 and 4")
         for name in ("function_mutation", "function_crossover"):
             validate_prompt(name, prompts[name], ("context", "choices", "conditions"))
         validate_prompt("isolated_copy", prompts["isolated_copy"], ("statement",))
@@ -326,8 +383,12 @@ def resolve_pipeline(path, overrides):
     if task == "arc":
         # Keep the historical ARC trace and evaluator identities stable.
         cfg.update(task=task, puzzle_metric="target_logprob_gain", grid_first=True,
-                   robustness=False, novelty_weight=0.25, reasoning_diversity_weight=1.0,
-                   initial_strengths=values["initial_strengths"])
+                   robustness=False, novelty_weight=0.25, reasoning_diversity_weight=1.0)
+        cfg.update({block: copy.deepcopy(pipeline[block]) for block in ("run", "across_runs", "eval")})
+        # Show the outline's blocks first, in order, when the config is printed.
+        outline = ("theorem_selection", "init", "run", "across_runs", "eval", "annotation", "introspection")
+        for section in [*outline, *(name for name in pipeline if name not in outline)]:
+            pipeline[section] = pipeline.pop(section)
         if values["try_unused_instructions"]:
             cfg["try_unused_instructions"] = True
         if values["color_directions"]:

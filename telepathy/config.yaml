@@ -3,68 +3,11 @@
 # What ARC learns and how it selects programs.
 tasks:
   arc:
+    # Problems: the ARC puzzle files to solve.
     problem_selection:
       files: []
-    fitness_scoring:
-      # Explore: select one program per grid, preferring grids unseen on this input.
-      # These are breeding rounds after seeding; generation zero does not count.
-      learn_explore_rounds: 2
-      held_out_explore_rounds: 2
-      # Stop a demo's search after this many optimize rounds in a row with no gain in
-      # best cells. 0 runs every generation.
-      stop_after_flat_rounds: 2
-      # Exploit: prioritize exact grid equality, then cell accuracy.
-      # Migration: keep programs that transfer to different visible demos.
-      # Final test: evaluate the cached held-out winner without changing it.
-      log_genotype: true
-      # A single optional writer proposal every fourth held-out round.
-      function_writer_interval: 4
-      # Each layer and token takes at most one active write per program. Two functions
-      # share a program by taking conditions that never hold on the same token.
-      write_once: true
-    # What the writer is told about each shortlisted program. Code computes every view.
-    # Remove one to test whether it helps. Views: fitness, visible_results,
-    # parameter_types, footprints, query_prediction, function_tests, effects.
-    # trace lists extra fields to record per program. Known: activation_coverage.
-    introspection:
-      writer: [fitness, visible_results, parameter_types, footprints, query_prediction]
-      trace: []
-    # How program size is charged in fitness. "instructions" charges ln(bank size) nats
-    # for each read, write, or function call; "none" charges nothing. With
-    # reuse_discount, a function body costs less for each other demo it helps.
-    parsimony:
-      measure: instructions
-      reuse_discount: true
-    # Name instructions and functions by what they were seen to do. Instructions are named
-    # from the first-program trials and functions from migration, so naming makes no model
-    # calls. least_general merges effects into the most general claims no cell contradicts.
-    annotation:
-      instructions: observed_effects   # or none
-      functions: observed_effects      # or none
-      generalize: least_general        # or none
-    # The backward pass. After each breeding round, the best program's wrong cells become
-    # needs. Regret proposes the best program plus a write or call whose named effect matches
-    # a need. A need that nothing matches gets a direction toward its color:
-    #   fit: fitted by gradient steps under programs from this stage's population, so it adds
-    #     to them. It is written only at the need's own cells: it raises the needed output there
-    #     and holds that output's chance on the other cells. One fit per need per stage, cached
-    #     and saved with the table.
-    #   write_color: the seeded "write c" direction (needs write_directions above). No call.
-    #   target_color: the mean extraction contrast of demo cells with the needed color. No call.
-    # Its proposals replace mutations, so the number of evaluations per round does not change.
-    regret:
-      search: [instructions, functions]
-      derive: fit                      # or write_color, target_color, or none
-      fit:
-        layer: 27
-        strength: 4.0                  # times the size of the starting difference
-        programs: 16                   # population programs to fit under
-        steps: 12
-      proposals_per_round: 2
-    instruction_extraction:
-      implementation: demonstration_contrasts
-      try_unused_instructions: true
-      scope: puzzle
+    # Init: read the first directions from the visible demos.
+    init:
       layers: [6, 12, 18, 24, 27, 30]
       # Test each cell instruction by itself and combine writes at each layer.
       max_cells_per_demo: 64
@@ -74,7 +17,57 @@ tasks:
       # Also keep one "write c" direction per output digit: the mean state just before the
       # model writes c, minus before other digits, read from the same seeding passes.
       write_directions: true
-      initial_strengths: [0.5, 1.0, 2.0, -1.0]
+    # Run: one search on one demo, generation by generation.
+    run:
+      # Run · breed: each operator makes children up to its budget, in this order.
+      breed:
+        # Run · breed · probe: unsupervised; labels what each instruction changes.
+        probe:     {budget: 2, strengths: [0.5, 1.0, 2.0, -1.0]}
+        # Run · breed · regret: turns the best program's wrong cells into needs, and adds a
+        # write or call whose label matches a need. A need that nothing matches gets a
+        # direction toward its color. derive: fit, write_color, target_color, or none.
+        #   fit: gradient steps under `programs` population programs, written only at the
+        #     need's own cells, at `strength` times the size of the starting difference.
+        #   write_color: the seeded "write c" direction (needs init.write_directions).
+        #   target_color: the mean extraction contrast of demo cells with the needed color.
+        regret:    {budget: 2, search: [instructions, functions], derive: fit,
+                    fit: {layer: 27, strength: 4.0, programs: 16, steps: 12}}
+        # Run · breed · mutation: edits one write, number, or condition of a survivor.
+        mutation:  {budget: 3}
+        # Run · breed · crossover: combines two survivors; the writer proposes one child
+        # every writer_interval generations, and at most `conditional` children add conditions.
+        crossover: {budget: 5, conditional: 3, writer_interval: 4}
+      # Run · score: own gain, transfer gain to the other folded demos, size cost, crowding cost.
+      # parsimony.measure: instructions charges ln(bank size) nats per read, write, or call;
+      # none charges nothing. reuse_discount lowers a function's cost for each demo it helps.
+      score:
+        transfer: true
+        transfer_needs_own_gain: true
+        parsimony: {measure: instructions, reuse_discount: true}
+        crowding: same_grid
+      # Run · keep survivors: the best programs that go on to the next generation.
+      survivors: {population: 10}
+      # Run · stop: after `generations`, or after `patience` generations that gain less than min_gain.
+      stop: {generations: 10, patience: 3, min_gain: 0.5}
+      # Run · write once: each layer and token takes at most one active write per program.
+      write_once: true
+    # Across runs: which demo is held out, and how the visible demos are folded.
+    across_runs: {held_out: last, folds: leave_one_out}
+    # Eval stage: the best library functions that practice on the held-out demo.
+    eval: {finalists: 10}
+    # Labels: name instructions and functions by what they were seen to do. This makes no
+    # model calls. least_general merges effects into the most general claims no cell contradicts.
+    annotation:
+      instructions: observed_effects   # or none
+      functions: observed_effects      # or none
+      generalize: least_general        # or none
+    # Writer views: what the writer is told about each shortlisted program. Code computes every
+    # view. Views: fitness, visible_results, parameter_types, footprints, query_prediction,
+    # function_tests, effects. trace lists extra fields to record per program. Known:
+    # activation_coverage.
+    introspection:
+      writer: [fitness, visible_results, parameter_types, footprints, query_prediction]
+      trace: []
 
 # How the shared search proposes and selects candidates.
 baseline: greedy_unsteered

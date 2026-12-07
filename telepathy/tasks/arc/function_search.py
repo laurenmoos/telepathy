@@ -1,4 +1,4 @@
-"""Breed generalization programs with cached functions.
+"""Edit and combine programs that call functions, and ask the writer for one operation.
 
 Two functions share a program by taking conditions that never hold on the same token, so each
 address (a layer and a token) is written by at most one of them.
@@ -9,11 +9,11 @@ from itertools import product, zip_longest
 import json
 
 from .functions import (
-    EVERYWHERE, call_kinds, conditions_for, crossover, function_definitions, input_colors, mutation,
+    EVERYWHERE, call_kinds, crossover, function_definitions, mutation,
     parse_operation_reply, read_operation, restrict, statement_choices,
 )
 from .introspection import shortlist_views
-from ...programs.vector import call, compile_program, overlapping_writes
+from ...programs.vector import call, compile_program
 
 # The views the writer sees when the config does not list them.
 DEFAULT_WRITER_VIEWS = ("fitness", "visible_results", "parameter_types", "footprints", "query_prediction")
@@ -247,64 +247,3 @@ def writer_candidate(operation, shortlist, function_cache, writer, cfg, migratio
     return writer.generate([{"role": "user", "content": prompt}], max_tokens=cfg["program_tokens"],
                            temperature=cfg["temperature"], think=False)
 
-
-def breed_functions(starter, partner, records, existing, bank, writer, cfg, rng, *, function_cache, shortlist, migration_feedback):
-    """Use deterministic edits plus at most one writer response on selected rounds."""
-    eligible = {key: records[key] for key in shortlist}
-    inputs = {"mutation": [starter], "crossover": [starter, partner] if partner is not None else []}
-    parents = {op: [records[key] for key in keys] for op, keys in inputs.items()}
-    interval = cfg["function_writer_interval"]
-    number = cfg["function_generation"]
-    statement = cfg.get("function_statement", "{}")
-    conditions = conditions_for(statement, bank, rng)
-    colors = [-1, *input_colors(statement)]
-    write_once = cfg.get("ban_overlapping_writes", False)
-
-    def overlap(source):
-        """With write-once on, drop a child before it spends a forward pass."""
-        return write_once and overlapping_writes(compile_program(source, bank), bank, colors) is not None
-
-    writer_operation = None
-    if (number - 1) % interval == 0:
-        preferred = "mutation" if ((number - 1) // interval) % 2 == 0 else "crossover"
-        for op in (preferred, "mutation" if preferred == "crossover" else "crossover"):
-            if cfg[op + "s"] and len(eligible) >= (1 if op == "mutation" else 2):
-                writer_operation = op
-                break
-    seen = set(existing)
-    for operation, group in parents.items():
-        limit = cfg[operation + "s"]
-        if not limit:
-            continue
-        if operation == writer_operation:
-            reply = writer_candidate(operation, eligible, function_cache, writer, cfg, migration_feedback, conditions,
-                                     bank)
-            details = {"writer": True, "shortlist": list(eligible)}
-            try:
-                selected, source = read_selected_operation(reply, operation, eligible, bank, conditions)
-                if overlap(source):
-                    raise ValueError("Two calls write the same cells. Give them conditions that cannot both hold.")
-            except (ValueError, TypeError, SyntaxError, RecursionError) as error:
-                yield operation, [], None, details | {"error": str(error)}
-            else:
-                yield operation, selected, source, details
-                if source not in seen:
-                    seen.add(source)
-                    limit -= 1
-        if not group or not limit:
-            continue
-        sources = [parent["source"] for parent in group]
-        iterator = (interleave(mutate_conditions(sources[0], bank, rng, conditions),
-                               mutate_numbers(sources[0], bank, rng),
-                               mutate_writes(sources[0], bank, rng))
-                    if operation == "mutation"
-                    else interleave(cross_conditions(*sources, bank, rng, conditions),
-                                    cross_calls(*sources, bank, rng)))
-        for source in iterator:
-            if not limit:
-                break
-            if source in seen or overlap(source):
-                continue
-            seen.add(source)
-            yield operation, inputs[operation], source, {}
-            limit -= 1

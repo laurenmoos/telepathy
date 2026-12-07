@@ -46,36 +46,6 @@ def test_input_color_guard_uses_the_current_grid_cell():
     assert hook(0, mx.zeros((1, 3, 1))).reshape(-1).tolist() == [2.0, 0.0, 0.0]
 
 
-def test_writer_is_optional_and_shared_with_an_operator_response(tmp_path):
-    from random import Random
-
-    from telepathy.tasks.arc.function_search import breed_functions
-
-    a = promote_function("write('a@0', 2.0)")
-    b = promote_function("write('b@0', 1.0)")
-    name, = function_definitions(a)
-    calls = []
-
-    def generate(*args, **kwargs):
-        calls.append(args[0])
-        return '{"parents":["0","1"],"calls":[["0",0],["1",0]]}'
-
-    bank = {feature: (0, None, 0.0, 1.0) for feature in BANK}
-    records = {str(i): dict(source=source, result={}) for i, source in enumerate((a, b))}
-    cache = ProgramCache(tmp_path, "puzzle", {})
-    cfg = dict(mutations=1, crossovers=1, function_writer_interval=4, function_generation=2,
-               prompts={"function_crossover": "{context}\n{choices}"}, program_tokens=64, temperature=0.5)
-    writer = SimpleNamespace(generate=generate)
-    options = dict(function_cache=cache, shortlist=["0", "1"], migration_feedback={})
-    assert list(breed_functions("0", "1", records, set(), bank, writer, cfg, Random(0), **options))
-    assert not calls
-    cfg["function_generation"] = 5
-    proposals = list(breed_functions("0", "1", records, set(), bank, writer, cfg, Random(0), **options))
-    assert len(calls) == 1
-    child = next(source for operation, _, source, details in proposals if operation == "crossover" and details.get("writer"))
-    assert name in function_definitions(child)
-
-
 def test_strength_edits_and_plain_stacking_leave_conditions_alone():
     from random import Random
 
@@ -228,32 +198,6 @@ def test_writer_picks_numbered_conditions_and_the_code_writes_the_syntax():
     assert function_definitions(source) == function_definitions(b)
     with pytest.raises(ValueError, match="condition number"):
         read_selected_operation(moved.replace('"condition": 1', '"condition": 9'), "mutation", shortlist, BANK, conditions)
-
-
-def test_breeding_with_write_once_only_proposes_programs_that_keep_addresses_apart(tmp_path):
-    import json
-    from random import Random
-
-    from telepathy.programs.vector import overlapping_writes
-    from telepathy.tasks.arc.function_search import breed_functions
-
-    bank = unit_bank(BANK)
-    a, b = promote_function("write('a@0', 2.0)", bank), promote_function("write('b@0', 1.0)", bank)
-    records = {str(i): dict(source=source, result={}) for i, source in enumerate((a, b))}
-    statement = json.dumps({"train": [], "test": [{"input": [[8, 5]]}]})
-    cfg = dict(mutations=4, crossovers=4, function_writer_interval=4, function_generation=2,
-               function_statement=statement, ban_overlapping_writes=True)
-    options = dict(function_cache=ProgramCache(tmp_path, "puzzle", {}), shortlist=["0", "1"], migration_feedback={})
-    proposals = list(breed_functions("0", "1", records, set(), bank, None, cfg, Random(0), **options))
-    children = [source for _, _, source, _ in proposals]
-    assert len(children) == 8
-    assert all(overlapping_writes(compile_program(child, bank), bank, [-1, 5, 8]) is None for child in children)
-    crossed = [source for operation, _, source, _ in proposals if operation == "crossover"]
-    assert all(len(function_definitions(child)) == 2 and "input_color" in child or "read(" in child
-               for child in crossed)
-    moved = [source for operation, _, source, _ in proposals if operation == "mutation"
-             and function_definitions(source) == function_definitions(a)]
-    assert moved and any("(everywhere, 1.0)" not in source for source in moved)
 
 
 def test_parameters_can_be_of_any_type_and_each_operator_finds_its_own():
